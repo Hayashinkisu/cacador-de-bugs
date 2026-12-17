@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -31,6 +32,28 @@ app = Flask(__name__)
 ENVIADOS = set()
 ENVIADOS_LOCK = threading.Lock()
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
+
+PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
+PRODUTOS_ENVIADOS = {}
+PRODUTOS_LOCK = threading.Lock()
+JANELA_PRODUTO_SEGUNDOS = 6 * 60 * 60
+QUEDA_MINIMA_PRODUTO = 5.0
+MAX_PRODUTOS_MEMORIA = 3000
+_PALAVRAS_GENERICAS_ASSINATURA = {
+    "a", "o", "as", "os", "e", "ou",
+    "de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
+    "com", "sem", "para", "pra", "por", "ao", "aos",
+    "r", "rs", "reais", "real",
+    "notebook", "notebooks", "gamer", "gaming", "smart", "tv", "televisor", "televisao",
+    "preco", "valor", "promo", "promocao", "oferta", "ofertas", "cupom", "cupons",
+    "desconto", "descontos", "frete", "gratis", "link", "produto", "clique", "aqui",
+    "aproveite", "confira", "corra", "agora", "hoje", "apenas", "somente",
+    "unidade", "unidades", "limitado", "limitada", "estoque", "dura", "durar",
+    "enquanto", "original", "lacrado", "novo", "nova", "lancamento", "imperdivel",
+    "ultima", "ultimas", "barato", "barata", "melhor", "melhores", "mais", "menos",
+    "off", "top", "the", "and", "with",
+}
+_PRODUTOS_ASYNC_LOCK = None
 
 
 def _carregar_alertados():
@@ -755,6 +778,173 @@ def chave_dedup(texto, link=""):
     return hashlib.sha1(base.encode("utf-8", errors="ignore")).hexdigest()
 
 
+def _sem_acentos(texto):
+    base = unicodedata.normalize("NFKD", str(texto or ""))
+    return "".join(c for c in base if not unicodedata.combining(c))
+
+
+def gerar_assinatura_produto(titulo):
+    """Assinatura curta e normalizada do produto (5 primeiras palavras tecnicas)."""
+    if not titulo:
+        return ""
+    texto = limpar_nome_produto(limpar_texto_para_analise(str(titulo)) or str(titulo))
+    t = _sem_acentos(texto).lower()
+    t = re.sub(r"r\$\s*[0-9.,]+", " ", t)
+    t = re.sub(r"\b\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]+", " ", t)
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    chaves = []
+    for token in t.split():
+        if token in _PALAVRAS_GENERICAS_ASSINATURA:
+            continue
+        if re.fullmatch(r"\d{1,2}x|x", token):
+            continue
+        chaves.append(token)
+        if len(chaves) >= 5:
+            break
+    return " ".join(chaves)
+
+
+def _carregar_produtos_enviados():
+    dados = {}
+    try:
+        if PRODUTOS_PATH.exists():
+            raw = json.loads(PRODUTOS_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                agora = time.time()
+                for assinatura, info in raw.items():
+                    if not assinatura or not isinstance(info, dict):
+                        continue
+                    try:
+                        preco = float(info.get("preco"))
+                        ts = float(info.get("ts") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if ts <= 0 or agora - ts > JANELA_PRODUTO_SEGUNDOS:
+                        continue
+                    dados[str(assinatura)] = {"preco": preco, "ts": ts}
+    except Exception as e:
+        log.warning("Falha ao ler produtos_enviados.json: %s", e)
+    return dados
+
+
+def _salvar_produtos_enviados_locked():
+    try:
+        if len(PRODUTOS_ENVIADOS) > MAX_PRODUTOS_MEMORIA:
+            ordenados = sorted(
+                PRODUTOS_ENVIADOS.items(),
+                key=lambda kv: float(kv[1].get("ts") or 0),
+            )
+            remover = len(PRODUTOS_ENVIADOS) - MAX_PRODUTOS_MEMORIA
+            for assinatura, _ in ordenados[:remover]:
+                PRODUTOS_ENVIADOS.pop(assinatura, None)
+        PRODUTOS_PATH.write_text(
+            json.dumps(PRODUTOS_ENVIADOS, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log.warning("Falha ao salvar produtos_enviados.json: %s", e)
+
+
+def _limpar_produtos_expirados_locked(agora):
+    expirados = [
+        assinatura
+        for assinatura, info in PRODUTOS_ENVIADOS.items()
+        if agora - float(info.get("ts") or 0) > JANELA_PRODUTO_SEGUNDOS
+    ]
+    for assinatura in expirados:
+        PRODUTOS_ENVIADOS.pop(assinatura, None)
+    return bool(expirados)
+
+
+def _get_produtos_async_lock():
+    global _PRODUTOS_ASYNC_LOCK
+    if _PRODUTOS_ASYNC_LOCK is None:
+        _PRODUTOS_ASYNC_LOCK = asyncio.Lock()
+    return _PRODUTOS_ASYNC_LOCK
+
+
+def reservar_envio_produto(texto, preco):
+    """Decide e reserva o envio de forma atomica.
+
+    Retorna (deve_enviar, preco_anterior, assinatura, snapshot).
+    - produto novo: (True, None, assinatura, snapshot)
+    - mesmo preco/mais caro ou queda < R$ 5: (False, preco_anterior, assinatura, None)
+    - queda >= R$ 5: (True, preco_anterior, assinatura, snapshot)
+    """
+    try:
+        preco_num = float(preco) if preco is not None else None
+    except (TypeError, ValueError):
+        preco_num = None
+
+    assinatura = gerar_assinatura_produto(texto)
+    if not assinatura or preco_num is None:
+        return True, None, "", None
+
+    agora = time.time()
+    with PRODUTOS_LOCK:
+        expirou = _limpar_produtos_expirados_locked(agora)
+        entrada = PRODUTOS_ENVIADOS.get(assinatura)
+        if entrada is None:
+            PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_num, "ts": agora}
+            _salvar_produtos_enviados_locked()
+            snapshot = {"anterior": None, "preco": preco_num, "ts": agora}
+            return True, None, assinatura, snapshot
+
+        try:
+            preco_anterior = float(entrada.get("preco"))
+        except (TypeError, ValueError):
+            preco_anterior = 0.0
+
+        if preco_num >= preco_anterior - 0.01:
+            if expirou:
+                _salvar_produtos_enviados_locked()
+            return False, preco_anterior, assinatura, None
+
+        if preco_num <= preco_anterior - QUEDA_MINIMA_PRODUTO:
+            snapshot = {
+                "anterior": {
+                    "preco": preco_anterior,
+                    "ts": float(entrada.get("ts") or agora),
+                },
+                "preco": preco_num,
+                "ts": agora,
+            }
+            entrada["preco"] = preco_num
+            entrada["ts"] = agora
+            _salvar_produtos_enviados_locked()
+            return True, preco_anterior, assinatura, snapshot
+
+        if expirou:
+            _salvar_produtos_enviados_locked()
+        return False, preco_anterior, assinatura, None
+
+
+def desfazer_reserva_produto(assinatura, snapshot):
+    if not assinatura or not snapshot:
+        return
+    with PRODUTOS_LOCK:
+        atual = PRODUTOS_ENVIADOS.get(assinatura)
+        if not atual:
+            return
+        try:
+            mesmo_preco = abs(float(atual.get("preco")) - float(snapshot.get("preco"))) <= 0.001
+            mesmo_ts = abs(float(atual.get("ts")) - float(snapshot.get("ts"))) <= 0.001
+        except (TypeError, ValueError):
+            return
+        if not (mesmo_preco and mesmo_ts):
+            return
+        anterior = snapshot.get("anterior")
+        if anterior is None:
+            PRODUTOS_ENVIADOS.pop(assinatura, None)
+        else:
+            PRODUTOS_ENVIADOS[assinatura] = anterior
+        _salvar_produtos_enviados_locked()
+
+
+# carrega dedup persistente por produto
+PRODUTOS_ENVIADOS.update(_carregar_produtos_enviados())
+
+
 def ja_enviado(chave):
     with ENVIADOS_LOCK:
         if chave in ENVIADOS:
@@ -891,7 +1081,7 @@ def _nome_canal(canal=None, origem=""):
     return canal_nome
 
 
-def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None):
+def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
     link_produto = limpar_url_produto(link)
     canal_nome = _nome_canal(canal, origem)
@@ -899,7 +1089,9 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
 
     linhas = [html.escape(nome)]
     linhas.append("")
-    if preco is not None and preco_antigo is not None and preco_antigo > preco:
+    if preco is not None and preco_anterior_produto is not None and preco_anterior_produto > preco:
+        linhas.append(f"{formatar_preco(preco)} (baixou de {formatar_preco(preco_anterior_produto)})")
+    elif preco is not None and preco_antigo is not None and preco_antigo > preco:
         linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_antigo)})")
     else:
         linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
@@ -916,8 +1108,8 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
             linhas.append(f"(Canal: {html.escape(canal_nome)})")
     return "\n".join(linhas)
 
-def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None):
-    return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal, preco_antigo=preco_antigo)
+def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
+    return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal, preco_antigo=preco_antigo, preco_anterior_produto=preco_anterior_produto)
 
 
 # --------------------- MOTOR 1: TELEGRAM TEMPO REAL (MTProto) ---------------------
@@ -1151,10 +1343,14 @@ async def motor_telegram():
                         # se houver link de cupom separado, mantem
                     cupom = extrair_cupom(texto)
                     chave = chave_dedup(texto, link_prod or link_ext or link)
-                    if ja_enviado(chave):
-                        return
-                    preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
-                    alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal, preco_antigo=preco_antigo_q)
+                    async with _get_produtos_async_lock():
+                        deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+                        if not deve_enviar:
+                            return
+                        if not assinatura_prod and ja_enviado(chave):
+                            return
+                        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+                        alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal, preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod)
                     # tenta foto (baixa bytes e envia via upload no enviar_telegram)
                     foto = None
                     try:
@@ -1167,7 +1363,8 @@ async def motor_telegram():
                     except Exception as e:
                         log.debug("Sem foto no Telegram MTProto: %s", e)
                         foto = None
-                    enviar_telegram(caption=alerta, origem=origem, foto=foto)
+                    if not enviar_telegram(caption=alerta, origem=origem, foto=foto):
+                        desfazer_reserva_produto(assinatura_prod, reserva_prod)
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
@@ -1346,7 +1543,10 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 continue
             link_prod = item.get("link") or extrair_primeiro_link(texto)
             chave = chave_dedup(texto, link_prod or "")
-            if ja_enviado(chave):
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+            if not deve_enviar:
+                continue
+            if not assinatura_prod and ja_enviado(chave):
                 continue
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             origem = item.get("origem") or "Portal"
@@ -1354,7 +1554,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             alerta = formatar_alerta_telegram(
                 texto, link_prod, preco, origem, tipo=tipo,
                 cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=canal,
-                preco_antigo=preco_antigo_q
+                preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
             )
             foto = item.get("foto")
             if enviar_telegram(caption=alerta, origem=origem, foto=foto):
@@ -1362,6 +1562,8 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
                     break
+            else:
+                desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando portal: %s", e)
     return novos, enviados
@@ -1675,7 +1877,10 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
             item_id = str(item.get("id") or "")
             permalink = str(item.get("permalink") or "")
             chave = chave_dedup(titulo, permalink)
-            if ja_enviado(chave):
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(titulo, preco)
+            if not deve_enviar:
+                continue
+            if not assinatura_prod and ja_enviado(chave):
                 continue
 
             canal = "Mercado Livre"
@@ -1687,13 +1892,15 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
                         preco_antigo_ml = orig
                 except Exception:
                     preco_antigo_ml = None
-            alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml)
+            alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml, preco_anterior_produto=preco_anterior_prod)
             foto = item.get("image")
             if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto):
                 novos += 1
                 enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": permalink})
                 if limite_envio is not None and novos >= limite_envio:
                     break
+            else:
+                desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando item ML HTML: %s", e)
     return novos, enviados
@@ -1805,20 +2012,25 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             canal = item.get("canal", "telegram")
             link = item.get("link") or ""
             chave = chave_dedup(texto, item.get("link") or "")
-            if ja_enviado(chave):
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+            if not deve_enviar:
+                continue
+            if not assinatura_prod and ja_enviado(chave):
                 continue
             origem = f"Telegram web @{canal}"
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             alerta = formatar_alerta_telegram(
                 texto, link, preco, origem, tipo=tipo,
                 cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
-                preco_antigo=preco_antigo_q
+                preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
             )
             if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto")):
                 novos += 1
                 enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
                     break
+            else:
+                desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando TG web: %s", e)
     return novos, enviados

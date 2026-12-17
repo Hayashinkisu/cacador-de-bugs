@@ -3,3 +3,4 @@
 __pycache__/
 *.pyc
 alertados.json
+produtos_enviados.json

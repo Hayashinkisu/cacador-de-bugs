@@ -1,5 +1,5 @@
 STATUS - cacador-de-bugs
-Atualizado: 2026-03-17
+Atualizado: 2026-12-17
 
 FEITO
 - Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 020e697 "Monitora todos os canais do Telegram ao vivo e adiciona busca paralela Pelando/Promobit" (pushed).
@@ -9,6 +9,9 @@ FEITO
 - ML HTML direto desativado no boot (anti-bot no Render). /buscar-agora mantido.
 - Regras de filtragem/layout inalteradas (BUG EXTREMO restrito, queda >=70%, notebooks/LOQ, dedup, nome real obrigatorio). py_compile + import OK.
 - ATUALIZACAO 2026-12-17: removida tag 🚨 BUG EXTREMO 🚨 de todas as mensagens (layout minimalista unico: nome limpo, preco, cupom, link, canal/fonte). Envio restrito aos 5 nichos (Informatica/Notebooks, Celulares, Eletronicos/Consoles, Eletrodomesticos, Casa/Moveis grandes) com bloqueio de acessorios/pecas, jogos, brinquedos e produtos aleatorios; titulo limpo (remove "Link do produto...", "Preco ate dura estoqu...", "Em ate 12x de..."). Precos: R$1-150 = bug; queda comprovada >=65% OFF; Lenovo LOQ ate R$4.300 e notebooks ate R$4.000. Testes locais + py_compile OK.
+
+- VERIFICACAO 2026-12-17: busca em app.py confirmou 0 ocorrencias de "BUG EXTREMO". Testes com textos vazados as 14:05 ("Sandália Feminina Salto Bloco Grosso Médio Ráfia Confortável R 59,69" e "Blusinha Virginia Bata Tule Alcinha Camadas Bojo Fivela Luxo Branco Lisa P R 61,00") retornaram False (motivo fora_dos_nichos). Nenhum ajuste de codigo necessario; py_compile OK.
+- ATUALIZACAO 2026-12-17 (dedup inteligente por produto + menor preco): gerar_assinatura_produto normaliza titulo (minusculas, sem acentos/pontuacao, remove genericos/precos) e usa as 5 primeiras palavras-chave tecnicas (ex.: "lenovo ideapad slim 3 ryzen"). produtos_enviados.json + RAM guardam assinatura -> {preco, ts} validos por 6h. Produto novo envia na hora; mesmo preco/mais caro dentro de 6h e ignorado; queda >= R$5,00 reenvia com "(baixou de R$ ...)" e atualiza o menor preco. asyncio.Lock no handler MTProto + threading.Lock atomico nos portais/ML/TG web, com rollback se o envio falhar. Testes de assinatura, cenarios de preco/expiracao e concorrencia OK; py_compile OK.
 
 PENDENTE
 - Confirmar deploy live no painel Render e logs (quantidade de canais conectados + motor Pelando/Promobit sem erro).
