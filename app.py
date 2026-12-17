@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -47,17 +49,17 @@ def carregar_config():
         "preco_maximo": 4000,
         "preco_minimo": 1,
         "preco_maximo_loq": 4300,
-        "bug_extremo_preco_min": 0.5,
-        "bug_extremo_preco_max": 150,
+        "bug_extremo_preco_min": 1,
+        "bug_extremo_preco_max": 120,
         "bug_extremo_ml_preco_max": 120,
         "bug_extremo_ml_desconto_min": 85,
         "palavras_chave_notebook": [
             "notebook", "macbook", "ideapad", "vivobook", "nitro", "loq",
             "galaxy book", "inspiron", "thinkpad", "aspire", "zenbook",
         ],
-        "palavras_bug": [
-            "bug", "bugou", "erro de preço", "erro de preco", "erro no site",
-            "preço errado", "preco errado", "surreal", "de graça", "de graca", "imperdível", "imperdivel",
+        "palavras_bug_explicito": [
+            "erro de preço", "erro de preco", "preço errado", "preco errado",
+            "bugou", "bug de preço", "bug de preco",
         ],
         "palavras_alto_valor": [
             "guarda-roupa", "guarda roupa", "roupeiro", "monitor", "notebook", "macbook",
@@ -65,7 +67,7 @@ def carregar_config():
             "lavadora", "máquina de lavar", "maquina de lavar", "ar condicionado", "sofa", "sofá",
             "cama", "colchão", "colchao", "mesa", "cadeira gamer", "ps5", "xbox", "nintendo",
             "air fryer", "micro-ondas", "microondas", "placa de vídeo", "placa de video",
-            "processador", "ssd 1tb", "ssd 2tb", "tablet", "ipad",
+            "processador", "ssd 1tb", "ssd 2tb", "tablet", "ipad", "console", "rtx",
         ],
         "palavras_proibidas": [
             "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
@@ -101,15 +103,60 @@ def normalizar(texto):
 
 
 def extrair_preco(texto):
+    """Extrai preço em BRL. Corrige casos como R$ 1480 (nao 148)."""
     t = str(texto or "")
-    m = re.search(r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", t, re.IGNORECASE)
-    if not m:
-        m = re.search(r"\b([1-9]\d{0,2}(?:\.\d{3})+(?:,\d{2})?|[0-9]+(?:,\d{2}))\b", t)
-    if not m:
+    # Prioriza preços com "por R$"
+    m_por = re.search(
+        r"(?:por|sai por|fica por|por apenas)\s*r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
+        t,
+        re.IGNORECASE,
+    )
+    candidatos = []
+    padrao = re.compile(
+        r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
+        re.IGNORECASE,
+    )
+    for m in padrao.finditer(t):
+        bruto = m.group(1)
+        val = _parse_brl(bruto)
+        if val is not None:
+            candidatos.append((m.start(), val, bruto))
+
+    if m_por:
+        val = _parse_brl(m_por.group(1))
+        if val is not None:
+            return val
+
+    if candidatos:
+        # se houver varios, prefere o menor > 0 que costuma ser o preco final,
+        # mas evita pegar parcela muito pequena quando existe preco cheio.
+        valores = [v for _, v, _ in candidatos]
+        # heuristica: se existe valor "por" ja retornou; senao pega o ultimo valor
+        # (comum "de R$ X por R$ Y" ou preco atual no fim) — mas tambem
+        # comum vir so um preco. Ultimo eh mais seguro que primeiro nesse contexto.
+        return candidatos[-1][1]
+    return None
+
+
+def _parse_brl(bruto):
+    if bruto is None:
         return None
-    bruto = m.group(1).replace(".", "").replace(",", ".")
+    s = str(bruto).strip()
+    # formato BR: 1.697,30 ou 4.300 ou 1480 ou 99,90
+    if "," in s and "." in s:
+        # assume . milhar e , decimal
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        # decimal BR
+        s = s.replace(",", ".")
+    elif "." in s:
+        # pode ser milhar (1.299) ou decimal; se 3 digitos apos ponto => milhar
+        partes = s.split(".")
+        if len(partes) == 2 and len(partes[1]) == 3:
+            s = s.replace(".", "")
+        # senao deixa como decimal
     try:
-        return float(bruto)
+        return float(s)
     except Exception:
         return None
 
@@ -138,31 +185,162 @@ def eh_lenovo_loq(texto):
     return any(k in t for k in ["lenovo", "notebook", "rtx", "i5", "i7", "ryzen"])
 
 
-def tem_sinal_bug(texto):
-    return contem_alguma(texto, CONFIG.get("palavras_bug", []))
+def tem_sinal_bug_explicito(texto):
+    return contem_alguma(texto, CONFIG.get("palavras_bug_explicito", []))
 
 
 def tem_item_alto_valor(texto):
     return contem_alguma(texto, CONFIG.get("palavras_alto_valor", []))
 
 
+def eh_acessorio_barato(texto):
+    t = normalizar(texto)
+    acessorios = [
+        "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
+        "controle remoto", "parafuso", "puxador", "dobradiça", "dobradica", "rodízio", "rodizio",
+        "borracha", "filtro", "suporte", "case", "bumper", "pelicula",
+    ]
+    return any(a in t for a in acessorios)
+
+
+def limpar_nome_produto(texto):
+    """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
+    if not texto:
+        return ""
+    t = str(texto)
+    # remove urls
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"t\.me/\S+", " ", t)
+    # remove @mencoes e #hashtags
+    t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
+    t = re.sub(r"#[A-Za-z0-9_À-ÿ]+", " ", t)
+    # remove assinaturas comuns
+    padroes_remove = [
+        r"\bby\s+setup\s+perfeito\b",
+        r"\bsetup\s+perfeito\b",
+        r"\bgrupo\s+de\s+ofertas\b",
+        r"\bcanal\s+de\s+ofertas\b",
+        r"\bentre\s+no\s+grupo\b",
+        r"\bsiga\s+o\s+canal\b",
+        r"\bconfira\b.*$",
+        r"\bclique\s+aqui\b.*$",
+        r"\baproveite\b.*$",
+        r"\bcupom\b\s*:?\s*[A-Z0-9_-]{3,30}\b",
+        r"\buse\s+o\s+cupom\b.*$",
+        r"\bresgate\s+o\s+cupom\b.*$",
+    ]
+    for p in padroes_remove:
+        t = re.sub(p, " ", t, flags=re.IGNORECASE)
+    # remove linhas que sao so preco
+    linhas = []
+    for ln in t.splitlines():
+        ln2 = ln.strip(" -|•\t")
+        if not ln2:
+            continue
+        if re.fullmatch(r"(?i)r\$\s*[0-9\.,]+", ln2):
+            continue
+        if re.fullmatch(r"[0-9\.,%xX ]+", ln2):
+            continue
+        linhas.append(ln2)
+    t = " ".join(linhas) if linhas else t
+    t = re.sub(r"\s+", " ", t).strip(" -|•")
+    # corta tamanho
+    if len(t) > 140:
+        t = t[:137].rstrip() + "..."
+    return t.strip() or "Oferta"
+
+
+def extrair_cupom(texto):
+    if not texto:
+        return ""
+    t = str(texto)
+    # "Cupom: CODIGO" / "cupom CODIGO" / "Use o cupom: CODIGO"
+    m = re.search(r"(?i)(?:cupom|use o cupom|c[oó]digo)\s*(?:de desconto)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9_-]{2,30})", t)
+    if m:
+        cand = m.group(1).strip().upper()
+        bloqueio = {"DE", "DO", "DA", "NO", "NA", "PARA", "COM", "SEM", "R", "RS"}
+        if cand not in bloqueio and not cand.isdigit():
+            return cand
+    # as vezes vem entre crases/backticks
+    m2 = re.search(r"`([A-Z0-9][A-Z0-9_-]{3,30})`", t)
+    if m2:
+        return m2.group(1).strip().upper()
+    return ""
+
+
+def extrair_link_cupom(texto):
+    if not texto:
+        return ""
+    # procura link proximo de 'cupom'/'resgate'
+    for m in re.finditer(r"https?://[^\s)>\"]+", str(texto)):
+        url = m.group(0)
+        # janela ao redor
+        start = max(0, m.start() - 60)
+        end = min(len(texto), m.end() + 20)
+        ctx = normalizar(texto[start:end])
+        if any(k in ctx for k in ["cupom", "resgate", "pegue", "ative"]):
+            return url.rstrip(".,;)")
+    return ""
+
+
+def extrair_primeiro_link(texto):
+    if not texto:
+        return ""
+    m = re.search(r"https?://[^\s)>\"]+", str(texto))
+    if not m:
+        return ""
+    return m.group(0).rstrip(".,;)")
+
+
+def limpar_url_produto(url):
+    if not url:
+        return ""
+    url = str(url).strip()
+    # remove lixo comum final
+    url = url.rstrip(".,;)")
+    return url
+
+
 def mensagem_elegivel(texto):
-    """Retorna (ok, preco, motivo, tipo) tipo in {bug_extremo, loq, notebook, None}"""
+    """Retorna (ok, preco, motivo, tipo)
+    tipo in {bug, loq, notebook, None}
+    """
     if not texto:
         return False, None, "vazio", None
     preco = extrair_preco(texto)
     t = str(texto)
     loq = eh_lenovo_loq(t)
-
-    # PRIORIDADE 1: bug extremo
-    bug_sinal = tem_sinal_bug(t)
     alto_valor = tem_item_alto_valor(t)
-    preco_bug = preco is not None and float(CONFIG.get("bug_extremo_preco_min", 0.5)) <= preco <= float(CONFIG.get("bug_extremo_preco_max", 150))
-    if (bug_sinal or preco_bug) and alto_valor and not contem_proibida_bug_extremo(t):
-        if bug_sinal or preco_bug:
-            return True, preco, "bug_extremo", "bug_extremo"
+    bug_explicito = tem_sinal_bug_explicito(t)
 
-    # PRIORIDADE 2: notebooks/LOQ (filtro de proibidas mais estrito)
+    # REGRA 1: BUG (rigoroso)
+    # - preco real entre R$1 e R$120 para item de alto valor (nao acessorio barato) OU
+    # - texto contem explicitamente erro de preco/preco errado/bugou/bug de preco
+    preco_bug = preco is not None and 1.0 <= preco <= 120.0
+    if (preco_bug and alto_valor and not eh_acessorio_barato(t)) or bug_explicito:
+        # se for so bug explicito mas sem ser produto relevante, ainda exige contexto minimo
+        if bug_explicito and not (alto_valor or contem_palavra_chave_notebook(t)):
+            # bug explicito em algo irrelevante: ignora
+            pass
+        else:
+            # se preco_bug mas nao alto_valor, nao chama de bug
+            if preco_bug and not alto_valor:
+                pass
+            elif bug_explicito or (preco_bug and alto_valor and not eh_acessorio_barato(t)):
+                # para bug explicito, aceita se tem alto valor/notebook OU preco baixo
+                if bug_explicito and not (alto_valor or contem_palavra_chave_notebook(t) or (preco is not None and preco <= 120)):
+                    return False, preco, "bug_sem_contexto", None
+                if preco is not None and preco > 120 and bug_explicito and (alto_valor or contem_palavra_chave_notebook(t)):
+                    # bug explicito com preco > 120 ainda e BUG? prompt diz "OU se o texto contiver explicitamente..."
+                    return True, preco, "bug_explicito", "bug"
+                if preco_bug and alto_valor and not eh_acessorio_barato(t):
+                    return True, preco, "bug_preco_baixo", "bug"
+                if bug_explicito and (alto_valor or contem_palavra_chave_notebook(t)):
+                    return True, preco, "bug_explicito", "bug"
+                # fallback: se chegou aqui por bug_explicito puro sem preco e sem contexto, nao marca
+                return False, preco, "bug_sem_contexto", None
+
+    # REGRA 2: promocao normal notebook/LOQ (sem chamar de bug)
     if contem_palavra_proibida(t):
         return False, preco, "proibida", None
     if not contem_palavra_chave_notebook(t):
@@ -181,8 +359,6 @@ def mensagem_elegivel(texto):
             return True, preco, "ok", tipo
         return False, preco, "preco_fora", tipo
 
-    if tem_sinal_bug(t):
-        return True, None, "bug_sem_preco", tipo
     return False, None, "sem_preco", tipo
 
 
@@ -204,16 +380,57 @@ def chave_msg(origem, identificador, texto):
     return hashlib.sha1(base).hexdigest()
 
 
-def enviar_telegram(texto, origem=""):
+def enviar_telegram(texto=None, origem="", foto=None, caption=None):
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         log.warning("TELEGRAM_TOKEN/TELEGRAM_CHAT_ID vazio; alerta nao enviado (%s)", origem)
         return False
+
+    # preferir sendPhoto quando houver foto
+    if foto:
+        url = f"https://api.telegram.org/bot{token}/sendPhoto"
+        payload = {
+            "chat_id": chat_id,
+            "photo": foto,
+            "caption": (caption or texto or "")[:1024],
+            "parse_mode": "HTML",
+            "disable_notification": False,
+        }
+        try:
+            r = requests.post(url, json=payload, timeout=20)
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("ok"):
+                    log.info("Alerta enviado com foto (%s)", origem)
+                    return True
+            # fallback: tenta baixar e enviar como multipart
+            try:
+                img = requests.get(foto, timeout=15, headers={"User-Agent": "Mozilla/5.0"}).content
+                if img and len(img) > 1000:
+                    files = {"photo": ("foto.jpg", img, "image/jpeg")}
+                    data = {
+                        "chat_id": chat_id,
+                        "caption": (caption or texto or "")[:1024],
+                        "parse_mode": "HTML",
+                    }
+                    r2 = requests.post(f"https://api.telegram.org/bot{token}/sendPhoto", data=data, files=files, timeout=25)
+                    if r2.status_code == 200 and r2.json().get("ok"):
+                        log.info("Alerta enviado com foto upload (%s)", origem)
+                        return True
+            except Exception as e:
+                log.warning("Fallback upload foto falhou (%s): %s", origem, e)
+            log.warning("sendPhoto falhou (%s): %s", origem, (r.text or "")[:200])
+            # cai para texto
+        except Exception as e:
+            log.warning("Erro sendPhoto (%s): %s", origem, e)
+
+    # fallback texto
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
-        "text": texto[:4000],
+        "text": (texto or caption or "")[:4000],
+        "parse_mode": "HTML",
         "disable_web_page_preview": False,
     }
     try:
@@ -236,32 +453,54 @@ def formatar_preco(preco):
     return f"R$ {preco:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def formatar_alerta_telegram(texto, link, preco, origem, tipo=None):
-    linhas = []
-    if tipo == "bug_extremo":
-        linhas.append("🚨🚨 BUG EXTREMO DE R$ 1 DETECTADO! 🚨🚨")
-        linhas.append("")
+def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
+    nome = limpar_nome_produto(texto)
+    if tipo == "bug":
+        titulo = f"🚨 ⚠️ <b>BUG</b> ⚠️ {html.escape(nome)}"
     elif tipo == "loq":
-        linhas.append("🔥 ALERTA ESPECIAL LENOVO LOQ (ATÉ 4.3K)!")
-        linhas.append("")
-        linhas.append("🚨 NOTEBOOK DETECTADO EM TEMPO REAL!")
-        linhas.append("")
+        titulo = f"🔥 <b>LENOVO LOQ</b> | {html.escape(nome)}"
     else:
-        linhas.append("💻 NOTEBOOK ABAIXO DE 4K")
-        linhas.append("")
-        linhas.append("🚨 NOTEBOOK DETECTADO EM TEMPO REAL!")
-        linhas.append("")
+        titulo = f"💻 <b>NOTEBOOK</b> | {html.escape(nome)}"
 
+    linhas = [titulo]
     if preco is not None:
-        linhas.append(f"Preço: {formatar_preco(preco)}")
-        linhas.append("")
-    linhas.append(str(texto or "").strip()[:3200])
-    if link:
-        linhas.append("")
-        linhas.append(f"Link: {link}")
-    linhas.append("")
-    linhas.append(f"Origem: {origem}")
+        linhas.append(f"💰 <b>Preço Atual:</b> {formatar_preco(preco)}")
+    else:
+        linhas.append("💰 <b>Preço Atual:</b> ver no link")
+
+    if cupom:
+        linhas.append(f"🎟️ <b>Cupom:</b> <code>{html.escape(str(cupom).strip())}</code>")
+
+    link_limpo = limpar_url_produto(link)
+    if link_limpo:
+        linhas.append(f"🔗 <b>Link:</b> {html.escape(link_limpo)}")
+
+    if link_cupom:
+        linhas.append(f"🎟️ <b>Resgatar Cupom:</b> {html.escape(limpar_url_produto(link_cupom))}")
+
+    canal_nome = canal or origem or ""
+    canal_nome = str(canal_nome).strip()
+    if canal_nome.startswith("Telegram web @"):
+        canal_nome = "@" + canal_nome.replace("Telegram web @", "", 1)
+    elif canal_nome.startswith("Telegram @"):
+        canal_nome = "@" + canal_nome.replace("Telegram @", "", 1)
+    elif canal_nome.startswith("@"):
+        pass
+    else:
+        # tenta extrair @
+        m = re.search(r"@([A-Za-z0-9_]+)", str(origem))
+        if m:
+            canal_nome = "@" + m.group(1)
+    if canal_nome and not canal_nome.startswith("@") and "Mercado Livre" not in canal_nome:
+        canal_nome = "@" + canal_nome
+    if canal_nome:
+        linhas.append(f"📢 <b>Canal:</b> {html.escape(canal_nome)}")
+
     return "\n".join(linhas)
+
+
+def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
+    return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal)
 
 
 # --------------------- MOTOR 1: TELEGRAM TEMPO REAL (MTProto) ---------------------
@@ -357,15 +596,38 @@ async def motor_telegram():
                     if username:
                         link = f"https://t.me/{username}/{msg.id}"
                         origem = f"Telegram @{username}"
+                        canal = f"@{username}"
                     else:
                         titulo = getattr(chat, "title", "canal")
                         link = ""
                         origem = f"Telegram {titulo}"
+                        canal = f"@{titulo}" if titulo else origem
+                    # tenta pegar link externo do texto
+                    link_ext = extrair_primeiro_link(texto)
+                    link_cupom = extrair_link_cupom(texto)
+                    link_final = link_cupom if (link_cupom and "cupom" in normalizar(texto[:50]).lower()) else (link_ext or link)
+                    if link_cupom and link_cupom == link_final:
+                        # se pegou cupom como link principal, tenta achar outro link produto
+                        outros = [u.rstrip(".,;)") for u in re.findall(r"https?://[^\s)>\"]+", texto) if u.rstrip(".,;)") != link_cupom]
+                        link_prod = outros[0] if outros else link
+                    else:
+                        link_prod = link_ext or link
+                        # se houver link de cupom separado, mantem
+                    cupom = extrair_cupom(texto)
                     chave = chave_msg("tg", f"{getattr(chat,'id','?')}:{msg.id}", texto)
                     if ja_enviado(chave):
                         return
-                    alerta = formatar_alerta_telegram(texto, link, preco, origem, tipo=tipo)
-                    enviar_telegram(alerta, origem=origem)
+                    alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal)
+                    # tenta foto
+                    foto = None
+                    try:
+                        if msg.photo:
+                            # telethon pode baixar; mas aqui e async handler sem salvar facil.
+                            # fallback: sem foto direta por enquanto (MTProto desativado no ambiente atual)
+                            foto = None
+                    except Exception:
+                        foto = None
+                    enviar_telegram(caption=alerta, origem=origem, foto=foto)
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
@@ -444,13 +706,10 @@ def _parse_preco_container(container):
             except Exception:
                 pass
     txt = container.get_text(" ", strip=True)
-    m = re.search(r"R\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", txt)
+    m = re.search(r"R\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", txt)
     if m:
-        bruto = m.group(1).replace(".", "").replace(",", ".")
-        try:
-            return float(bruto)
-        except Exception:
-            return None
+        bruto = m.group(1)
+        return _parse_brl(bruto)
     return None
 
 
@@ -500,6 +759,12 @@ def extrair_itens_ml_html(html, origem_url=""):
 
             preco = _parse_preco_container(card)
             original = _parse_preco_original_container(card)
+            img = card.select_one("img")
+            foto = None
+            if img:
+                foto = img.get("data-src") or img.get("src")
+                if foto and foto.startswith("data:"):
+                    foto = None
 
             txt = card.get_text(" ", strip=True).lower()
             oficial = ("loja oficial" in txt) or ("por mercado livre" in txt) or ("vendido por mercado livre" in txt)
@@ -520,55 +785,10 @@ def extrair_itens_ml_html(html, origem_url=""):
                 "tags": ["official_store"] if oficial else [],
                 "seller": {"seller_reputation": {}},
                 "source_page": origem_url,
+                "image": foto,
             })
         except Exception:
             continue
-
-    if not itens:
-        for script in soup.select("script[type='application/ld+json']"):
-            try:
-                data = json.loads(script.string or "{}")
-            except Exception:
-                continue
-            objs = data if isinstance(data, list) else [data]
-            for obj in list(objs):
-                if isinstance(obj, dict) and isinstance(obj.get("@graph"), list):
-                    objs.extend(obj.get("@graph"))
-            for d in objs:
-                if not isinstance(d, dict):
-                    continue
-                tipo = d.get("@type")
-                if tipo not in ("Product", "IndividualProduct", "Offer") and "offers" not in d and "name" not in d:
-                    continue
-                nome = str(d.get("name") or "").strip()
-                offers = d.get("offers") or {}
-                if isinstance(offers, list):
-                    offers = offers[0] if offers else {}
-                if not isinstance(offers, dict):
-                    offers = {}
-                preco = None
-                if offers.get("price") is not None:
-                    try:
-                        preco = float(offers.get("price"))
-                    except Exception:
-                        preco = extrair_preco(str(offers.get("price")))
-                url = d.get("url") or offers.get("url") or origem_url
-                if nome and preco is not None:
-                    item_id = hashlib.sha1(str(url).encode()).hexdigest()[:16]
-                    if item_id in vistos:
-                        continue
-                    vistos.add(item_id)
-                    itens.append({
-                        "id": item_id,
-                        "title": nome,
-                        "price": preco,
-                        "original_price": None,
-                        "permalink": str(url),
-                        "official_store_id": None,
-                        "tags": [],
-                        "seller": {"seller_reputation": {}},
-                        "source_page": origem_url,
-                    })
     return itens
 
 
@@ -605,14 +825,12 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
 
         loq = eh_lenovo_loq(titulo)
         eh_notebook = contem_palavra_chave_notebook(titulo) or "notebook" in tnorm
+        alto_valor = tem_item_alto_valor(titulo)
 
         preco_max_bug = float(CONFIG.get("bug_extremo_ml_preco_max", 120))
-        desconto_min = float(CONFIG.get("bug_extremo_ml_desconto_min", 85))
         bug_preco = 1.0 <= preco <= preco_max_bug
-        bug_desconto = desc is not None and desc >= desconto_min
-        if (bug_preco or bug_desconto) and (tem_item_alto_valor(titulo) or eh_notebook):
-            if not contem_proibida_bug_extremo(titulo):
-                return True, preco, "bug_extremo_ml"
+        if bug_preco and alto_valor and not eh_acessorio_barato(titulo):
+            return True, preco, "bug"
 
         if eh_notebook and not contem_palavra_proibida(titulo):
             minimo = float(CONFIG.get("preco_minimo", 1))
@@ -654,6 +872,7 @@ def _buscar_ml_api_queries():
                     "tags": it.get("tags") or [],
                     "seller": it.get("seller") or {},
                     "fonte_tipo": tipo,
+                    "image": it.get("thumbnail"),
                 })
         except Exception as e:
             log.warning("Erro ML API %s: %s", tipo, e)
@@ -703,33 +922,14 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
             titulo = str(item.get("title") or "").strip()
             item_id = str(item.get("id") or "")
             permalink = str(item.get("permalink") or "")
-            original = item.get("original_price")
             chave = chave_msg("ml-html", item_id or permalink, titulo)
             if ja_enviado(chave):
                 continue
 
-            if tipo == "bug_extremo_ml":
-                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - ofertas/bug", tipo="bug_extremo")
-                if original:
-                    try:
-                        origf = float(original)
-                        if origf > preco:
-                            texto_alerta = texto_alerta.replace(
-                                f"Preço: {formatar_preco(preco)}",
-                                f"Preço: {formatar_preco(preco)} (era {formatar_preco(origf)})",
-                            )
-                    except Exception:
-                        pass
-                texto_alerta = texto_alerta.replace(
-                    "🚨🚨 BUG EXTREMO DE R$ 1 DETECTADO! 🚨🚨",
-                    "🚨🚨 BUG OFICIAL NO MERCADO LIVRE (R$ 1 A R$ 120)! 🚨🚨",
-                )
-            elif tipo == "loq":
-                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - LOQ", tipo="loq")
-            else:
-                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - notebook", tipo="notebook")
-
-            if enviar_telegram(texto_alerta, origem=f"Mercado Livre {tipo}"):
+            canal = "Mercado Livre"
+            alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal)
+            foto = item.get("image")
+            if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto):
                 novos += 1
                 enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": permalink})
                 if limite_envio is not None and novos >= limite_envio:
@@ -742,6 +942,35 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
 # --------------------- MOTOR 3: TELEGRAM WEB PUBLICO (sem API_ID) ---------------------
 
 TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita"]
+
+
+def extrair_foto_tg_web(wrap):
+    # background-image:url('...')
+    node = wrap.select_one(".tgme_widget_message_photo_wrap")
+    if node:
+        style = node.get("style") or ""
+        m = re.search(r"background-image:url\('([^']+)'\)", style)
+        if m:
+            return m.group(1)
+    img = wrap.select_one(".tgme_widget_message_photo_wrap img") or wrap.select_one("img.tgme_widget_message_photo") or wrap.select_one("a.tgme_widget_message_photo_wrap img")
+    if img:
+        src = img.get("src")
+        if src and src.startswith("http"):
+            return src
+    # link preview image
+    prev = wrap.select_one(".link_preview_image") or wrap.select_one(".tgme_widget_message_link_preview")
+    if prev:
+        style = prev.get("style") or ""
+        m = re.search(r"background-image:url\('([^']+)'\)", style)
+        if m:
+            return m.group(1)
+    og = wrap.select_one("i.link_preview_right_image") or wrap.select_one(".link_preview_right_image")
+    if og:
+        style = og.get("style") or ""
+        m = re.search(r"background-image:url\('([^']+)'\)", style)
+        if m:
+            return m.group(1)
+    return None
 
 
 def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
@@ -780,12 +1009,20 @@ def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
                         href = (a.get("href") or "").strip()
                         if href.startswith("http") and not href.startswith("https://t.me/") and not href.startswith("https://telegram.me/"):
                             links_ext.append(href)
-                    link = links_ext[0] if links_ext else link_msg
+                    link_produto = links_ext[0] if links_ext else link_msg
+                    link_cupom = extrair_link_cupom(texto)
+                    # se o primeiro link for claramente de cupom e houver outro, separa
+                    if link_cupom and link_produto == link_cupom and len(links_ext) > 1:
+                        link_produto = links_ext[1]
+                    foto = extrair_foto_tg_web(wrap)
                     encontrados.append({
                         "canal": canal,
                         "texto": texto,
-                        "link": link,
+                        "link": link_produto,
+                        "link_cupom": (link_cupom if link_cupom and link_cupom != link_produto else ""),
+                        "cupom": extrair_cupom(texto),
                         "id": data_post or hashlib.sha1(texto.encode("utf-8", errors="ignore")).hexdigest()[:16],
+                        "foto": foto,
                     })
                     count += 1
                 except Exception:
@@ -811,10 +1048,13 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             if ja_enviado(chave):
                 continue
             origem = f"Telegram web @{canal}"
-            alerta = formatar_alerta_telegram(texto, link, preco, origem, tipo=tipo)
-            if enviar_telegram(alerta, origem=origem):
+            alerta = formatar_alerta_telegram(
+                texto, link, preco, origem, tipo=tipo,
+                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}"
+            )
+            if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto")):
                 novos += 1
-                enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link, "trecho": texto[:140]})
+                enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
                     break
         except Exception as e:
