@@ -2,19 +2,13 @@ STATUS - cacador-de-bugs
 Atualizado: 2026-03-17
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: c0defb6 "Consolida todas as regras de filtro, queda >=70%, layout minimalista e Telethon ao vivo" (pushed).
-- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Telethon MTProto ATIVO (logs confirmaram 6 canais/grupos em tempo real). TELETHON_SESSION/API_ID/API_HASH configurados no Render.
-- Regras consolidadas no app.py (py_compile OK, smoke tests OK):
-  - Telethon prioritario: fallback web t.me/s e /buscar-agora web desativados quando Telethon ativo.
-  - Limpeza de assinaturas/rodapes/cupons antes de analisar.
-  - Bloqueio vitrines/top/achados/listas/cupons/compre-leve. Jogos/brinquedos bloqueados (excecao so erro de preco/preco errado/bugou ou R$1-10 => BUG EXTREMO). Superfluos bloqueados (excecao R$1-15 => BUG EXTREMO).
-  - Regra A (BUG EXTREMO exclusivo): item caro real R$1-120 ou texto literal erro de preco/preco errado/bugou.
-  - Regra B (promo normal, sem tag): queda brusca so com comparacao explicita e desconto real >=70%.
-  - Regra C (promo normal, sem tag): LOQ R$121-4300; notebooks R$121-4000.
-  - Dedup por URL normalizada (sem params) + titulo; alertados.json; layout minimalista HTML/photo.
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit pushed: c0defb6 "Consolida todas as regras de filtro, queda >=70%, layout minimalista e Telethon ao vivo". (ha commit local f5fd3fc STATUS nao pushed)
+- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com LIVE (200 em / e /teste e /buscar-agora). Telethon MTProto ATIVO (logs anteriores: 6 canais/grupos em tempo real).
+- Regras consolidadas no app.py (py_compile OK).
+- Teste E2E local (2026-03-17): "Achados de games PS5... Elden Ring - R$ 88" => BLOQUEADO (bloqueio_jogo). "Combo Eudora Siage de 149,90 por 63,02" => BLOQUEADO (sem_regra/preco nao parseado sem R$). "Camiseta Basica de R$ 73,00 por R$ 20,00" => PASSOU (queda_brusca, sem tag BUG). "Guarda-Roupa Casal 6 Portas R$ 19,90 ..." => PASSOU como BUG EXTREMO (bug_preco_baixo) e 1 mensagem real de validacao enviada ao Telegram com sucesso.
 - RENDER_API_KEY removida do .env local.
 
 PENDENTE
-- Confirmar deploy live/logs do commit c0defb6 no Render (sem RENDER_API_KEY local nao da para consultar API; auto-deploy GitHub deve disparar). Verificar no painel/logs do Render.
+- Confirmar no painel Render que deploy do commit c0defb6 esta live (API key removida localmente).
 - Revogar RENDER_API_KEY no painel da Render.
-- Validar em producao que falsos positivos (TOP achados, jogos, brinquedos, quedas <70%) pararam.
+- Monitorar falsos positivos em producao.
