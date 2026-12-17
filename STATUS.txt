@@ -2,15 +2,19 @@ STATUS - cacador-de-bugs
 Atualizado: 2026-03-17
 
 FEITO
-- Projeto reestruturado (Flask + Telethon/MTProto + Telegram web + ML HTML), deps/config/.gitignore/gerar_sessao.py prontos.
-- Repo GitHub: https://github.com/Hayashinkisu/cacador-de-bugs (main). Último commit pushed: 2ceb448.
-- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) LIVE em https://cacador-de-bugs.onrender.com. /teste e /buscar-agora funcionaram; TG web enviando alertas reais.
-- Dedup por URL/título, layout minimalista (BUG EXTREMO só para bug real), filtros base.
-- (LOCAL, NÃO COMMITADO) Aplicadas 4 travas anti-falso-positivo no app.py: bloqueio jogos/listas/cupons/compre-leve/PS5 jogo/controle/capa/película; console/TV/celular só específicos (smart tv / modelos / console ps5|playstation 5|xbox series|nintendo switch); queda brusca só com comparação explícita (de/era/antes/agora/->/% off) e desconto >=65%; limpeza de rodapé de cupom antes da análise; encoding UTF-8 mantido. py_compile OK + smoke tests OK.
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: c0defb6 "Consolida todas as regras de filtro, queda >=70%, layout minimalista e Telethon ao vivo" (pushed).
+- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Telethon MTProto ATIVO (logs confirmaram 6 canais/grupos em tempo real). TELETHON_SESSION/API_ID/API_HASH configurados no Render.
+- Regras consolidadas no app.py (py_compile OK, smoke tests OK):
+  - Telethon prioritario: fallback web t.me/s e /buscar-agora web desativados quando Telethon ativo.
+  - Limpeza de assinaturas/rodapes/cupons antes de analisar.
+  - Bloqueio vitrines/top/achados/listas/cupons/compre-leve. Jogos/brinquedos bloqueados (excecao so erro de preco/preco errado/bugou ou R$1-10 => BUG EXTREMO). Superfluos bloqueados (excecao R$1-15 => BUG EXTREMO).
+  - Regra A (BUG EXTREMO exclusivo): item caro real R$1-120 ou texto literal erro de preco/preco errado/bugou.
+  - Regra B (promo normal, sem tag): queda brusca so com comparacao explicita e desconto real >=70%.
+  - Regra C (promo normal, sem tag): LOQ R$121-4300; notebooks R$121-4000.
+  - Dedup por URL normalizada (sem params) + titulo; alertados.json; layout minimalista HTML/photo.
+- RENDER_API_KEY removida do .env local.
 
 PENDENTE
-- Confirmar e fazer: git commit/push ("Bloqueia jogos PS5, listas de cupons, compre 2 e corrige encoding UTF-8") + deploy Render + teste /buscar-agora + conferir logs.
-- TELETHON_SESSION vazio (não recuperável localmente; sem arquivos *.session). Usuário precisa colar a session para ativar MTProto; atualizar .env + Render.
-- Segurança: RENDER_API_KEY (rnd_Zbg...) ainda está no .env; usuário pediu revogar/remover. Não removi/revoguei.
-- ML segue bloqueado (HTTP 403) no Render (instável).
-- Validar em produção que falsos positivos (jogos PS5, listas de cupom, compre 2 leve 3, TVs/celulares genéricos) pararam.
+- Confirmar deploy live/logs do commit c0defb6 no Render (sem RENDER_API_KEY local nao da para consultar API; auto-deploy GitHub deve disparar). Verificar no painel/logs do Render.
+- Revogar RENDER_API_KEY no painel da Render.
+- Validar em producao que falsos positivos (TOP achados, jogos, brinquedos, quedas <70%) pararam.
