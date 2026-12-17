@@ -187,8 +187,64 @@ def normalizar(texto):
     return t.translate(rep)
 
 
-def _extrair_todos_precos(texto):
+def _normalizar_para_termos(texto):
+    t = normalizar(texto)
+    t = "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _contem_termo(texto, termos):
+    t = _normalizar_para_termos(texto)
+    if not t:
+        return False
+    for termo in termos or []:
+        tn = _normalizar_para_termos(termo)
+        if not tn:
+            continue
+        padrao = r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])"
+        if re.search(padrao, t):
+            return True
+    return False
+
+
+def _remover_ruido_preco(texto):
+    """Remove valores de parcelas e frete para nao confundir com preco final do produto."""
     t = str(texto or "")
+    num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:[.,][0-9]{1,2})?"
+    # parcelas: "12x de R$ 99,90", "em ate 10x sem juros de R$ 9,90", "12x R$ 9,90"
+    t = re.sub(
+        rf"(?i)\b(?:em\s+)?(?:at[eé]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aã]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
+        " ",
+        t,
+    )
+    # "frete R$ 9,90", "frete de R$ 9,90", "entrega: R$ 9,90"
+    t = re.sub(
+        rf"(?i)\b(?:frete|entrega)\b(?:\s+(?:gr[aá]tis))?(?:\s*(?:de|por|a partir de|:))?\s*r\$\s*(?:{num})",
+        " ",
+        t,
+    )
+    # "R$ 9,90 de frete" / "R$ 9,90 frete"
+    t = re.sub(
+        rf"(?i)r\$\s*(?:{num})\s*(?:de\s+)?(?:frete|entrega)\b",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\br\$\s*(?:{num})\s*(?:(?:de\s+)?off\b|de\s+(?:cupom|cupons|desconto|economia|cashback)\b)",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\b(?:cupom|cupons|desconto|economize|economia|cashback)\b(?:\s+de\s+desconto)?(?:\s+(?:de|no\s+valor\s+de))?\s*:?\s*r\$\s*(?:{num})(?:\s+(?:de\s+)?off\b)?",
+        " ",
+        t,
+    )
+    return t
+
+
+def _extrair_todos_precos(texto):
+    t = _remover_ruido_preco(texto)
     precos = []
     for m in re.finditer(r"(?:(\d{1,2})\s*x\s*(?:de)?\s*)?(r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?))", t, re.IGNORECASE):
         if m.group(1):
@@ -204,12 +260,12 @@ def _extrair_todos_precos(texto):
 
 def extrair_preco_atual_e_antigo(texto):
     """Retorna (atual, antigo) apenas quando houver comparacao explicita de preco."""
-    t = str(texto or "")
-    tem_comparacao = bool(re.search(r"(?i)(\bde\s*r\$|\bera\s*r\$|\bantes\b|\bagora\b|\bpor\s*r?\$|\b->\b|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
+    t = _remover_ruido_preco(texto)
+    tem_comparacao = bool(re.search(r"(?i)(\bde\s*:?\s*r\$|\bera\s*:?\s*r\$|\bantes\b|\bagora\b|\bpor\s+(?:apenas\s+)?r?\$|->|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
     if not tem_comparacao:
         return (None, None)
 
-    m = re.search(r"(?i)\bde\s*r\$\s*([0-9\.,]+)\s*(?:por|sai por|fica por|agora|caiu para)\s*r\$\s*([0-9\.,]+)", t)
+    m = re.search(r"(?i)\bde\s*:?\s*r\$\s*([0-9\.,]+)\s*(?:por(?:\s+apenas)?|sai por|fica por|agora|caiu para|->|→)\s*:?\s*r\$\s*([0-9\.,]+)", t)
     if m:
         antigo = _parse_brl(m.group(1))
         atual = _parse_brl(m.group(2))
@@ -230,7 +286,7 @@ def extrair_preco_atual_e_antigo(texto):
                 return b, a
             if b > a:
                 return a, b
-    m4 = re.search(r"(?i)(?:por|agora|sai por|fica por)\s*:?\s*r\$\s*([0-9\.,]+)", t)
+    m4 = re.search(r"(?i)(?:por(?:\s+apenas)?|agora|sai por|fica por)\s*:?\s*r\$\s*([0-9\.,]+)", t)
     if m4:
         atual = _parse_brl(m4.group(1))
         precos = _extrair_todos_precos(t)
@@ -242,7 +298,7 @@ def extrair_preco_atual_e_antigo(texto):
 
 def extrair_preco(texto):
     """Extrai preco em BRL. Corrige casos como R$ 1480 (nao 148)."""
-    t = str(texto or "")
+    t = _remover_ruido_preco(texto)
     m_por = re.search(
         r"(?:por|sai por|fica por|por apenas|agora|caiu para)\s*:?\s*r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
         t,
@@ -329,13 +385,113 @@ def contem_palavra_proibida(texto):
 
 
 def contem_proibida_bug_extremo(texto):
-    return contem_alguma(texto, CONFIG.get("palavras_proibidas_bug_extremo", []))
+    return _contem_termo(texto, CONFIG.get("palavras_proibidas_bug_extremo", []))
 
 
 SUPERFLUOS = [
     "ventoinha", "cooler", "fan", "mouse", "mousepad", "cabo", "adaptador",
     "capinha", "capa", "pelicula", "película", "adesivo", "parafuso", "suporte", "chaveiro",
 ]
+
+TERMOS_FORA_NICHO = [
+    "ventoinha", "cooler", "fan",
+    "comida", "chocolate", "whey", "suplemento", "cafe", "prato", "copo", "talher",
+    "panela", "frigideira",
+    "roupa", "camiseta", "camisa", "calca", "vestido", "blusa", "blusinha", "jaqueta",
+    "moletom", "bermuda", "shorts", "pijama", "cueca", "sutia", "sandalia", "tenis",
+    "sapato", "calcado", "botina", "moda fitness",
+    "cosmetico", "perfume", "maquiagem", "batom", "creme", "shampoo", "condicionador",
+    "sabonete", "desodorante", "hidratante", "esmalte", "fralda", "absorvente",
+    "escova de dente", "pasta de dente",
+    "brinquedo", "lego", "boneco", "boneca", "carrinho", "hot wheels", "pelucia",
+    "quebra cabeca", "funko", "barbie", "nerf", "jogo de tabuleiro",
+    "mochila", "bolsa", "mala de viagem",
+    "livro", "caneta", "caderno", "papelaria",
+    "furadeira", "parafusadeira", "ferramenta", "jardim", "racao", "coleira",
+    "detergente", "desinfetante", "papel higienico", "produto de limpeza",
+    "violao", "guitarra", "instrumento musical", "bicicleta", "patinete",
+    "pneu", "oleo de motor", "automotivo", "tinta", "cimento", "porcelanato",
+]
+
+TERMOS_JOGOS_TITULOS = [
+    "god of war", "ragnarok", "spider man", "the last of us", "horizon",
+    "gran turismo", "ea sports fc", "fifa", "hogwarts", "resident evil",
+    "mortal kombat", "final fantasy", "cyberpunk", "gta", "zelda", "mario",
+    "pokemon", "wukong", "call of duty", "assassin s creed", "assassins creed",
+    "elden ring",
+]
+
+TERMOS_JOGOS = TERMOS_JOGOS_TITULOS + [
+    "edicao", "edicoes", "edition", "midia fisica", "disco",
+    "jogo", "jogos", "game", "games", "playstation hits",
+    "ps4", "playstation 4", "xbox one", "xbox 360", "ps3", "playstation 3",
+    "gift card", "assinatura ps plus", "game pass",
+]
+
+TERMOS_PLATAFORMA_CONSOLE = [
+    "ps5", "ps 5", "playstation 5", "playstation5", "xbox series", "nintendo switch",
+]
+
+TERMOS_NAO_PRODUTO = [
+    "gift card", "cartao presente", "vale presente", "vale compras", "voucher",
+    "assinatura ps plus", "playstation plus", "game pass", "xbox game pass", "xbox live",
+    "recarga", "ingresso", "passagem aerea", "seguro", "consorcio",
+    "emprestimo", "financiamento",
+]
+
+TERMOS_TITULO_GENERICO = {
+    "promocao", "promocoes", "promo", "promos", "oferta", "ofertas", "ofertao",
+    "relampago", "imperdivel", "imperdiveis", "queima", "estoque", "liquidacao", "liquidacoes",
+    "desconto", "descontos", "cupom", "cupons", "frete", "gratis", "off",
+    "aproveite", "aproveita", "confira", "corre", "correndo", "clique", "link",
+    "agora", "hoje", "dia", "dias", "semana", "so", "apenas", "super", "mega", "hiper",
+    "achados", "achadinhos", "selecao", "resumo", "lista", "top", "melhor", "melhores",
+    "barato", "barata", "arrasou", "ultimas", "ultima", "unidades", "unidade", "limitado", "limitada",
+    "geral", "total", "todos", "todas", "para", "com", "sem", "por", "de", "da", "do", "das", "dos",
+    "em", "no", "na", "nos", "nas", "e", "ou", "a", "o", "as", "os", "um", "uma",
+    "pix", "cartao", "boleto", "amazon", "shopee", "magalu", "magazine", "luiza",
+    "mercado", "livre", "mercadolivre", "aliexpress", "shein", "americanas",
+    "casas", "bahia", "ponto", "frio",
+}
+
+
+def eh_console_valido(texto):
+    if _contem_termo(texto, TERMOS_NAO_PRODUTO):
+        return False
+    if not _contem_termo(texto, ["console", "bundle"]):
+        return False
+    if not _contem_termo(texto, TERMOS_PLATAFORMA_CONSOLE):
+        return False
+    if _contem_termo(texto, TERMOS_JOGOS):
+        return False
+    if _contem_termo(texto, TERMOS_FORA_NICHO):
+        return False
+    return True
+
+
+def produto_em_nicho(texto):
+    if _contem_termo(texto, TERMOS_NAO_PRODUTO):
+        return False
+    t = _normalizar_para_termos(texto)
+    t_sem_colisoes = re.sub(r"\bguarda roupas?\b", "guarda movel", t)
+    t_sem_colisoes = re.sub(
+        r"\b(?:lavadora e secadora|maquina de lavar e secar|maquina de lavar|lava e seca|lavadora|tanquinho)(?:\s+de)?\s+roupas?\b",
+        "lavadora",
+        t_sem_colisoes,
+    )
+    t_sem_colisoes = re.sub(r"\bprato (?:giratorio|rotativo)\b", " ", t_sem_colisoes)
+    t_sem_colisoes = re.sub(r"\bporta (?:copos?|pratos?|talheres?)\b", "porta", t_sem_colisoes)
+    if re.search(r"\bcafeteiras?\b", t_sem_colisoes):
+        t_sem_colisoes = re.sub(r"\bcafes?\b", " ", t_sem_colisoes)
+    if _contem_termo(t_sem_colisoes, TERMOS_FORA_NICHO):
+        return False
+    if eh_console_valido(texto):
+        return True
+    if _contem_termo(texto, TERMOS_JOGOS_TITULOS):
+        return False
+    if _contem_termo(texto, TERMOS_PLATAFORMA_CONSOLE):
+        return False
+    return contem_palavra_chave_nicho(texto)
 
 
 def eh_lenovo_loq(texto):
@@ -346,8 +502,7 @@ def eh_lenovo_loq(texto):
 
 
 def tem_sinal_bug_explicito(texto):
-    t = normalizar(texto)
-    return any(x in t for x in ["erro de preco", "preco errado", "bugou"])
+    return _contem_termo(texto, ["erro de preco", "preco errado", "bugou"])
 
 
 def tem_sinal_bug(texto):
@@ -406,18 +561,16 @@ def tem_item_alto_valor(texto):
 
 
 def eh_superfluo(texto):
-    t = normalizar(texto)
-    return any(x in t for x in SUPERFLUOS)
+    return _contem_termo(texto, SUPERFLUOS)
 
 
 def eh_acessorio_barato(texto):
-    t = normalizar(texto)
     acessorios = [
         "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
         "controle remoto", "parafuso", "puxador", "dobradiça", "dobradica", "rodízio", "rodizio",
-        "borracha", "filtro", "suporte", "case", "bumper", "pelicula",
+        "borracha", "filtro", "suporte", "case", "bumper",
     ]
-    return any(a in t for a in acessorios)
+    return _contem_termo(texto, acessorios)
 
 
 def limpar_texto_para_analise(texto):
@@ -534,6 +687,15 @@ def nome_produto_valido(texto):
         return len(re.sub(r"[^a-z0-9]", "", t)) >= 2
     return len(t) >= 8 and len(re.sub(r"[^a-z]", "", t)) >= 2
 
+def _titulo_produto_real(texto):
+    nome = limpar_nome_produto(texto)
+    if not nome_produto_valido(nome):
+        return False
+    t = _normalizar_para_termos(nome)
+    tokens = [tok for tok in t.split() if len(tok) >= 2 and tok not in TERMOS_TITULO_GENERICO]
+    return bool(tokens)
+
+
 def extrair_cupom(texto):
     if not texto:
         return ""
@@ -598,7 +760,6 @@ def mensagem_elegivel(texto):
     preco = extrair_preco(t)
     loq = eh_lenovo_loq(nome_limpo)
     notebook_ctx = contem_palavra_chave_notebook(nome_limpo)
-    superfluo = eh_superfluo(nome_limpo)
 
     # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
     if not nome_produto_valido(texto):
@@ -616,33 +777,28 @@ def mensagem_elegivel(texto):
     if any(b in t_norm for b in bloqueios_vitrine):
         return False, preco, "bloqueio_vitrine", None
 
-    # Jogos de videogame (nunca enviar)
-    jogos_kw = [
-        "achados de games", "jogos ", "jogo ", "games ", "game ",
-        "midia fisica", "m?dia f?sica", "seekers edition", "deluxe edition", "standard edition",
-        "elden ring", "playstation hits", "ps4", "xbox one",
-        "gift card", "assinatura ps plus", "game pass",
-    ]
-    if any(k in t_norm for k in jogos_kw):
-        return False, preco, "bloqueio_jogo", None
+    if _contem_termo(nome_limpo, TERMOS_NAO_PRODUTO):
+        return False, preco, "nao_produto", None
 
-    # Brinquedos e infantis (nunca enviar)
-    brinquedos_kw = [
-        "lego", "brinquedo", "brinquedos", "boneco", "boneca", "carrinho",
-        "hot wheels", "pelucia", "pel?cia", "jogo de tabuleiro",
-        "quebra-cabeca", "quebra cabe?a", "quebra-cabe?a",
-        "nerf", "barbie", "funko", "infantil",
-    ]
-    if any(k in t_norm for k in brinquedos_kw):
-        return False, preco, "bloqueio_brinquedo", None
+    preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
+    desconto_q = 0.0
+    if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
+        desconto_q = (preco_antigo_q - preco_atual_q) / preco_antigo_q
+
+    if not produto_em_nicho(nome_limpo):
+        if contem_proibida_bug_extremo(nome_limpo):
+            return False, preco, "acessorio_ou_peca", None
+        if tem_sinal_bug_explicito(t) and preco is not None:
+            return True, preco, "bug_explicito_fora_nicho", "bug"
+        if preco is not None and 1.0 <= preco <= 10.0 and _titulo_produto_real(nome_limpo):
+            return True, preco, "bug_preco_baixo_fora_nicho", "bug"
+        if desconto_q >= 0.90:
+            return True, preco_atual_q, "queda_brusca_fora_nicho", "queda"
+        return False, preco, "fora_dos_nichos", None
 
     # Superfluos baratos (nunca enviar)
-    if superfluo:
+    if eh_superfluo(nome_limpo):
         return False, preco, "superfluo", None
-
-    # NICHO OBRIGATORIO: titulo limpo precisa conter palavra-chave real dos 5 nichos
-    if not contem_palavra_chave_nicho(nome_limpo):
-        return False, preco, "fora_dos_nichos", None
 
     # Nao pode ser acessorio/peca (capa, cabo, pelicula, suporte, controle, reparo etc.)
     if eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
@@ -656,11 +812,8 @@ def mensagem_elegivel(texto):
 
     # REGRA B - QUEDA BRUSCA COMPROVADA >= 65% OFF (de R$ X por R$ Y)
     desconto_min = float(CONFIG.get("bug_extremo_desconto_min", 65)) / 100.0
-    preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
-    if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
-        desconto = (preco_antigo_q - preco_atual_q) / preco_antigo_q
-        if desconto >= desconto_min:
-            return True, preco_atual_q, "queda_brusca", "queda"
+    if preco_atual_q is not None and desconto_q >= desconto_min:
+        return True, preco_atual_q, "queda_brusca", "queda"
 
     # REGRA C - NOTEBOOKS / LENOVO LOQ
     if loq or notebook_ctx:
@@ -1764,15 +1917,20 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
             desc = None
 
         tnorm = normalizar(titulo)
-        bloqueios_jogo_brinquedo = [
-            "jogo ", "games ", "game ", "lego", "brinquedo", "boneco", "boneca",
-            "hot wheels", "pelucia", "funko", "barbie", "nerf", "infantil",
-        ]
-        if any(b in tnorm for b in bloqueios_jogo_brinquedo):
+        if _contem_termo(titulo, TERMOS_NAO_PRODUTO):
             return False, preco, None
 
-        if not contem_palavra_chave_nicho(titulo):
+        if not produto_em_nicho(titulo):
+            if contem_proibida_bug_extremo(titulo):
+                return False, preco, None
+            if tem_sinal_bug_explicito(titulo):
+                return True, preco, "bug"
+            if 1.0 <= preco <= 10.0 and _titulo_produto_real(titulo):
+                return True, preco, "bug"
+            if desc is not None and desc >= 90.0:
+                return True, preco, "queda"
             return False, preco, None
+
         if eh_acessorio_ou_peca(titulo) or eh_acessorio_barato(titulo):
             return False, preco, None
 
