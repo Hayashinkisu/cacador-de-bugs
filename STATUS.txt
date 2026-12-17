@@ -2,13 +2,16 @@ STATUS - cacador-de-bugs
 Atualizado: 2026-03-17
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit pushed: c0defb6 "Consolida todas as regras de filtro, queda >=70%, layout minimalista e Telethon ao vivo". (ha commit local f5fd3fc STATUS nao pushed)
-- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com LIVE (200 em / e /teste e /buscar-agora). Telethon MTProto ATIVO (logs anteriores: 6 canais/grupos em tempo real).
-- Regras consolidadas no app.py (py_compile OK).
-- Teste E2E local (2026-03-17): "Achados de games PS5... Elden Ring - R$ 88" => BLOQUEADO (bloqueio_jogo). "Combo Eudora Siage de 149,90 por 63,02" => BLOQUEADO (sem_regra/preco nao parseado sem R$). "Camiseta Basica de R$ 73,00 por R$ 20,00" => PASSOU (queda_brusca, sem tag BUG). "Guarda-Roupa Casal 6 Portas R$ 19,90 ..." => PASSOU como BUG EXTREMO (bug_preco_baixo) e 1 mensagem real de validacao enviada ao Telegram com sucesso.
-- RENDER_API_KEY removida do .env local.
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 880af8d "Bloqueia banners sem titulo de produto e trava tag BUG EXTREMO" (pushed).
+- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Telethon MTProto ATIVO (6 canais/grupos). Auto-deploy GitHub ligado.
+- Travas finais no app.py (py_compile OK, smoke tests OK):
+  - Exige nome real de produto (bloqueia banner so emoji/cupom/sem titulo) => motivo sem_nome_produto.
+  - BUG EXTREMO so quando: item caro REAL (lista restrita: notebook/macbook/monitor/guarda-roupa/roupeiro/smart tv/iphone/galaxy/poco/redmi/motorola/geladeira/lavadora/maquina de lavar/ar condicionado/cadeira gamer/console ps5/playstation 5/xbox series/nintendo switch/air fryer/micro-ondas/placa de video/processador/tablet/ipad) com preco R$1-120, OU texto literal "erro de preco/preco errado/bugou". Qualquer outro caso sem BUG.
+  - Jogos/brinquedos/superfluos nao viram BUG por preco baixo (so literal erro de preco).
+  - Queda brusca >=70% com comparacao explicita = promo normal (sem tag). LOQ/notebooks faixas normais.
+  - Fallback web desligado quando Telethon ativo. Dedup URL normalizada.
 
 PENDENTE
-- Confirmar no painel Render que deploy do commit c0defb6 esta live (API key removida localmente).
+- Confirmar no painel Render que deploy do 880af8d ficou live.
 - Revogar RENDER_API_KEY no painel da Render.
-- Monitorar falsos positivos em producao.
+- Monitorar producao (falsos positivos).
