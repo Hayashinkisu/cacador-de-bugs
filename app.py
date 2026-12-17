@@ -822,6 +822,8 @@ def formatar_preco(preco):
 
 def _nome_canal(canal=None, origem=""):
     canal_nome = str(canal or origem or "").strip()
+    if canal_nome.lower().startswith("fonte:"):
+        return canal_nome
     if canal_nome.startswith("Telegram web @"):
         canal_nome = "@" + canal_nome.replace("Telegram web @", "", 1)
     elif canal_nome.startswith("Telegram @"):
@@ -831,7 +833,7 @@ def _nome_canal(canal=None, origem=""):
     elif canal_nome.startswith("https://t.me/"):
         part = canal_nome.rsplit("/", 1)[-1]
         canal_nome = "@" + part if not part.startswith("+") else canal_nome
-    if canal_nome and not canal_nome.startswith("@") and "Mercado Livre" not in canal_nome and " " not in canal_nome:
+    if canal_nome and not canal_nome.startswith("@") and "Mercado Livre" not in canal_nome and " " not in canal_nome and not canal_nome.lower().startswith("fonte:"):
         canal_nome = "@" + canal_nome
     if not canal_nome:
         m = re.search(r"@([A-Za-z0-9_]+)", str(origem or ""))
@@ -844,6 +846,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
     link_produto = limpar_url_produto(link)
     canal_nome = _nome_canal(canal, origem)
+    rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
 
     if tipo == "bug":
         linhas = ["🚨 <b>BUG EXTREMO</b> 🚨"]
@@ -857,7 +860,10 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
             linhas.append(html.escape(link_produto))
         linhas.append("")
         if canal_nome:
-            linhas.append(f"Canal: {html.escape(canal_nome)}")
+            if rotulo_origem == "Fonte":
+                linhas.append(f"({html.escape(canal_nome)})")
+            else:
+                linhas.append(f"(Canal: {html.escape(canal_nome)})")
         return "\n".join(linhas)
 
     # Promocao normal (queda brusca / notebook / LOQ) - SEM tag de bug
@@ -874,15 +880,111 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
         linhas.append(html.escape(link_produto))
     linhas.append("")
     if canal_nome:
-        linhas.append(f"Canal: {html.escape(canal_nome)}")
+        if rotulo_origem == "Fonte":
+            linhas.append(f"({html.escape(canal_nome)})")
+        else:
+            linhas.append(f"(Canal: {html.escape(canal_nome)})")
     return "\n".join(linhas)
-
 
 def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None):
     return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal, preco_antigo=preco_antigo)
 
 
 # --------------------- MOTOR 1: TELEGRAM TEMPO REAL (MTProto) ---------------------
+
+def _nome_entidade_tg(ent):
+    username = getattr(ent, "username", None)
+    if username:
+        return f"@{username}"
+    titulo = getattr(ent, "title", None) or getattr(ent, "first_name", None) or str(getattr(ent, "id", "desconhecido"))
+    return str(titulo)
+
+
+async def descobrir_canais_telegram(client):
+    """Descobre automaticamente TODOS os canais de broadcast da conta + alvos explicitos.
+    Exclui destino, grupos comuns de conversa e chats de noticias/conversa bloqueados.
+    """
+    destino_raw = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+    destino_ids = set()
+    if destino_raw.lstrip("-").isdigit():
+        try:
+            destino_ids.add(int(destino_raw))
+            destino_ids.add(abs(int(destino_raw)))
+        except Exception:
+            pass
+
+    bloqueados_nomes = {
+        "gran noticias", "gran notícias", "promo tech chat",
+    }
+    obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"]
+    selecionados = {}
+
+    try:
+        dialogs = await client.get_dialogs()
+    except Exception as e:
+        log.error("Falha ao listar dialogs do Telegram: %s", e)
+        dialogs = []
+
+    for d in dialogs:
+        ent = getattr(d, "entity", None)
+        if ent is None:
+            continue
+        try:
+            eid = getattr(ent, "id", None)
+            titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
+            titulo_norm = normalizar(titulo)
+            is_broadcast = bool(getattr(ent, "broadcast", False))
+            is_megagroup = bool(getattr(ent, "megagroup", False))
+            is_group = bool(getattr(ent, "megagroup", False) or getattr(ent, "gigagroup", False) or (hasattr(ent, "participants_count") and not is_broadcast and not getattr(ent, "bot", False) and not isinstance(ent, type)))
+
+            # excluir destino (nunca ler o proprio grupo/canal)
+            if destino_raw:
+                if str(eid) == destino_raw.lstrip("-") or str(eid) == str(destino_raw):
+                    continue
+                if eid is not None and destino_ids and (eid in destino_ids or (str(eid).lstrip("-").isdigit() and abs(int(eid)) in destino_ids)):
+                    continue
+
+            # excluir chats bloqueados por nome
+            if titulo_norm in {normalizar(x) for x in bloqueados_nomes}:
+                log.info("Canal/grupo excluido por nome: %s", titulo)
+                continue
+
+            # excluir grupos comuns de conversa (nao broadcast). Mantem so canais broadcast.
+            if is_broadcast and not is_megagroup:
+                selecionados[eid] = ent
+        except Exception as e:
+            log.debug("Ignorando dialog na descoberta: %s", e)
+
+    # incluir obrigatorios (grupo privado Foguetao das Promos + bot), mesmo que nao broadcast
+    extras = await resolver_canais(client, obrigatorios)
+    for ent in extras:
+        try:
+            eid = getattr(ent, "id", id(ent))
+            # nao incluir destino
+            if destino_raw and (str(eid) == destino_raw.lstrip("-") or str(eid) == str(destino_raw)):
+                continue
+            if eid is not None and destino_ids and (eid in destino_ids or (str(eid).lstrip("-").isdigit() and abs(int(eid)) in destino_ids)):
+                continue
+            titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
+            if normalizar(titulo) in {normalizar(x) for x in bloqueados_nomes}:
+                continue
+            selecionados[eid] = ent
+        except Exception:
+            pass
+
+    finais = list(selecionados.values())
+    nomes = []
+    seen = set()
+    for ent in finais:
+        n = _nome_entidade_tg(ent)
+        k = str(n).lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        nomes.append(n)
+    log.info("Canais Telegram conectados ao vivo (%d): %s", len(nomes), " | ".join(nomes))
+    return finais
+
 
 async def resolver_canais(client, canais):
     entidades = []
@@ -943,6 +1045,7 @@ async def motor_telegram():
 
     while True:
         client = None
+        task_portais = None
         try:
             client = TelegramClient(StringSession(session_str), api_id_int, api_hash)
             await client.connect()
@@ -951,12 +1054,26 @@ async def motor_telegram():
                 await client.disconnect()
                 return
 
-            canais = CONFIG.get("canais_telegram", [])
-            entidades = await resolver_canais(client, canais)
+            entidades = await descobrir_canais_telegram(client)
             if not entidades:
-                log.warning("Nenhum canal Telegram resolvido. Vou monitorar todos os dialogs recebidos.")
+                log.warning("Nenhum canal Telegram descoberto. Usando fallback de dialogs/canais do config.")
+                entidades = await resolver_canais(client, CONFIG.get("canais_telegram", []))
+                if entidades:
+                    log.info("Fallback config: monitorando %d canal(is).", len(entidades))
             else:
-                log.info("Monitorando %d canal(is) do Telegram em tempo real.", len(entidades))
+                log.info("Monitoramento ao vivo ativo em %d canal(is)/grupo(s) descobertos.", len(entidades))
+
+            destino_chat = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+            destino_ids = set()
+            if destino_chat.lstrip("-").isdigit():
+                try:
+                    destino_ids.add(int(destino_chat))
+                    destino_ids.add(abs(int(destino_chat)))
+                except Exception:
+                    pass
+
+            # MOTOR 2 paralelo (Pelando/Promobit) enquanto Telethon estiver conectado
+            task_portais = asyncio.create_task(motor_pelando_promobit(), name="motor-pelando-promobit")
 
             @client.on(events.NewMessage(chats=entidades if entidades else None))
             async def handler(event):
@@ -971,6 +1088,16 @@ async def motor_telegram():
                     if not ok:
                         return
                     chat = await event.get_chat()
+                    # excluir destino (evita loop lendo o proprio grupo/canal)
+                    chat_id_ev = getattr(chat, "id", None)
+                    try:
+                        if chat_id_ev is not None and destino_chat:
+                            if str(chat_id_ev) == destino_chat.lstrip("-") or str(chat_id_ev) == str(destino_chat):
+                                return
+                            if destino_ids and (chat_id_ev in destino_ids or abs(int(chat_id_ev)) in destino_ids):
+                                return
+                    except Exception:
+                        pass
                     username = getattr(chat, "username", None)
                     if username:
                         link = f"https://t.me/{username}/{msg.id}"
@@ -1023,13 +1150,220 @@ async def motor_telegram():
             await asyncio.sleep(10)
         finally:
             try:
+                if task_portais:
+                    task_portais.cancel()
+                    try:
+                        await task_portais
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
                 if client:
                     await client.disconnect()
             except Exception:
                 pass
 
 
-# --------------------- MOTOR 2: MERCADO LIVRE (HTML) ---------------------
+# --------------------- MOTOR 2: BUSCA PARALELA (Pelando + Promobit) ---------------------
+
+PORTAL_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
+def _extrair_preco_de_texto_portal(texto):
+    return extrair_preco(texto)
+
+
+def _coletar_links_portal(soup, base_url, max_items=60):
+    itens = []
+    vistos = set()
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href:
+            continue
+        if href.startswith("/"):
+            href = base_url.rstrip("/") + href
+        if not href.startswith("http"):
+            continue
+        if "pelando.com.br" in base_url and "/d/" not in href and "/oferta/" not in href:
+            # permitir paginas de oferta / busca listando ofertas
+            pass
+        if "promobit.com.br" in base_url and "/oferta/" not in href and "/promocoes/" not in href:
+            pass
+        # pegar contexto do card
+        card = a
+        for _ in range(5):
+            parent = getattr(card, "parent", None)
+            if parent is None:
+                break
+            card = parent
+            txt = card.get_text(" ", strip=True)
+            if len(txt) >= 30:
+                break
+        texto = card.get_text(" ", strip=True) if card else a.get_text(" ", strip=True)
+        if len(texto) < 20:
+            texto = (a.get_text(" ", strip=True) + " " + texto).strip()
+        if not texto or len(texto) < 15:
+            continue
+        key = href.split("?")[0]
+        if key in vistos:
+            continue
+        vistos.add(key)
+        itens.append({"texto": texto[:1200], "link": href})
+        if len(itens) >= max_items:
+            break
+    return itens
+
+
+def buscar_pelando(max_items=40):
+    urls = [
+        "https://www.pelando.com.br/recentes",
+        "https://www.pelando.com.br/busca/lenovo%20loq",
+    ]
+    out = []
+    for url in urls:
+        try:
+            r = requests.get(url, headers=PORTAL_HEADERS, timeout=20)
+            if r.status_code != 200:
+                log.warning("Pelando HTTP %s (%s)", r.status_code, url)
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            for item in _coletar_links_portal(soup, "https://www.pelando.com.br", max_items=max_items):
+                texto = item["texto"]
+                preco = extrair_preco(texto)
+                link = extrair_primeiro_link(texto) or item["link"]
+                out.append({
+                    "texto": texto,
+                    "preco": preco,
+                    "link": link,
+                    "link_cupom": extrair_link_cupom(texto),
+                    "cupom": extrair_cupom(texto),
+                    "foto": None,
+                    "origem": "Pelando",
+                    "canal": "Fonte: Pelando",
+                })
+        except Exception as e:
+            log.warning("Falha Pelando (%s): %s", url, e)
+    # dedup por link
+    uniq = []
+    seen = set()
+    for it in out:
+        k = (it.get("link") or it.get("texto",""))[:200]
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(it)
+    log.info("Pelando: %d item(ns) extraido(s)", len(uniq[:max_items]))
+    return uniq[:max_items]
+
+
+def buscar_promobit(max_items=40):
+    urls = ["https://www.promobit.com.br/promocoes/"]
+    out = []
+    for url in urls:
+        try:
+            r = requests.get(url, headers=PORTAL_HEADERS, timeout=20)
+            if r.status_code != 200:
+                log.warning("Promobit HTTP %s (%s)", r.status_code, url)
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            for item in _coletar_links_portal(soup, "https://www.promobit.com.br", max_items=max_items):
+                texto = item["texto"]
+                preco = extrair_preco(texto)
+                link = extrair_primeiro_link(texto) or item["link"]
+                out.append({
+                    "texto": texto,
+                    "preco": preco,
+                    "link": link,
+                    "link_cupom": extrair_link_cupom(texto),
+                    "cupom": extrair_cupom(texto),
+                    "foto": None,
+                    "origem": "Promobit",
+                    "canal": "Fonte: Promobit",
+                })
+        except Exception as e:
+            log.warning("Falha Promobit (%s): %s", url, e)
+    uniq = []
+    seen = set()
+    for it in out:
+        k = (it.get("link") or it.get("texto",""))[:200]
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(it)
+    log.info("Promobit: %d item(ns) extraido(s)", len(uniq[:max_items]))
+    return uniq[:max_items]
+
+
+def processar_e_enviar_portais(itens, limite_envio=None):
+    enviados = []
+    novos = 0
+    for item in itens:
+        try:
+            texto = (item.get("texto") or "").strip()
+            if not texto:
+                continue
+            ok, preco, motivo, tipo = mensagem_elegivel(texto)
+            if not ok:
+                continue
+            link_prod = item.get("link") or extrair_primeiro_link(texto)
+            chave = chave_dedup(texto, link_prod or "")
+            if ja_enviado(chave):
+                continue
+            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+            origem = item.get("origem") or "Portal"
+            canal = item.get("canal") or f"Fonte: {origem}"
+            alerta = formatar_alerta_telegram(
+                texto, link_prod, preco, origem, tipo=tipo,
+                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=canal,
+                preco_antigo=preco_antigo_q
+            )
+            foto = item.get("foto")
+            if enviar_telegram(caption=alerta, origem=origem, foto=foto):
+                novos += 1
+                enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "trecho": limpar_nome_produto(texto)[:140]})
+                if limite_envio is not None and novos >= limite_envio:
+                    break
+        except Exception as e:
+            log.debug("Erro processando portal: %s", e)
+    return novos, enviados
+
+
+async def motor_pelando_promobit():
+    log.info("Motor Pelando/Promobit ATIVO (poll 30s).")
+    while True:
+        try:
+            itens = []
+            # executar scraping bloqueante em thread para nao travar loop asyncio
+            try:
+                itens.extend(await asyncio.to_thread(buscar_pelando, 40))
+            except Exception as e:
+                log.warning("Falha ciclo Pelando: %s", e)
+            try:
+                itens.extend(await asyncio.to_thread(buscar_promobit, 40))
+            except Exception as e:
+                log.warning("Falha ciclo Promobit: %s", e)
+            novos, _ = await asyncio.to_thread(processar_e_enviar_portais, itens, None)
+            if novos:
+                log.info("Pelando/Promobit: %d alerta(s) novo(s)", novos)
+            else:
+                log.info("Pelando/Promobit: ciclo sem alertas novos (extraidos=%d)", len(itens))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error("Erro motor Pelando/Promobit (ciclo isolado): %s", e)
+        await asyncio.sleep(30)
+
+
+# --------------------- (LEGADO) MERCADO LIVRE (HTML) ---------------------
 
 ML_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -1519,8 +1853,10 @@ def motor_mercadolivre():
 # --------------------- BOOT ---------------------
 
 def iniciar_motores():
-    t = threading.Thread(target=motor_mercadolivre, name="motor-ml", daemon=True)
-    t.start()
+    # MOTOR 2 antigo (ML HTML) desativado por bloqueio anti-bot no Render.
+    # Busca paralela ativa agora roda via asyncio.create_task (Pelando/Promobit) dentro do motor_telegram.
+    # t = threading.Thread(target=motor_mercadolivre, name="motor-ml", daemon=True)
+    # t.start()
 
     api_id = os.getenv("API_ID", "").strip()
     api_hash = os.getenv("API_HASH", "").strip()
