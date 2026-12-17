@@ -1,0 +1,69 @@
+STATUS - 2026-12-02
+
+FEITO:
+- Projeto em C:\Users\USER.ID-C627\Desktop\cacador-de-bugs com requirements.txt, config.json, alertados.json, monitor.py, .github/workflows/monitor.yml e STATUS.txt.
+- .env preenchido; TELEGRAM_CHAT_ID=-1005814009698; mensagem de teste no grupo Promos (message_id=5).
+- Repo privado Hayashinkisu/cacador-de-bugs; Secrets TELEGRAM_TOKEN, TELEGRAM_CHAT_ID e REEFAPI_KEY cadastrados.
+- monitor.py com Promobit, ReefAPI e canais publicos do Telegram.
+- Promobit lido via __NEXT_DATA__ das paginas publicas; filtros de desconto >=65%, preco antigo >=250, preco atual >=40, categorias de celulares/informatica/eletronicos, lojas permitidas e bloqueio de usados/reembalados/capas/cabos etc.
+- Workflow alterado para cron */10 11-23,0-2 * * * (a cada 10 min entre 08h e 23h59 de Brasilia), timeout de 10 min.
+- ReefAPI agora so executa quando o minuto UTC for < 10, ou seja, 1 busca paga por hora.
+- Telegram adicionado com 4 canais publicos: @leedpromocoes, @promotopzeratododia, @ofertaperfeita e @pelandobr.
+- Pelando: o site e a API oficial bloqueiam o GitHub Actions com Cloudflare (HTTP 403 "Just a moment"). Solucao adotada: usar o canal oficial @pelandobr no Telegram, que publica as ofertas do Pelando.
+- Filtro inteligente nos canais do Telegram: envia apenas se o texto tiver palavra de bug (bug, erro, relampago, imperdivel, menor preco) OU desconto >=60%; ignora capa, pelicula, cabo e carregador.
+- Deduplicacao por id e por link (url:host+caminho) no alertados.json, tanto dentro da execucao quanto entre execucoes.
+- config.json atualizado: fontes promobit, telegram e reefapi; telegram_canais com os 4 canais.
+- Teste final no GitHub Actions (run 46973140814) concluido com sucesso: sem erro 403 do Pelando e com 20 mensagens lidas em cada um dos 4 canais do Telegram.
+- Validacao local de sintaxe feita com Python 3.12 portatil (py_compile OK).
+- Visual das mensagens reformulado: titulo com nome completo do produto, preco atual e link completo visivel, sem Fonte/Loja/Categoria.
+- Nome completo extraido das mensagens do Telegram: ignora linhas de preco/cupom/link/rodape e a linha isolada "bug".
+- Foto do produto: Promobit via offerPhoto, Telegram via photo_wrap, ReefAPI via thumbnail/pictures; envio com sendPhoto (URL ou upload) e sem fallback para texto.
+- Links do Telegram agora sao desescapados (corrigido &amp; duplicado).
+- Teste real no grupo Promos: mensagem com foto enviada (message_id=21); mensagem de fallback de teste (message_id=20) removida.
+- Workflow run 46977853600 concluido com sucesso apos o ajuste visual (0 alertas na rodada, sem erros).
+- Corrigido escape de aspas no HTML do Telegram: agora so escapa &, < e >; aspas seguem cruas (evita erro "Can't find end tag").
+- Teste manual ficticio no grupo Promos com foto e link visivel: message_id=27.
+- Workflow run 46978816006 concluido com sucesso apos a correcao (0 alertas, sem erros).
+- Ajustado monitor.py: espacamento com linha em branco (\n\n) entre titulo, cupom (se existir), preco e link; extracao automatica de cupom no Promobit e nos canais do Telegram entre tags <code>...</code>; extracao de link direto da loja com timeout maximo de 3 segundos (mantendo o link original se demorar mais).
+- Enviado monitor.py atualizado para o GitHub e mensagem de teste com cupom no grupo Promos (message_id=28).
+- Adicionadas regras de preco maximo: controle de videogame <= R$ 20,00 (ignorando controle remoto/TV/ar-condicionado) e placa-mae/motherboard <= R$ 30,00.
+- Aplicado teto maximo de R$ 3.000,00 (exceto notebooks com desconto >= 50% ou economia >= R$ 1.500,00).
+- Promobit atualizado para ler /promocoes/mais-recentes/, cron alterado para a cada 5 min (08h-01h Brasilia) e trava do ReefAPI ajustada para minuto < 5 (1x por hora).
+- 2026-12-02: Aplicadas as 4 correcoes pedidas no monitor.py:
+  1. Alerta so e enviado com foto via sendPhoto; se a URL falhar, baixa a imagem e envia via upload no sendPhoto. Sem imagem valida, a oferta e descartada (nao envia so texto).
+  2. Filtro rigoroso: teclado/keyboard so com preco <= R$ 50,00; relogio/relogio/smartwatch/smartband/galaxy fit/mi band so com preco <= R$ 100,00.
+  3. Titulos genericos (monitorar esse produto, abrir oferta, bug, promocao) bloqueados; Telegram extrai o nome real do produto e descarta se nao achar. Deduplicacao entre fontes por cupom+preco e palavras-chave do produto no alertados.json.
+  4. Link do Promobit resolvido para a loja real via /Redirect/to/{id} (Magazine Luiza, Amazon, Mercado Livre, Shopee), com timeout de 4 segundos.
+- Corrigido host das imagens do Promobit: imagens em caminho raiz usam i.promobit.com.br (antes davam 404).
+- Testes locais: py_compile OK, testes de filtros/deduplicacao/og:image OK, link real do Promobit OK (Shopee), download das imagens OK.
+- Push feito no repo privado Hayashinkisu/cacador-de-bugs (commits bbdb8e7, 1a9a978, 40786a0).
+- Workflow dispatch run 47012790831 concluido com sucesso: 2 alertas Promobit enviados com foto (Headset Machenike GX60 e Mouse Redragon King Pro), sem erros de sendPhoto.
+- 2026-12-02: Novas regras de preco: headset/headphone/fone <= R$ 100,00; mouse (exceto mousepad/mouse pad) <= R$ 30,00. Quando o titulo combina mais de uma regra, vale o menor limite. Testes locais de preco OK; monitor.py enviado ao GitHub (commit 55ce071).
+- 2026-12-02: Implementadas as regras finais de filtro e prioridade no monitor.py:
+  1. Descarte imediato de titulos com cooler, watercooler, water cooler ou suporte.
+  2. Limites: relogio/smartwatch <= R$ 100,00; headset/headphone/fone <= R$ 50,00; teclado/keyboard <= R$ 50,00; mouse exceto mousepad <= R$ 50,00; RAM desktop <= R$ 50,00 (memoria ram/ddr4/ddr5/dimm, exceto notebook/laptop/sodimm); pecas de PC/monitor <= R$ 50,00 (placa de video, rtx, gtx, rx, radeon, geforce, gabinete, monitor).
+  3. Notebook/RAM notebook com prioridade: aceita com desconto real >=50% ou economia >= R$ 1.500,00 ou palavra de bug; mensagem inicia com PRIORIDADE MAXIMA - NOTEBOOK.
+  4. Demais produtos: somente desconto real >=60% ou bug.
+  5. Prioridade de notebook avaliada antes dos limites de pecas de PC; quando combina limites, vale o menor.
+- Avaliadores Promobit/Pelando/Telegram/ReefAPI unificados na mesma funcao de aceitacao; ReefAPI nao pre-filtra mais por desconto antigo (min_discount=0) e a ordenacao prioriza notebooks.
+- Chaves antigas do config.json (desconto 65, original 250, seguranca 40) continuam no arquivo, mas nao bloqueiam mais as novas regras.
+- Testes locais: py_compile OK e 29 casos de filtro + banner de prioridade OK.
+- Push commit 62a6c27 e workflow dispatch run 47016243767 concluido com sucesso em 25s: ReefAPI 48 ofertas/0 alertas, Promobit 4 candidatos/2 alertas (Microfone Lapela e Caixa de Som), Telegram 0; sem erros. Workflow commitou alertados.json (cb86610).
+- 2026-12-02: Promobit agora so envia oferta com link direto da loja:
+  1. Resolvedor segue /Redirect/to/{offerId}, meta refresh, redirecionamento JS, campos __NEXT_DATA__ do serverOffer e botao "Ir para a loja".
+  2. Se a URL final ainda contiver promobit.com.br/promoby.me, ou se nao houver loja direta, a oferta e descartada e nao vai para o Telegram.
+  3. Removido o fallback antigo que devolvia o proprio link do Promobit; montar_mensagem retorna None sem link valido e os monitores ignoram mensagem None.
+  4. Redirects de ofertas relacionadas sao ignorados; so segue o Redirect/to do proprio offerId e o CTA principal.
+  5. Hosts de loja aceitos incluem Amazon, Mercado Livre, Magalu, Shopee, KaBuM, AliExpress, Casas Bahia, Carrefour, Terabyte, Pichau, fabricantes e outras lojas comuns.
+- Testes locais: py_compile OK; sessao simulada validou redirect direto, meta refresh, descarte de promobit e bloqueio de redirect de oferta relacionada. Promobit real retornou 429 apos varias consultas locais, entao a validacao final foi pelo GitHub Actions.
+- Push commit 339db1d e workflow dispatch run 47018131992 concluido com sucesso em 18s: 1 alerta Promobit (Controle 8BitDo Ultimate 2C) enviado com link direto de loja, sem link promobit; workflow commitou alertados.json (8120a61).
+
+PENDENTE:
+- Acompanhar as proximas execucoes agendadas e conferir se os alertas chegam ao grupo Promos.
+- Monitorar quantas ofertas do Promobit sao descartadas por falta de link direto; se muitas boas forem perdidas, revisar a extracao do CTA/Redirect do Promobit.
+- Se o Promobit responder 429 (Acesso Bloqueado), a oferta fica sem link e e descartada por seguranca; considerar retry/backoff se isso ocorrer com frequencia.
+- Confirmar nas proximas execucoes se as fotos dos canais Telegram sao aceitas pelo sendPhoto; se a URL do telesco falhar, o codigo baixa e reenvia a imagem via upload (sem fallback para texto).
+- Avaliar se o filtro do @pelandobr esta bom; se poucas ofertas do Pelando passarem, decidir se vale afrouxar o filtro apenas para esse canal.
+- Monitorar o saldo de creditos ReefAPI; free tem 1.000 creditos e o uso continuo pode exigir plano Pro.
+- Se o saldo acabar, o monitor continua funcionando com Promobit + Telegram (fontes gratuitas).
+- Python e git nao instalados localmente; ajustes futuros podem ser validados pelo GitHub Actions.
