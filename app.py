@@ -36,7 +36,7 @@ ALERTADOS_PATH = BASE_DIR / "alertados.json"
 PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
-JANELA_PRODUTO_SEGUNDOS = 6 * 60 * 60
+JANELA_PRODUTO_SEGUNDOS = 12 * 60 * 60
 QUEDA_MINIMA_PRODUTO = 5.0
 MAX_PRODUTOS_MEMORIA = 3000
 _PALAVRAS_GENERICAS_ASSINATURA = {
@@ -421,11 +421,16 @@ TERMOS_JOGOS_TITULOS = [
     "elden ring",
 ]
 
-TERMOS_JOGOS = TERMOS_JOGOS_TITULOS + [
-    "edicao", "edicoes", "edition", "midia fisica", "disco",
-    "jogo", "jogos", "game", "games", "playstation hits",
-    "ps4", "playstation 4", "xbox one", "xbox 360", "ps3", "playstation 3",
-    "gift card", "assinatura ps plus", "game pass",
+TERMOS_JOGO_BLOQUEIO_ABSOLUTO = TERMOS_JOGOS_TITULOS + [
+    "steam", "epic games", "gog", "ubisoft", "ea app", "playstation store",
+    "xbox live", "eshop", "jogo", "jogos", "game", "games",
+    "midia fisica", "dlc", "gift card", "a way out",
+    "playstation hits", "ps4", "playstation 4", "xbox one", "xbox 360",
+    "ps3", "playstation 3", "assinatura ps plus", "game pass",
+]
+
+TERMOS_JOGOS = TERMOS_JOGO_BLOQUEIO_ABSOLUTO + [
+    "edicao", "edicoes", "edition", "disco",
 ]
 
 TERMOS_PLATAFORMA_CONSOLE = [
@@ -462,15 +467,29 @@ def eh_console_valido(texto):
         return False
     if not _contem_termo(texto, TERMOS_PLATAFORMA_CONSOLE):
         return False
-    if _contem_termo(texto, TERMOS_JOGOS):
+    if _contem_termo(texto, TERMOS_JOGO_BLOQUEIO_ABSOLUTO):
         return False
     if _contem_termo(texto, TERMOS_FORA_NICHO):
         return False
     return True
 
 
+def item_de_jogo_bloqueado(texto):
+    """Bloqueio absoluto de jogos e lojas de games, sem excecao de preco/desconto.
+
+    Unica excecao: console fisico (console/bundle + plataforma) sem termos de jogo/steam.
+    """
+    if not _contem_termo(texto, TERMOS_JOGO_BLOQUEIO_ABSOLUTO):
+        return False
+    if eh_console_valido(texto):
+        return False
+    return True
+
+
 def produto_em_nicho(texto):
     if _contem_termo(texto, TERMOS_NAO_PRODUTO):
+        return False
+    if item_de_jogo_bloqueado(texto):
         return False
     t = _normalizar_para_termos(texto)
     t_sem_colisoes = re.sub(r"\bguarda roupas?\b", "guarda movel", t)
@@ -600,11 +619,39 @@ def limpar_texto_para_analise(texto):
     return t
 
 
+PADROES_CORTE_TITULO = [
+    r"\b\d+\s*(?:min|hora|horas|dia|dias|seg)\b",
+    r"\bvendido\s+por\b",
+    r"\bwhatsapp\b",
+    r"\bcopiar\s+link\b",
+    r"\bver\s+promo\b",
+]
+
+
+def cortar_titulo_sujo(texto):
+    """Corta tudo a partir de lixo de portal (tempo, Vendido por, etc.) ou char corrompido."""
+    t = str(texto or "")
+    if not t:
+        return ""
+    idx = None
+    for pat in PADROES_CORTE_TITULO:
+        m = re.search(pat, t, flags=re.IGNORECASE)
+        if m and (idx is None or m.start() < idx):
+            idx = m.start()
+    corrompido = t.find("Ã")
+    if corrompido != -1 and (idx is None or corrompido < idx):
+        idx = corrompido
+    if idx is not None:
+        t = t[:idx]
+    return re.sub(r"\s+", " ", t).strip(" -|:;,.")
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
         return ""
     t = limpar_texto_para_analise(texto) or str(texto)
+    t = cortar_titulo_sujo(t)
     # remove urls e mencoes residuais
     t = re.sub(r"https?://\S+", " ", t)
     t = re.sub(r"t\.me/\S+", " ", t)
@@ -760,6 +807,10 @@ def mensagem_elegivel(texto):
     preco = extrair_preco(t)
     loq = eh_lenovo_loq(nome_limpo)
     notebook_ctx = contem_palavra_chave_notebook(nome_limpo)
+
+    # BLOQUEIO ABSOLUTO DE JOGOS (sem excecao de preco/desconto)
+    if item_de_jogo_bloqueado(nome_limpo) or item_de_jogo_bloqueado(t):
+        return False, preco, "jogo_bloqueado", None
 
     # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
     if not nome_produto_valido(texto):
@@ -919,6 +970,28 @@ def normalizar_link_produto(link):
         return link.split("?")[0].split("#")[0].strip()
 
 
+def url_limpa_dedup(link):
+    """URL canonica de dedup: remove querystring, fragmento, www e barra final."""
+    link = limpar_url_produto(link)
+    if not link:
+        return ""
+    try:
+        base = link.split("#")[0].split("?")[0].strip()
+        if not base:
+            return ""
+        p = urlparse(base)
+        scheme = (p.scheme or "https").lower()
+        host = (p.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = p.path or "/"
+        if path != "/" and path.endswith("/"):
+            path = path[:-1]
+        return f"{scheme}://{host}{path}".lower()
+    except Exception:
+        return link.split("#")[0].split("?")[0].strip().lower()
+
+
 def chave_dedup(texto, link=""):
     link_norm = normalizar_link_produto(link)
     if link_norm:
@@ -1016,13 +1089,12 @@ def _get_produtos_async_lock():
     return _PRODUTOS_ASYNC_LOCK
 
 
-def reservar_envio_produto(texto, preco):
-    """Decide e reserva o envio de forma atomica.
+def reservar_envio_produto(texto, preco, link=""):
+    """Decide e reserva o envio de forma atomica (trava dupla: URL limpa + assinatura).
 
     Retorna (deve_enviar, preco_anterior, assinatura, snapshot).
-    - produto novo: (True, None, assinatura, snapshot)
-    - mesmo preco/mais caro ou queda < R$ 5: (False, preco_anterior, assinatura, None)
-    - queda >= R$ 5: (True, preco_anterior, assinatura, snapshot)
+    - URL limpa OU assinatura ja enviada nas ultimas 12h sem queda real >= R$ 5: bloqueia
+    - produto/link novo ou queda real >= R$ 5: envia e reserva
     """
     try:
         preco_num = float(preco) if preco is not None else None
@@ -1030,67 +1102,75 @@ def reservar_envio_produto(texto, preco):
         preco_num = None
 
     assinatura = gerar_assinatura_produto(texto)
-    if not assinatura or preco_num is None:
+    url_limpa = url_limpa_dedup(link)
+    chave_url = f"url|{url_limpa}" if url_limpa else ""
+    if not assinatura and not chave_url:
         return True, None, "", None
+    if preco_num is None:
+        return True, None, assinatura, None
+
+    def _preco_entrada(entrada):
+        try:
+            return float(entrada.get("preco"))
+        except (TypeError, ValueError):
+            return 0.0
 
     agora = time.time()
     with PRODUTOS_LOCK:
         expirou = _limpar_produtos_expirados_locked(agora)
-        entrada = PRODUTOS_ENVIADOS.get(assinatura)
-        if entrada is None:
+        entrada_sig = PRODUTOS_ENVIADOS.get(assinatura) if assinatura else None
+        entrada_url = PRODUTOS_ENVIADOS.get(chave_url) if chave_url else None
+        encontrados = [e for e in (entrada_url, entrada_sig) if e is not None]
+
+        if encontrados:
+            for entrada in encontrados:
+                preco_anterior = _preco_entrada(entrada)
+                if preco_num > preco_anterior - QUEDA_MINIMA_PRODUTO:
+                    if expirou:
+                        _salvar_produtos_enviados_locked()
+                    return False, preco_anterior, assinatura, None
+
+        preco_anterior_ref = _preco_entrada(encontrados[0]) if encontrados else None
+        snapshot = {
+            "anterior": dict(entrada_sig) if isinstance(entrada_sig, dict) else None,
+            "anterior_url": dict(entrada_url) if isinstance(entrada_url, dict) else None,
+            "chave_url": chave_url,
+            "preco": preco_num,
+            "ts": agora,
+        }
+        if assinatura:
             PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_num, "ts": agora}
-            _salvar_produtos_enviados_locked()
-            snapshot = {"anterior": None, "preco": preco_num, "ts": agora}
-            return True, None, assinatura, snapshot
-
-        try:
-            preco_anterior = float(entrada.get("preco"))
-        except (TypeError, ValueError):
-            preco_anterior = 0.0
-
-        if preco_num >= preco_anterior - 0.01:
-            if expirou:
-                _salvar_produtos_enviados_locked()
-            return False, preco_anterior, assinatura, None
-
-        if preco_num <= preco_anterior - QUEDA_MINIMA_PRODUTO:
-            snapshot = {
-                "anterior": {
-                    "preco": preco_anterior,
-                    "ts": float(entrada.get("ts") or agora),
-                },
-                "preco": preco_num,
-                "ts": agora,
-            }
-            entrada["preco"] = preco_num
-            entrada["ts"] = agora
-            _salvar_produtos_enviados_locked()
-            return True, preco_anterior, assinatura, snapshot
-
-        if expirou:
-            _salvar_produtos_enviados_locked()
-        return False, preco_anterior, assinatura, None
+        if chave_url:
+            PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_num, "ts": agora}
+        _salvar_produtos_enviados_locked()
+        return True, preco_anterior_ref, assinatura, snapshot
 
 
 def desfazer_reserva_produto(assinatura, snapshot):
-    if not assinatura or not snapshot:
+    if not snapshot:
         return
     with PRODUTOS_LOCK:
-        atual = PRODUTOS_ENVIADOS.get(assinatura)
-        if not atual:
-            return
-        try:
-            mesmo_preco = abs(float(atual.get("preco")) - float(snapshot.get("preco"))) <= 0.001
-            mesmo_ts = abs(float(atual.get("ts")) - float(snapshot.get("ts"))) <= 0.001
-        except (TypeError, ValueError):
-            return
-        if not (mesmo_preco and mesmo_ts):
-            return
-        anterior = snapshot.get("anterior")
-        if anterior is None:
-            PRODUTOS_ENVIADOS.pop(assinatura, None)
-        else:
-            PRODUTOS_ENVIADOS[assinatura] = anterior
+        chaves = []
+        if assinatura:
+            chaves.append((assinatura, snapshot.get("anterior")))
+        chave_url = snapshot.get("chave_url")
+        if chave_url:
+            chaves.append((chave_url, snapshot.get("anterior_url")))
+        for chave, anterior in chaves:
+            atual = PRODUTOS_ENVIADOS.get(chave)
+            if not atual:
+                continue
+            try:
+                mesmo_preco = abs(float(atual.get("preco")) - float(snapshot.get("preco"))) <= 0.001
+                mesmo_ts = abs(float(atual.get("ts")) - float(snapshot.get("ts"))) <= 0.001
+            except (TypeError, ValueError):
+                continue
+            if not (mesmo_preco and mesmo_ts):
+                continue
+            if anterior is None:
+                PRODUTOS_ENVIADOS.pop(chave, None)
+            else:
+                PRODUTOS_ENVIADOS[chave] = anterior
         _salvar_produtos_enviados_locked()
 
 
@@ -1497,7 +1577,7 @@ async def motor_telegram():
                     cupom = extrair_cupom(texto)
                     chave = chave_dedup(texto, link_prod or link_ext or link)
                     async with _get_produtos_async_lock():
-                        deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+                        deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco, link_prod or link_ext or link)
                         if not deve_enviar:
                             return
                         if not assinatura_prod and ja_enviado(chave):
@@ -1618,10 +1698,12 @@ def buscar_pelando(max_items=40):
             soup = BeautifulSoup(r.text, "html.parser")
             for item in _coletar_links_portal(soup, "https://www.pelando.com.br", max_items=max_items):
                 texto = item["texto"]
+                titulo = cortar_titulo_sujo(texto)
                 preco = extrair_preco(texto)
                 link = extrair_primeiro_link(texto) or item["link"]
                 out.append({
                     "texto": texto,
+                    "titulo": titulo,
                     "preco": preco,
                     "link": link,
                     "link_cupom": extrair_link_cupom(texto),
@@ -1632,11 +1714,11 @@ def buscar_pelando(max_items=40):
                 })
         except Exception as e:
             log.warning("Falha Pelando (%s): %s", url, e)
-    # dedup por link
+    # dedup por URL limpa (sem query/fragmento)
     uniq = []
     seen = set()
     for it in out:
-        k = (it.get("link") or it.get("texto",""))[:200]
+        k = url_limpa_dedup(it.get("link") or "") or (it.get("titulo") or it.get("texto", ""))[:200]
         if k in seen:
             continue
         seen.add(k)
@@ -1696,7 +1778,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 continue
             link_prod = item.get("link") or extrair_primeiro_link(texto)
             chave = chave_dedup(texto, link_prod or "")
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco, link_prod or "")
             if not deve_enviar:
                 continue
             if not assinatura_prod and ja_enviado(chave):
@@ -1917,6 +1999,8 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
             desc = None
 
         tnorm = normalizar(titulo)
+        if item_de_jogo_bloqueado(titulo):
+            return False, preco, None
         if _contem_termo(titulo, TERMOS_NAO_PRODUTO):
             return False, preco, None
 
@@ -2035,7 +2119,7 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
             item_id = str(item.get("id") or "")
             permalink = str(item.get("permalink") or "")
             chave = chave_dedup(titulo, permalink)
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(titulo, preco)
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(titulo, preco, permalink)
             if not deve_enviar:
                 continue
             if not assinatura_prod and ja_enviado(chave):
@@ -2170,7 +2254,7 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             canal = item.get("canal", "telegram")
             link = item.get("link") or ""
             chave = chave_dedup(texto, item.get("link") or "")
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco)
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco, link)
             if not deve_enviar:
                 continue
             if not assinatura_prod and ja_enviado(chave):
