@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import io
 import html
@@ -6,11 +7,12 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import unicodedata
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -1638,6 +1640,376 @@ PORTAL_HEADERS = {
 }
 
 
+DOMINIOS_IGNORADOS_OFERTA = {
+    "pelando.com.br", "promobit.com.br", "whatsapp.com", "wa.me",
+    "telegram.me", "t.me", "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "youtube.com", "tiktok.com", "linkedin.com", "pinterest.com",
+    "google.com", "play.google.com", "apps.apple.com", "gstatic.com",
+    "cloudflare.com", "doubleclick.net", "google-analytics.com",
+    "promoninja.com", "promoninja.com.ar", "ideas.userback.io",
+}
+EXTENSOES_IGNORADAS_OFERTA = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".css", ".js", ".woff", ".woff2", ".ttf",
+)
+CUPONS_GENERICOS = {
+    "CUPOM", "CUPONS", "COPIAR", "COPIE", "COLE", "VER", "PEGAR", "PEGUE",
+    "CODIGO", "CODE", "COUPON", "COUPONCODE", "CUPOMCODE", "DESCONTO",
+    "PROMO", "PROMOCAO", "OFERTA", "OFERTAS", "GRATIS", "CLIQUE", "LINK",
+    "ATIVAR", "USAR", "USE", "APLICAR", "APLIQUE", "RESGATE", "AQUI",
+    "ESSE", "ESTE", "NULL", "TRUE", "FALSE", "NENHUM", "INDISPONIVEL",
+    "DISPONIVEL", "VALOR", "TOTAL", "PROMOCODE", "CUPOMDESCONTO",
+    "HTML", "HTTP", "HTTPS", "JSON",
+}
+
+
+def _host_url(url):
+    try:
+        host = (urlparse(str(url or "")).netloc or "").lower().split("@")[-1].split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        return host
+    except Exception:
+        return ""
+
+
+def _dominio_ignorado_oferta(host):
+    host = (host or "").lower()
+    for d in DOMINIOS_IGNORADOS_OFERTA:
+        if host == d or host.endswith("." + d):
+            return True
+    return False
+
+
+def _eh_link_redirecionamento_portal(url):
+    try:
+        host = _host_url(url)
+        if not host:
+            return False
+        p = urlparse(str(url))
+        segmentos = [s for s in (p.path or "").lower().split("/") if s]
+        if host.startswith(("dpl.", "click.", "links.", "redirect.", "out.")) and (
+            host.endswith("pelando.com.br") or host.endswith("promobit.com.br")
+        ):
+            return True
+        if host.endswith("pelando.com.br") or host.endswith("promobit.com.br"):
+            if segmentos and segmentos[0] in {"ir", "out", "go", "r", "redirect", "click", "clickout"}:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _desescapar_url_json(valor):
+    v = str(valor or "").strip()
+    if not v:
+        return ""
+    v = v.replace("\\/", "/").replace("\\u0026", "&").replace("\\u002F", "/").replace("\\u002f", "/")
+    v = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), v)
+    return html.unescape(v).strip()
+
+
+def _url_candidata_loja(url, base_url=""):
+    url = _desescapar_url_json(url)
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/"):
+        try:
+            url = urljoin(base_url or "", url)
+        except Exception:
+            return ""
+    if not url.lower().startswith(("http://", "https://")):
+        return ""
+    host = _host_url(url)
+    if not host:
+        return ""
+    path = (urlparse(url).path or "").lower()
+    if path.endswith(EXTENSOES_IGNORADAS_OFERTA):
+        return ""
+    if _eh_link_redirecionamento_portal(url):
+        return url
+    if _dominio_ignorado_oferta(host):
+        return ""
+    if any(x in path for x in ("/login", "/cadastro", "/entrar", "/register")):
+        return ""
+    return url
+
+
+def _validar_codigo_cupom(valor):
+    if valor is None:
+        return ""
+    code = str(valor).strip().strip("\"'`")
+    if not code or " " in code or "\n" in code or "\t" in code:
+        return ""
+    if not (4 <= len(code) <= 20):
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9]+", code):
+        return ""
+    up = code.upper()
+    if up in CUPONS_GENERICOS or up.isdigit():
+        return ""
+    if not any(ch.isalpha() for ch in up):
+        return ""
+    return up
+
+
+def _extrair_cupom_pagina(html_texto, soup=None):
+    texto = html.unescape(html_texto or "")
+    padroes = [
+        r'"(?:couponCode|coupon_code|coupon|cupomCode|cupom_code|cupom)"\s*:\s*\[\s*\d+\s*,\s*"([^"]{2,40})"',
+        r'"(?:couponCode|coupon_code|coupon|cupomCode|cupom_code|cupom)"\s*:\s*"([^"]{2,40})"',
+        r'(?i)\b(?:couponCode|coupon_code|coupon|cupomCode|cupom_code|cupom)\b\s*[:=]\s*["\']([^"\']{2,40})["\']',
+    ]
+    for pat in padroes:
+        for m in re.finditer(pat, texto):
+            cand = _validar_codigo_cupom(m.group(1))
+            if cand:
+                return cand
+    if soup is not None:
+        for el in soup.find_all(True):
+            attrs = getattr(el, "attrs", None) or {}
+            for k, v in attrs.items():
+                kl = str(k).lower()
+                if "coupon" not in kl and "cupom" not in kl:
+                    continue
+                vals = v if isinstance(v, (list, tuple)) else [v]
+                for val in vals:
+                    cand = _validar_codigo_cupom(val)
+                    if cand:
+                        return cand
+        for el in soup.find_all(True):
+            ident = " ".join(
+                list(el.get("class") or [])
+                + [str(el.get("id") or ""), str(el.get("name") or "")]
+            ).lower()
+            if "coupon" not in ident and "cupom" not in ident:
+                continue
+            tem_marca_codigo = any(
+                x in ident for x in ("code", "codigo", "copy", "copiar", "clipboard")
+            )
+            data_copy = (
+                el.get("data-clipboard-text")
+                or el.get("data-copy")
+                or el.get("data-code")
+            )
+            if not tem_marca_codigo and not data_copy:
+                continue
+            for attr in ("data-clipboard-text", "data-code", "data-copy", "data-text", "value"):
+                val = el.get(attr)
+                if val:
+                    cand = _validar_codigo_cupom(val)
+                    if cand:
+                        return cand
+            if tem_marca_codigo:
+                for code_el in el.find_all(["code", "span", "strong", "b"]):
+                    cand = _validar_codigo_cupom(code_el.get_text(" ", strip=True))
+                    if cand:
+                        return cand
+        texto_visivel = soup.get_text(" ", strip=True)
+        for m in re.finditer(
+            r"(?i)\b(?:cupom|c[oó]digo)\s*(?:de\s+desconto)?\s*[:\-]?\s*([A-Za-z0-9]{4,20})\b",
+            texto_visivel,
+        ):
+            cand = _validar_codigo_cupom(m.group(1))
+            if cand:
+                return cand
+    return ""
+
+
+def _extrair_candidatos_url_pagina(html_texto, soup, base_url):
+    prioritarios = []
+    secundarios = []
+
+    def adicionar(destino, url, prioridade=False):
+        u = _url_candidata_loja(url, base_url)
+        if not u:
+            return
+        alvo = prioritarios if prioridade else secundarios
+        if u not in alvo and u not in prioritarios:
+            alvo.append(u)
+
+    if soup is not None:
+        for a in soup.find_all("a", href=True):
+            href = a.get("href") or ""
+            txt = normalizar(a.get_text(" ", strip=True))
+            attrs = getattr(a, "attrs", None) or {}
+            marcas = " ".join(str(k).lower() for k in attrs.keys())
+            eh_cta = (
+                "clickout" in marcas
+                or "redirect" in marcas
+                or any(t in txt for t in (
+                    "ir para loja", "ir a loja", "ver oferta", "abrir oferta",
+                    "acessar oferta", "ver promo", "comprar", "aproveitar",
+                ))
+            )
+            adicionar("a", href, prioridade=eh_cta)
+        for el in soup.find_all(True):
+            for attr in (
+                "data-href", "data-url", "data-redirect-url", "data-offer-url",
+                "data-store-url", "data-link", "data-destination-url", "data-clickout-url",
+            ):
+                val = el.get(attr)
+                if val:
+                    adicionar("attr", val, prioridade=True)
+
+    texto = html.unescape(html_texto or "")
+    chaves_prioritarias = (
+        "storeUrl", "offerUrl", "redirectUrl", "destinationUrl",
+        "store_url", "offer_url", "redirect_url", "destination_url",
+    )
+    for chave in chaves_prioritarias:
+        for m in re.finditer(rf'"{chave}"\s*:\s*(?:\[\s*\d+\s*,\s*)?"([^"]+)"', texto):
+            adicionar("json", _desescapar_url_json(m.group(1)), prioridade=True)
+    for m in re.finditer(r'"url"\s*:\s*(?:\[\s*\d+\s*,\s*)?"([^"]+)"', texto):
+        adicionar("json-url", _desescapar_url_json(m.group(1)), prioridade=False)
+
+    return prioritarios + secundarios
+
+
+def _url_do_token_redirect(url):
+    try:
+        import base64
+
+        p = urlparse(str(url or ""))
+        m = re.search(r"/(?:r|ir|out|go)/([A-Za-z0-9_\-\.]+)", p.path or "")
+        if not m:
+            return ""
+        token = m.group(1)
+        if token.count(".") < 2:
+            return ""
+        payload_b64 = token.split(".")[1]
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        raw = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        if isinstance(data, dict):
+            for k in ("url", "storeUrl", "offerUrl", "redirectUrl", "destinationUrl"):
+                v = data.get(k)
+                if isinstance(v, str) and v.startswith(("http://", "https://")):
+                    return v
+    except Exception:
+        pass
+    return ""
+
+
+def _resolver_url_loja(candidato, session, timeout=6):
+    if _eh_link_redirecionamento_portal(candidato):
+        final = ""
+        try:
+            r = session.get(
+                candidato,
+                headers=PORTAL_HEADERS,
+                timeout=timeout,
+                allow_redirects=True,
+                stream=True,
+            )
+            final = getattr(r, "url", "") or ""
+            try:
+                r.close()
+            except Exception:
+                pass
+        except Exception:
+            final = ""
+        if final and final.startswith(("http://", "https://")):
+            limpa = normalizar_link_produto(final)
+            host = _host_url(limpa)
+            if host and not _dominio_ignorado_oferta(host) and not _eh_link_redirecionamento_portal(limpa):
+                return limpa
+        url_token = _url_do_token_redirect(candidato)
+        if url_token:
+            limpa = normalizar_link_produto(url_token)
+            host = _host_url(limpa)
+            if host and not _dominio_ignorado_oferta(host):
+                return limpa
+        return ""
+    limpa = normalizar_link_produto(candidato)
+    host = _host_url(limpa)
+    if host and not _dominio_ignorado_oferta(host) and not _eh_link_redirecionamento_portal(limpa):
+        return limpa
+    return ""
+
+
+@contextlib.contextmanager
+def _preferir_ipv4_http():
+    original = None
+    mod_conn = None
+    try:
+        from urllib3.util import connection as _uconn
+
+        if hasattr(_uconn, "allowed_gai_family"):
+            mod_conn = _uconn
+            original = _uconn.allowed_gai_family
+            _uconn.allowed_gai_family = lambda: socket.AF_INET
+    except Exception:
+        mod_conn = None
+        original = None
+    try:
+        yield
+    finally:
+        if mod_conn is not None and original is not None:
+            try:
+                mod_conn.allowed_gai_family = original
+            except Exception:
+                pass
+
+
+def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=6):
+    """Abre a oferta no Pelando/Promobit e retorna (link_direto_loja, cupom).
+
+    Fallback seguro: (url_oferta, "") em qualquer bloqueio/erro.
+    """
+    fallback = limpar_url_produto(url_oferta)
+    if not fallback or not fallback.startswith(("http://", "https://")):
+        return fallback, ""
+    host_oferta = _host_url(fallback)
+    if not (host_oferta.endswith("pelando.com.br") or host_oferta.endswith("promobit.com.br")):
+        return fallback, ""
+
+    sessao_propria = session is None
+    if session is None:
+        try:
+            session = requests.Session()
+            session.headers.update(PORTAL_HEADERS)
+        except Exception:
+            return fallback, ""
+
+    link_loja = ""
+    cupom = ""
+    with _preferir_ipv4_http():
+        try:
+            try:
+                resp = session.get(
+                    fallback,
+                    headers=PORTAL_HEADERS,
+                    timeout=timeout,
+                    allow_redirects=True,
+                )
+            except Exception as e:
+                log.debug("Falha ao abrir oferta portal %s: %s", fallback, e)
+                return fallback, ""
+            html_texto = getattr(resp, "text", "") or ""
+            if not html_texto:
+                return fallback, ""
+            base_url = getattr(resp, "url", None) or fallback
+            soup = BeautifulSoup(html_texto, "html.parser")
+            cupom = _extrair_cupom_pagina(html_texto, soup)
+            for cand in _extrair_candidatos_url_pagina(html_texto, soup, base_url):
+                link = _resolver_url_loja(cand, session, timeout=timeout)
+                if link:
+                    link_loja = link
+                    break
+        except Exception as e:
+            log.debug("Erro resolvendo oferta portal %s: %s", fallback, e)
+        finally:
+            if sessao_propria:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+    return (link_loja or fallback), cupom
+
+
 def _extrair_preco_de_texto_portal(texto):
     return extrair_preco(texto)
 
@@ -1786,15 +2158,17 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             origem = item.get("origem") or "Portal"
             canal = item.get("canal") or f"Fonte: {origem}"
+            link_destino, cupom_pagina = resolver_oferta_portal(link_prod or "", origem=origem)
+            cupom = cupom_pagina or item.get("cupom") or ""
             alerta = formatar_alerta_telegram(
-                texto, link_prod, preco, origem, tipo=tipo,
-                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=canal,
+                texto, link_destino or link_prod, preco, origem, tipo=tipo,
+                cupom=cupom or None, link_cupom=item.get("link_cupom"), canal=canal,
                 preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
             )
             foto = item.get("foto")
             if enviar_telegram(caption=alerta, origem=origem, foto=foto):
                 novos += 1
-                enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "trecho": limpar_nome_produto(texto)[:140]})
+                enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "link_loja": link_destino or link_prod, "cupom": cupom, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
                     break
             else:
