@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import requests
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from flask import Flask
 
@@ -35,7 +36,7 @@ def health():
 
 @app.get("/teste")
 def teste():
-    msg = "? TESTE CONCLU?DO: Rob? de Bugs Extremos (R$ 1) e Lenovo LOQ online 24h no Render!"
+    msg = "✅ TESTE CONCLUÍDO: Robô de Bugs Extremos (R$ 1) e Lenovo LOQ online 24h no Render!"
     ok = enviar_telegram(msg, origem="teste-manual")
     status = 200 if ok else 500
     return {"ok": bool(ok), "mensagem": msg}, status
@@ -82,7 +83,6 @@ def carregar_config():
             "ofertaperfeita", "alertashark_bot",
             "https://t.me/+Dr5KrI3MH4g1ZmVh",
         ],
-        "ml_categorias_bug": ["MLB1574", "MLB1652", "MLB1676", "MLB1002", "MLB1055", "MLB5726"],
     }
     try:
         dados = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -181,7 +181,6 @@ def mensagem_elegivel(texto):
             return True, preco, "ok", tipo
         return False, preco, "preco_fora", tipo
 
-    # sem preco explicito: aceita so se parecer bug de notebook
     if tem_sinal_bug(t):
         return True, None, "bug_sem_preco", tipo
     return False, None, "sem_preco", tipo
@@ -385,28 +384,180 @@ async def motor_telegram():
                 pass
 
 
-# --------------------- MOTOR 2: MERCADO LIVRE RAPIDO ---------------------
+# --------------------- MOTOR 2: MERCADO LIVRE (HTML) ---------------------
+
+ML_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.mercadolivre.com.br/",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Cache-Control": "max-age=0",
+}
+
+ML_URLS = [
+    {
+        "nome": "loq",
+        "url": "https://lista.mercadolivre.com.br/notebook-lenovo-loq_OrderId_PRICE_NoIndex_True",
+        "tipo": "loq",
+    },
+    {
+        "nome": "notebooks",
+        "url": "https://lista.mercadolivre.com.br/notebook_OrderId_PRICE_NoIndex_True",
+        "tipo": "notebook",
+    },
+    {
+        "nome": "ofertas",
+        "url": "https://www.mercadolivre.com.br/ofertas",
+        "tipo": "ofertas",
+    },
+]
 
 
-def eh_oficial_ml(item):
-    if bool(item.get("official_store_id")):
-        return True
-    tags = set(item.get("tags") or [])
-    return "official_store" in tags
-
-
-def desconto_percentual(preco, original):
-    try:
-        preco = float(preco)
-        original = float(original)
-        if original > 0 and preco < original:
-            return ((original - preco) / original) * 100.0
-    except Exception:
-        return None
+def _parse_preco_container(container):
+    frac = container.select_one(".andes-money-amount__fraction")
+    if frac:
+        inteiro = re.sub(r"\D", "", frac.get_text(" ", strip=True) or "")
+        if inteiro:
+            cents_el = container.select_one(".andes-money-amount__cents")
+            centavos = re.sub(r"\D", "", (cents_el.get_text(" ", strip=True) if cents_el else "") or "")
+            try:
+                return float(f"{inteiro}.{centavos or '00'}")
+            except Exception:
+                pass
+    txt = container.get_text(" ", strip=True)
+    m = re.search(r"R\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", txt)
+    if m:
+        bruto = m.group(1).replace(".", "").replace(",", ".")
+        try:
+            return float(bruto)
+        except Exception:
+            return None
     return None
 
 
-def item_elegivel_ml(item, categoria):
+def _parse_preco_original_container(container):
+    old = container.select_one("s .andes-money-amount__fraction, .andes-money-amount--previous .andes-money-amount__fraction, del .andes-money-amount__fraction")
+    if old:
+        inteiro = re.sub(r"\D", "", old.get_text(" ", strip=True) or "")
+        if inteiro:
+            cents_el = container.select_one("s .andes-money-amount__cents, .andes-money-amount--previous .andes-money-amount__cents, del .andes-money-amount__cents")
+            centavos = re.sub(r"\D", "", (cents_el.get_text(" ", strip=True) if cents_el else "") or "")
+            try:
+                return float(f"{inteiro}.{centavos or '00'}")
+            except Exception:
+                pass
+    return None
+
+
+def extrair_itens_ml_html(html, origem_url=""):
+    itens = []
+    soup = BeautifulSoup(html or "", "html.parser")
+
+    candidatos = []
+    candidatos.extend(soup.select("li.ui-search-layout__item"))
+    candidatos.extend(soup.select("div.poly-card"))
+    candidatos.extend(soup.select("div.andes-card"))
+    candidatos.extend(soup.select("li.ui-search-layout__item"))
+
+    vistos_obj = set()
+    uniq = []
+    for c in candidatos:
+        oid = id(c)
+        if oid in vistos_obj:
+            continue
+        vistos_obj.add(oid)
+        uniq.append(c)
+
+    vistos = set()
+    for card in uniq:
+        try:
+            a = card.select_one("a.poly-component__title") or card.select_one("h2 a") or card.select_one("a.ui-search-link") or card.select_one("a[href*='mercadolivre.com.br/']")
+            if not a:
+                continue
+            titulo = a.get_text(" ", strip=True)
+            href = (a.get("href") or "").strip()
+            if not titulo or not href:
+                continue
+            href = href.split("#")[0]
+
+            preco = _parse_preco_container(card)
+            original = _parse_preco_original_container(card)
+
+            txt = card.get_text(" ", strip=True).lower()
+            oficial = ("loja oficial" in txt) or ("por mercado livre" in txt) or ("vendido por mercado livre" in txt)
+
+            m = re.search(r"(MLB-?\d+)", href.upper()) or re.search(r"(MLB\d+)", href.upper())
+            item_id = m.group(1).replace("-", "") if m else hashlib.sha1((href + "|" + titulo).encode("utf-8", errors="ignore")).hexdigest()[:16]
+            if item_id in vistos:
+                continue
+            vistos.add(item_id)
+
+            itens.append({
+                "id": item_id,
+                "title": titulo,
+                "price": preco,
+                "original_price": original,
+                "permalink": href,
+                "official_store_id": 1 if oficial else None,
+                "tags": ["official_store"] if oficial else [],
+                "seller": {"seller_reputation": {}},
+                "source_page": origem_url,
+            })
+        except Exception:
+            continue
+
+    # fallback JSON-LD
+    if not itens:
+        for script in soup.select("script[type='application/ld+json']"):
+            try:
+                data = json.loads(script.string or "{}")
+            except Exception:
+                continue
+            objs = data if isinstance(data, list) else [data]
+            for obj in list(objs):
+                if isinstance(obj, dict) and isinstance(obj.get("@graph"), list):
+                    objs.extend(obj.get("@graph"))
+            for d in objs:
+                if not isinstance(d, dict):
+                    continue
+                tipo = d.get("@type")
+                if tipo not in ("Product", "IndividualProduct", "Offer") and "offers" not in d and "name" not in d:
+                    continue
+                nome = str(d.get("name") or "").strip()
+                offers = d.get("offers") or {}
+                if isinstance(offers, list):
+                    offers = offers[0] if offers else {}
+                if not isinstance(offers, dict):
+                    offers = {}
+                preco = None
+                if offers.get("price") is not None:
+                    try:
+                        preco = float(offers.get("price"))
+                    except Exception:
+                        preco = extrair_preco(str(offers.get("price")))
+                url = d.get("url") or offers.get("url") or origem_url
+                if nome and preco is not None:
+                    item_id = hashlib.sha1(str(url).encode()).hexdigest()[:16]
+                    if item_id in vistos:
+                        continue
+                    vistos.add(item_id)
+                    itens.append({
+                        "id": item_id,
+                        "title": nome,
+                        "price": preco,
+                        "original_price": None,
+                        "permalink": str(url),
+                        "official_store_id": None,
+                        "tags": [],
+                        "seller": {"seller_reputation": {}},
+                        "source_page": origem_url,
+                    })
+    return itens
+
+
+def item_elegivel_ml(item, origem_tipo="notebook"):
     try:
         preco = item.get("price")
         if preco is None:
@@ -421,7 +572,12 @@ def item_elegivel_ml(item, categoria):
             original = float(original) if original is not None else None
         except Exception:
             original = None
-        desc = desconto_percentual(preco, original)
+        desc = None
+        try:
+            if original and original > preco:
+                desc = ((original - preco) / original) * 100.0
+        except Exception:
+            desc = None
 
         tnorm = normalizar(titulo)
         bloqueios_bug = [
@@ -433,31 +589,21 @@ def item_elegivel_ml(item, categoria):
             return False, preco, None
 
         loq = eh_lenovo_loq(titulo)
-        eh_notebook = contem_palavra_chave_notebook(titulo) or categoria == "MLB1652"
+        eh_notebook = contem_palavra_chave_notebook(titulo) or "notebook" in tnorm
 
-        # Regra 1 (PRIORIDADE MAXIMA): bug extremo em lojas oficiais
-        if eh_oficial_ml(item):
-            preco_max_bug = float(CONFIG.get("bug_extremo_ml_preco_max", 120))
-            desconto_min = float(CONFIG.get("bug_extremo_ml_desconto_min", 85))
-            bug_preco = 1.0 <= preco <= preco_max_bug
-            bug_desconto = desc is not None and desc >= desconto_min
-            if (bug_preco or bug_desconto):
-                if categoria == "MLB1652" and not eh_notebook:
-                    pass
-                else:
-                    return True, preco, "bug_extremo_ml"
+        preco_max_bug = float(CONFIG.get("bug_extremo_ml_preco_max", 120))
+        desconto_min = float(CONFIG.get("bug_extremo_ml_desconto_min", 85))
+        bug_preco = 1.0 <= preco <= preco_max_bug
+        bug_desconto = desc is not None and desc >= desconto_min
+        if (bug_preco or bug_desconto) and (tem_item_alto_valor(titulo) or eh_notebook):
+            if not contem_proibida_bug_extremo(titulo):
+                return True, preco, "bug_extremo_ml"
 
-        # Regra 2 secundaria: notebooks/LOQ
         if eh_notebook and not contem_palavra_proibida(titulo):
             minimo = float(CONFIG.get("preco_minimo", 1))
             maximo = float(CONFIG.get("preco_maximo_loq", 4300) if loq else CONFIG.get("preco_maximo", 4000))
             if minimo <= preco <= maximo:
-                seller = item.get("seller") or {}
-                reputacao = (seller.get("seller_reputation") or {}) if isinstance(seller, dict) else {}
-                seller_power = reputacao.get("power_seller_status")
-                eh_lider = seller_power in ("gold", "platinum")
-                if eh_oficial_ml(item) or eh_lider:
-                    return True, preco, ("loq" if loq else "notebook")
+                return True, preco, ("loq" if loq else "notebook")
 
         return False, preco, None
     except Exception as e:
@@ -465,70 +611,108 @@ def item_elegivel_ml(item, categoria):
         return False, None, None
 
 
-def motor_mercadolivre():
-    headers = {"User-Agent": "Mozilla/5.0"}
-    categorias = list(CONFIG.get("ml_categorias_bug", ["MLB1574", "MLB1652", "MLB1676", "MLB1002", "MLB1055", "MLB5726"]))
-    if not categorias:
-        categorias = ["MLB1652"]
-    idx = 0
-    log.info("Motor Mercado Livre ATIVO (poll 15s, categorias=%s).", ",".join(categorias))
-    while True:
-        categoria = categorias[idx % len(categorias)]
-        idx += 1
+def buscar_ml_html(max_por_fonte=40):
+    resultados = []
+    for fonte in ML_URLS:
         try:
-            url = f"https://api.mercadolibre.com/sites/MLB/search?category={categoria}&condition=new&limit=50&sort=price_asc"
-            r = requests.get(url, headers=headers, timeout=20)
+            r = requests.get(fonte["url"], headers=ML_HEADERS, timeout=25)
             if r.status_code != 200:
-                log.warning("ML HTTP %s categoria %s", r.status_code, categoria)
-                time.sleep(15)
+                log.warning("ML HTML HTTP %s em %s", r.status_code, fonte["nome"])
                 continue
-            data = r.json()
-            resultados = data.get("results", []) if isinstance(data, dict) else []
-            novos = 0
-            for item in resultados:
-                try:
-                    ok, preco, tipo = item_elegivel_ml(item, categoria)
-                    if not ok:
-                        continue
-                    titulo = str(item.get("title") or "").strip()
-                    item_id = str(item.get("id") or "")
-                    permalink = str(item.get("permalink") or "")
-                    original = item.get("original_price")
-                    chave = chave_msg("ml", item_id, titulo)
-                    if ja_enviado(chave):
-                        continue
-
-                    if tipo == "bug_extremo_ml":
-                        origem = "Mercado Livre (Loja Oficial)"
-                        texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, origem, tipo="bug_extremo")
-                        if original:
-                            try:
-                                origf = float(original)
-                                if origf > preco:
-                                    texto_alerta = texto_alerta.replace(
-                                        f"Preço: {formatar_preco(preco)}",
-                                        f"Preço: {formatar_preco(preco)} (era {formatar_preco(origf)})",
-                                    )
-                            except Exception:
-                                pass
-                        texto_alerta = texto_alerta.replace(
-                            "🚨🚨 BUG EXTREMO DE R$ 1 DETECTADO! 🚨🚨",
-                            "🚨🚨 BUG OFICIAL NO MERCADO LIVRE (R$ 1 A R$ 120)! 🚨🚨",
-                        )
-                    elif tipo == "loq":
-                        texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, "Mercado Livre (oficial/lider)", tipo="loq")
-                    else:
-                        texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, "Mercado Livre (oficial/lider)", tipo="notebook")
-
-                    if enviar_telegram(texto_alerta, origem=f"Mercado Livre {categoria}"):
-                        novos += 1
-                except Exception as e:
-                    log.debug("Erro item ML: %s", e)
-            if novos:
-                log.info("ML cat %s: %d alerta(s) novo(s)", categoria, novos)
+            itens = extrair_itens_ml_html(r.text, fonte["url"])
+            log.info("ML HTML %s: %d item(ns) extraido(s)", fonte["nome"], len(itens))
+            for it in itens[:max_por_fonte]:
+                it["fonte_tipo"] = fonte["tipo"]
+                resultados.append(it)
+            time.sleep(2)
         except Exception as e:
-            log.error("Erro motor Mercado Livre (%s): %s", categoria, e)
-        time.sleep(15)
+            log.warning("Erro buscando ML HTML %s: %s", fonte["nome"], e)
+    uniq = {}
+    for it in resultados:
+        k = it.get("id") or it.get("permalink")
+        if k and k not in uniq:
+            uniq[k] = it
+    return list(uniq.values())
+
+
+def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /buscar-agora"):
+    novos = 0
+    enviados = []
+    for item in itens:
+        try:
+            ok, preco, tipo = item_elegivel_ml(item, item.get("fonte_tipo", "notebook"))
+            if not ok:
+                continue
+            titulo = str(item.get("title") or "").strip()
+            item_id = str(item.get("id") or "")
+            permalink = str(item.get("permalink") or "")
+            original = item.get("original_price")
+            chave = chave_msg("ml-html", item_id or permalink, titulo)
+            if ja_enviado(chave):
+                continue
+
+            if tipo == "bug_extremo_ml":
+                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - ofertas/bug", tipo="bug_extremo")
+                if original:
+                    try:
+                        origf = float(original)
+                        if origf > preco:
+                            texto_alerta = texto_alerta.replace(
+                                f"Preço: {formatar_preco(preco)}",
+                                f"Preço: {formatar_preco(preco)} (era {formatar_preco(origf)})",
+                            )
+                    except Exception:
+                        pass
+                texto_alerta = texto_alerta.replace(
+                    "🚨🚨 BUG EXTREMO DE R$ 1 DETECTADO! 🚨🚨",
+                    "🚨🚨 BUG OFICIAL NO MERCADO LIVRE (R$ 1 A R$ 120)! 🚨🚨",
+                )
+            elif tipo == "loq":
+                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - LOQ", tipo="loq")
+            else:
+                texto_alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label} - notebook", tipo="notebook")
+
+            if enviar_telegram(texto_alerta, origem=f"Mercado Livre {tipo}"):
+                novos += 1
+                enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": permalink})
+                if limite_envio is not None and novos >= limite_envio:
+                    break
+        except Exception as e:
+            log.debug("Erro processando item ML HTML: %s", e)
+    return novos, enviados
+
+
+@app.get("/buscar-agora")
+def buscar_agora():
+    try:
+        itens = buscar_ml_html(max_por_fonte=40)
+        total_extraidos = len(itens)
+        novos, enviados = processar_e_enviar_ml(itens, limite_envio=3, origem_label="Busca manual /buscar-agora")
+        return {
+            "ok": True,
+            "extraidos": total_extraidos,
+            "enviados": novos,
+            "ofertas": enviados,
+            "obs": "Busca HTML executada ao vivo (sem api.mercadolibre.com).",
+        }, 200
+    except Exception as e:
+        log.error("Erro em /buscar-agora: %s", e)
+        return {"ok": False, "erro": str(e)}, 500
+
+
+def motor_mercadolivre():
+    log.info("Motor Mercado Livre ATIVO (HTML, poll 60s).")
+    while True:
+        try:
+            itens = buscar_ml_html(max_por_fonte=30)
+            novos, _ = processar_e_enviar_ml(itens, limite_envio=None, origem_label="Mercado Livre (HTML)")
+            if novos:
+                log.info("ML HTML: %d alerta(s) novo(s)", novos)
+            else:
+                log.info("ML HTML: ciclo sem alertas novos (extraidos=%d)", len(itens))
+        except Exception as e:
+            log.error("Erro motor Mercado Livre HTML: %s", e)
+        time.sleep(60)
 
 
 # --------------------- BOOT ---------------------
