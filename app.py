@@ -289,12 +289,18 @@ def _tem_tv_celular_valido(texto):
     t = normalizar(texto)
     if "smart tv" in t:
         return True
-    modelos = [
-        "iphone 13", "iphone 14", "iphone 15", "iphone 16", "iphone 17",
-        "galaxy s23", "galaxy s24", "galaxy s25", "galaxy a54", "galaxy a55", "galaxy a56",
-        "poco x6", "poco x7", "poco f6", "poco f7", "redmi note",
-    ]
-    return any(m in t for m in modelos)
+    # modelos especificos / familias (conforme regra de item caro real)
+    if re.search(r"\biphone\s*1[3-7]\b", t):
+        return True
+    if re.search(r"\bgalaxy\s+(s|a)\w*\b", t):
+        return True
+    if re.search(r"\bpoco\s+\w+", t):
+        return True
+    if "redmi note" in t:
+        return True
+    if "motorola" in t or re.search(r"\bmoto\s+g\b", t):
+        return True
+    return False
 
 
 def tem_item_alto_valor(texto):
@@ -477,12 +483,16 @@ def mensagem_elegivel(texto):
         "cupons", "cupom disponivel", "off acima de", "lista:", "achados de games",
         "jogo ", " game ", "midia fisica", "mídia física", "capa para", "pelicula para", "película para",
         "controle para", "compre 2", "leve 2", "leve 3",
+        "top 1", "top 2", "top 3", "top 5", "top 10",
+        "achados exclusivos", "achados da manha", "achados da manhã", "achados do dia",
+        "selecao de ofertas", "seleção de ofertas", "resumo de ofertas", "promo relampago amazon", "promo relâmpago amazon",
     ]
     t_norm_pad = f" {t_norm} "
     if any(b in t_norm_pad or b in t_norm for b in bloqueios_msg):
         return False, preco, "bloqueio_lista_jogo_cupom", None
 
-    # REGRA A - BUG EXTREMO (rigoroso)
+    # REGRA A - BUG EXTREMO (exclusivo)
+    # So marca BUG quando: item caro real com preco R$1-120, OU texto literal "erro de preco/preco errado/bugou"
     preco_bug = preco is not None and 1.0 <= preco <= 120.0
     if preco_bug and alto_valor and not superfluo:
         return True, preco, "bug_preco_baixo", "bug"
