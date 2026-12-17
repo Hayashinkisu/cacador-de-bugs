@@ -390,10 +390,27 @@ ML_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate, br",
     "Referer": "https://www.mercadolivre.com.br/",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
     "Cache-Control": "max-age=0",
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+}
+
+ML_API_HEADERS = {
+    "User-Agent": ML_HEADERS["User-Agent"],
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.mercadolivre.com.br/",
+    "Origin": "https://www.mercadolivre.com.br",
+    "Connection": "keep-alive",
 }
 
 ML_URLS = [
@@ -611,11 +628,56 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
         return False, None, None
 
 
+def _buscar_ml_api_queries():
+    consultas = [
+        ("https://api.mercadolibre.com/sites/MLB/search?q=notebook+lenovo+loq&condition=new&sort=price_asc&limit=50", "loq"),
+        ("https://api.mercadolibre.com/sites/MLB/search?category=MLB1652&condition=new&sort=price_asc&limit=50", "notebook"),
+    ]
+    itens = []
+    for url, tipo in consultas:
+        try:
+            r = requests.get(url, headers=ML_API_HEADERS, timeout=20)
+            if r.status_code != 200:
+                log.warning("ML API HTTP %s em %s", r.status_code, tipo)
+                continue
+            data = r.json() if r.content else {}
+            results = data.get("results", []) if isinstance(data, dict) else []
+            log.info("ML API %s: %d item(ns)", tipo, len(results))
+            for it in results:
+                if not isinstance(it, dict):
+                    continue
+                itens.append({
+                    "id": str(it.get("id") or ""),
+                    "title": str(it.get("title") or "").strip(),
+                    "price": it.get("price"),
+                    "original_price": it.get("original_price"),
+                    "permalink": str(it.get("permalink") or "").strip(),
+                    "official_store_id": it.get("official_store_id"),
+                    "tags": it.get("tags") or [],
+                    "seller": it.get("seller") or {},
+                    "fonte_tipo": tipo,
+                })
+        except Exception as e:
+            log.warning("Erro ML API %s: %s", tipo, e)
+    return itens
+
+
 def buscar_ml_html(max_por_fonte=40):
     resultados = []
+    # tenta API primeiro (pode funcionar em alguns ambientes)
+    resultados.extend(_buscar_ml_api_queries())
+
+    # fallback HTML (lista publica)
+    session = requests.Session()
+    session.headers.update(ML_HEADERS)
     for fonte in ML_URLS:
         try:
-            r = requests.get(fonte["url"], headers=ML_HEADERS, timeout=25)
+            # warmup homepage para cookies (ajuda em alguns bloqueios)
+            try:
+                session.get("https://www.mercadolivre.com.br/", timeout=15)
+            except Exception:
+                pass
+            r = session.get(fonte["url"], timeout=25)
             if r.status_code != 200:
                 log.warning("ML HTML HTTP %s em %s", r.status_code, fonte["nome"])
                 continue
