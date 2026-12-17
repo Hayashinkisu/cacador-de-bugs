@@ -312,38 +312,22 @@ def mensagem_elegivel(texto):
     loq = eh_lenovo_loq(t)
     alto_valor = tem_item_alto_valor(t)
     bug_explicito = tem_sinal_bug_explicito(t)
+    notebook_ctx = contem_palavra_chave_notebook(t)
 
-    # REGRA 1: BUG (rigoroso)
-    # - preco real entre R$1 e R$120 para item de alto valor (nao acessorio barato) OU
-    # - texto contem explicitamente erro de preco/preco errado/bugou/bug de preco
+    # REGRA 1 (BUG RIGOROSO): somente nestes casos
+    # A) preco real entre R$1 e R$120 para produto de alto valor (nao acessorio barato)
     preco_bug = preco is not None and 1.0 <= preco <= 120.0
-    if (preco_bug and alto_valor and not eh_acessorio_barato(t)) or bug_explicito:
-        # se for so bug explicito mas sem ser produto relevante, ainda exige contexto minimo
-        if bug_explicito and not (alto_valor or contem_palavra_chave_notebook(t)):
-            # bug explicito em algo irrelevante: ignora
-            pass
-        else:
-            # se preco_bug mas nao alto_valor, nao chama de bug
-            if preco_bug and not alto_valor:
-                pass
-            elif bug_explicito or (preco_bug and alto_valor and not eh_acessorio_barato(t)):
-                # para bug explicito, aceita se tem alto valor/notebook OU preco baixo
-                if bug_explicito and not (alto_valor or contem_palavra_chave_notebook(t) or (preco is not None and preco <= 120)):
-                    return False, preco, "bug_sem_contexto", None
-                if preco is not None and preco > 120 and bug_explicito and (alto_valor or contem_palavra_chave_notebook(t)):
-                    # bug explicito com preco > 120 ainda e BUG? prompt diz "OU se o texto contiver explicitamente..."
-                    return True, preco, "bug_explicito", "bug"
-                if preco_bug and alto_valor and not eh_acessorio_barato(t):
-                    return True, preco, "bug_preco_baixo", "bug"
-                if bug_explicito and (alto_valor or contem_palavra_chave_notebook(t)):
-                    return True, preco, "bug_explicito", "bug"
-                # fallback: se chegou aqui por bug_explicito puro sem preco e sem contexto, nao marca
-                return False, preco, "bug_sem_contexto", None
+    if preco_bug and alto_valor and not eh_acessorio_barato(t):
+        return True, preco, "bug_preco_baixo", "bug"
+    # B) texto contem explicitamente "erro de pre?o"/"pre?o errado"/"bugou"/"bug de pre?o"
+    # (nao usar "bug" solto, "imperdivel", "surreal")
+    if bug_explicito and (alto_valor or notebook_ctx or preco is not None):
+        return True, preco, "bug_explicito", "bug"
 
-    # REGRA 2: promocao normal notebook/LOQ (sem chamar de bug)
+    # REGRA 2: promocao normal notebook/LOQ (SEM rotulo BUG)
     if contem_palavra_proibida(t):
         return False, preco, "proibida", None
-    if not contem_palavra_chave_notebook(t):
+    if not notebook_ctx:
         return False, preco, "sem_keyword", None
 
     minimo = float(CONFIG.get("preco_minimo", 1))
