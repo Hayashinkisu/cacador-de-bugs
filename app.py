@@ -479,41 +479,72 @@ def mensagem_elegivel(texto):
     notebook_ctx = contem_palavra_chave_notebook(t)
     superfluo = eh_superfluo(t)
 
-    bloqueios_msg = [
-        "cupons", "cupom disponivel", "off acima de", "lista:", "achados de games",
-        "jogo ", " game ", "midia fisica", "mídia física", "capa para", "pelicula para", "película para",
-        "controle para", "compre 2", "leve 2", "leve 3",
-        "top 1", "top 2", "top 3", "top 5", "top 10",
-        "achados exclusivos", "achados da manha", "achados da manhã", "achados do dia",
-        "selecao de ofertas", "seleção de ofertas", "resumo de ofertas", "promo relampago amazon", "promo relâmpago amazon",
-    ]
     t_norm_pad = f" {t_norm} "
-    if any(b in t_norm_pad or b in t_norm for b in bloqueios_msg):
-        return False, preco, "bloqueio_lista_jogo_cupom", None
 
-    # REGRA A - BUG EXTREMO (exclusivo)
-    # So marca BUG quando: item caro real com preco R$1-120, OU texto literal "erro de preco/preco errado/bugou"
-    preco_bug = preco is not None and 1.0 <= preco <= 120.0
-    if preco_bug and alto_valor and not superfluo:
-        return True, preco, "bug_preco_baixo", "bug"
-    if bug_explicito and (alto_valor or notebook_ctx):
-        return True, preco, "bug_explicito", "bug"
+    # Bloqueio imediato: vitrines/resumos/listas/cupons
+    bloqueios_vitrine = [
+        "top 1", "top 2", "top 3", "top 5", "top 10",
+        "achados exclusivos", "achados da manha", "achados da manh?", "achados do dia",
+        "selecao de ofertas", "sele??o de ofertas", "resumo de ofertas",
+        "promo relampago amazon", "promo rel?mpago amazon",
+        "cupons mercado livre", "cupons shopee", "off acima de",
+        "compre 2", "leve 2", "leve 3", "lista:",
+    ]
+    if any(b in t_norm for b in bloqueios_vitrine):
+        return False, preco, "bloqueio_vitrine", None
 
-    # Superfluos: ignora, exceto bug absurdo R$1-R$15 em item alto valor
+    # Jogos de videogame (bloqueio com excecao)
+    jogos_kw = [
+        "achados de games", "jogos ", "jogo ", "games ", "game ",
+        "midia fisica", "m?dia f?sica", "seekers edition", "deluxe edition", "standard edition",
+        "elden ring", "playstation hits", "ps4", "xbox one",
+        "gift card", "assinatura ps plus", "game pass",
+    ]
+    eh_jogo = any(k in t_norm for k in jogos_kw)
+    if eh_jogo:
+        if bug_explicito or (preco is not None and 1.0 <= preco <= 10.0):
+            return True, preco, "bug_jogo_excecao", "bug"
+        return False, preco, "bloqueio_jogo", None
+
+    # Brinquedos e infantis (bloqueio com excecao)
+    brinquedos_kw = [
+        "lego", "brinquedo", "brinquedos", "boneco", "boneca", "carrinho",
+        "hot wheels", "pelucia", "pel?cia", "jogo de tabuleiro",
+        "quebra-cabeca", "quebra cabe?a", "quebra-cabe?a",
+        "nerf", "barbie", "funko", "infantil",
+    ]
+    eh_brinquedo = any(k in t_norm for k in brinquedos_kw)
+    if eh_brinquedo:
+        if bug_explicito or (preco is not None and 1.0 <= preco <= 10.0):
+            return True, preco, "bug_brinquedo_excecao", "bug"
+        return False, preco, "bloqueio_brinquedo", None
+
+    # Superfluos baratos (bloqueio com excecao R$1-15 => BUG EXTREMO)
     if superfluo:
-        if preco is not None and 1.0 <= preco <= 15.0 and alto_valor:
+        if preco is not None and 1.0 <= preco <= 15.0:
             return True, preco, "bug_superfluo_absurdo", "bug"
         return False, preco, "superfluo", None
 
-    # REGRA B - QUEDA BRUSCA (promo normal, sem BUG) - apenas com comparacao explicita
+    # REGRA A - BUG EXTREMO (exclusivo para bugs reais)
+    # item de alto valor real (nunca jogo/controle/capa/acessorio) com preco R$1-120
+    # OU texto literal "erro de preco" / "preco errado" / "bugou"
+    preco_bug = preco is not None and 1.0 <= preco <= 120.0
+    if preco_bug and alto_valor and not eh_acessorio_barato(t) and not eh_jogo and not eh_brinquedo:
+        return True, preco, "bug_preco_baixo", "bug"
+    if bug_explicito:
+        return True, preco, "bug_explicito", "bug"
+
+    # REGRA B - QUEDA BRUSCA (promo normal, SEM tag de bug)
+    # somente com comparacao explicita antigo vs atual e desconto real >= 70%
     preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
     if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
         desconto = (preco_antigo_q - preco_atual_q) / preco_antigo_q
-        if desconto >= 0.65 and not (superfluo and preco_atual_q > 15):
-            if not eh_acessorio_barato(t):
+        if desconto >= 0.70 and not eh_acessorio_barato(t):
+            if not (superfluo and preco_atual_q > 15):
+                # notebooks tambem podem entrar aqui como promo normal (queda brusca)
                 return True, preco_atual_q, "queda_brusca", "queda"
 
-    # REGRA C - NOTEBOOKS / LOQ (promo normal, sem BUG)
+    # REGRA C - NOTEBOOKS / LOQ (promo normal, SEM tag de bug)
     if contem_palavra_proibida(t):
         return False, preco, "proibida", None
     if notebook_ctx:
@@ -1393,8 +1424,15 @@ def motor_telegram_web():
 @app.get("/buscar-agora")
 def buscar_agora():
     try:
-        itens_tg = buscar_telegram_web_publico()
-        novos_tg, enviados_tg = processar_e_enviar_tg_web(itens_tg, limite_envio=3)
+        telethon_ativo = bool(os.getenv("API_ID", "").strip() and os.getenv("API_HASH", "").strip() and os.getenv("TELETHON_SESSION", "").strip())
+        itens_tg = []
+        novos_tg = 0
+        enviados_tg = []
+        if not telethon_ativo:
+            itens_tg = buscar_telegram_web_publico()
+            novos_tg, enviados_tg = processar_e_enviar_tg_web(itens_tg, limite_envio=3)
+        else:
+            log.info("/buscar-agora: Telethon ativo, fallback web ignorado.")
 
         itens_ml = []
         novos_ml = 0
