@@ -1,32 +1,16 @@
-STATUS - 2026-12-16
+STATUS - cacador-de-bugs
+Atualizado: 2026-03-17
 
-FEITO:
-- Reconfigurado projeto para rodar 24/7 no Render (plano free) como Web Service Flask + 2 motores paralelos.
-- requirements.txt: requests, python-dotenv, telethon, flask, beautifulsoup4.
-- config.json com foco BUGS EXTREMOS + notebook/LOQ:
-  - bug extremo: R$0,50-R$150 (Telegram) / R$1-R$120 ou desconto >=85% em ofertas ML; bloqueio acessorios/pecas.
-  - notebook geral: R$1 a R$4000.
-  - Lenovo LOQ (loq + lenovo/notebook/rtx/i5/i7/ryzen): R$1 a R$4300 com alerta "🔥 ALERTA ESPECIAL LENOVO LOQ (ATÉ 4.3K)!".
-  - palavras_proibidas mantidas.
-- app.py: Flask "/" = "Robo de Notebooks Ativo"; "/teste" envia msg teste Telegram; "/buscar-agora" dispara varredura ML imediata e envia ate 3 ofertas.
-- Motor Telegram: Telethon StringSession + events.NewMessage (convite +Dr5KrI3MH4g1ZmVh). Desativado sem API_ID/API_HASH/TELETHON_SESSION.
-- Motor Mercado Livre: leitura HTML (BeautifulSoup) com headers Chrome/Windows + fallback tentativa API; URLs: notebook-lenovo-loq_OrderId_PRICE_NoIndex_True, notebook_OrderId_PRICE_NoIndex_True, /ofertas. Poll 60s.
-- gerar_sessao.py criado (StringSession).
-- py_compile app.py/gerar_sessao.py OK.
-- .gitignore/.env ok. .env preservado (RENDER_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID preenchidos; API_ID/API_HASH/TELETHON_SESSION vazios; REEFAPI_KEY preservada).
-- Workflow antigo .github/workflows/monitor.yml removido.
-- Commits/push em main: https://github.com/Hayashinkisu/cacador-de-bugs
-- Render service srv-dchkk16q1p3s73cssi00 (free, oregon) LIVE. URL: https://cacador-de-bugs.onrender.com
-- Deploys: dep-dchku8hksfps739hq150 (rota /teste) live; dep-dchl55dbedkc73f9v1og live; dep-dchl8e2jnfac73b9j9n0 (fallback API+HTML sessao) live.
-- /teste executado: ok=true e mensagem enviada ao Telegram.
-- /buscar-agora executado: ok=true mas extraidos=0 enviados=0.
+FEITO
+- Projeto reestruturado (Flask + Telethon/MTProto + Telegram web + ML HTML), deps/config/.gitignore/gerar_sessao.py prontos.
+- Repo GitHub: https://github.com/Hayashinkisu/cacador-de-bugs (main). Último commit pushed: 2ceb448.
+- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) LIVE em https://cacador-de-bugs.onrender.com. /teste e /buscar-agora funcionaram; TG web enviando alertas reais.
+- Dedup por URL/título, layout minimalista (BUG EXTREMO só para bug real), filtros base.
+- (LOCAL, NÃO COMMITADO) Aplicadas 4 travas anti-falso-positivo no app.py: bloqueio jogos/listas/cupons/compre-leve/PS5 jogo/controle/capa/película; console/TV/celular só específicos (smart tv / modelos / console ps5|playstation 5|xbox series|nintendo switch); queda brusca só com comparação explícita (de/era/antes/agora/->/% off) e desconto >=65%; limpeza de rodapé de cupom antes da análise; encoding UTF-8 mantido. py_compile OK + smoke tests OK.
 
-PROBLEMA ATUAL:
-- ML API retorna HTTP 403 no Render (bloqueio datacenter). Paginas HTML publicas do ML retornam 200 mas com pagina anti-bot/login ("acesse sua conta / trace-id"), logo parser extrai 0 itens. Bloqueio persiste mesmo com headers de navegador.
-
-- Ajuste pedido: regex de preco corrigido (1388 => 1388.00; 1.697,30 => 1697.30). Classificacao BUG restrita: so preco R$1-120 em item alto valor nao-acessorio OU frases explicitas "erro de preco/preco errado/bugou/bug de preco". LOQ/notebook sem BUG. Layout limpo (sendPhoto+HTML, cupom <code>, link, canal). Commits ec4b318/5ba5d96 pushed; deploy dep-dchljibl550s73dum8ig LIVE.
-
-PENDENTE / PROXIMO PASSO:
-- Preencher API_ID, API_HASH, TELETHON_SESSION (motor Telegram e principal fonte em tempo real; ML segue secundario).
-- Para ML: considerar alternativas (scraper externo/proxy residencial, ou fonte RSS/feeds, ou Playwright) pois IP Render e bloqueado.
-- Quando usuario fornecer chaves, atualizar env vars no Render e redeployar.
+PENDENTE
+- Confirmar e fazer: git commit/push ("Bloqueia jogos PS5, listas de cupons, compre 2 e corrige encoding UTF-8") + deploy Render + teste /buscar-agora + conferir logs.
+- TELETHON_SESSION vazio (não recuperável localmente; sem arquivos *.session). Usuário precisa colar a session para ativar MTProto; atualizar .env + Render.
+- Segurança: RENDER_API_KEY (rnd_Zbg...) ainda está no .env; usuário pediu revogar/remover. Não removi/revoguei.
+- ML segue bloqueado (HTTP 403) no Render (instável).
+- Validar em produção que falsos positivos (jogos PS5, listas de cupom, compre 2 leve 3, TVs/celulares genéricos) pararam.

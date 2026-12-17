@@ -134,40 +134,84 @@ def normalizar(texto):
     return t.translate(rep)
 
 
-def extrair_preco(texto):
-    """Extrai preço em BRL. Corrige casos como R$ 1480 (nao 148)."""
+def _extrair_todos_precos(texto):
     t = str(texto or "")
-    # Prioriza preços com "por R$"
+    precos = []
+    for m in re.finditer(r"(?:(\d{1,2})\s*x\s*(?:de)?\s*)?(r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?))", t, re.IGNORECASE):
+        if m.group(1):
+            continue
+        antes = t[max(0, m.start()-15):m.start()].lower()
+        if re.search(r"\d+\s*x\s*$", antes):
+            continue
+        val = _parse_brl(m.group(3))
+        if val is not None:
+            precos.append((m.start(), val))
+    return precos
+
+
+def extrair_preco_atual_e_antigo(texto):
+    """Retorna (atual, antigo) apenas quando houver comparacao explicita de preco."""
+    t = str(texto or "")
+    tem_comparacao = bool(re.search(r"(?i)(\bde\s*r\$|\bera\s*r\$|\bantes\b|\bagora\b|\bpor\s*r?\$|\b->\b|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
+    if not tem_comparacao:
+        return (None, None)
+
+    m = re.search(r"(?i)\bde\s*r\$\s*([0-9\.,]+)\s*(?:por|sai por|fica por|agora|caiu para)\s*r\$\s*([0-9\.,]+)", t)
+    if m:
+        antigo = _parse_brl(m.group(1))
+        atual = _parse_brl(m.group(2))
+        if antigo is not None and atual is not None and antigo > atual:
+            return atual, antigo
+    m2 = re.search(r"(?i)\b(?:era|antes)\s*:?\s*r\$\s*([0-9\.,]+).{0,40}?(?:agora|por|hoje)\s*:?\s*r\$\s*([0-9\.,]+)", t)
+    if m2:
+        antigo = _parse_brl(m2.group(1))
+        atual = _parse_brl(m2.group(2))
+        if antigo is not None and atual is not None and antigo > atual:
+            return atual, antigo
+    m3 = re.search(r"(?i)r\$\s*([0-9\.,]+)\s*(?:->|→)\s*r\$\s*([0-9\.,]+)", t)
+    if m3:
+        a = _parse_brl(m3.group(1))
+        b = _parse_brl(m3.group(2))
+        if a is not None and b is not None:
+            if a > b:
+                return b, a
+            if b > a:
+                return a, b
+    m4 = re.search(r"(?i)(?:por|agora|sai por|fica por)\s*:?\s*r\$\s*([0-9\.,]+)", t)
+    if m4:
+        atual = _parse_brl(m4.group(1))
+        precos = _extrair_todos_precos(t)
+        maiores = [v for _, v in precos if atual is not None and v > atual * 1.5]
+        if atual is not None and maiores:
+            return atual, max(maiores)
+    return (None, None)
+
+
+def extrair_preco(texto):
+    """Extrai preco em BRL. Corrige casos como R$ 1480 (nao 148)."""
+    t = str(texto or "")
     m_por = re.search(
-        r"(?:por|sai por|fica por|por apenas)\s*r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
+        r"(?:por|sai por|fica por|por apenas|agora|caiu para)\s*:?\s*r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
         t,
         re.IGNORECASE,
     )
-    candidatos = []
-    padrao = re.compile(
-        r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
-        re.IGNORECASE,
-    )
-    for m in padrao.finditer(t):
-        bruto = m.group(1)
-        val = _parse_brl(bruto)
-        if val is not None:
-            candidatos.append((m.start(), val, bruto))
-
     if m_por:
         val = _parse_brl(m_por.group(1))
         if val is not None:
             return val
-
-    if candidatos:
-        # se houver varios, prefere o menor > 0 que costuma ser o preco final,
-        # mas evita pegar parcela muito pequena quando existe preco cheio.
-        valores = [v for _, v, _ in candidatos]
-        # heuristica: se existe valor "por" ja retornou; senao pega o ultimo valor
-        # (comum "de R$ X por R$ Y" ou preco atual no fim) — mas tambem
-        # comum vir so um preco. Ultimo eh mais seguro que primeiro nesse contexto.
-        return candidatos[-1][1]
-    return None
+    precos = _extrair_todos_precos(t)
+    vals = [v for _, v in precos]
+    if not vals:
+        m = re.search(r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", t, re.IGNORECASE)
+        if m:
+            return _parse_brl(m.group(1))
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    atual, _ = extrair_preco_atual_e_antigo(t)
+    if atual is not None:
+        return atual
+    return min(vals)
 
 
 def _parse_brl(bruto):
@@ -210,6 +254,12 @@ def contem_proibida_bug_extremo(texto):
     return contem_alguma(texto, CONFIG.get("palavras_proibidas_bug_extremo", []))
 
 
+SUPERFLUOS = [
+    "ventoinha", "cooler", "fan", "mouse", "mousepad", "cabo", "adaptador",
+    "capinha", "capa", "pelicula", "película", "adesivo", "parafuso", "suporte", "chaveiro",
+]
+
+
 def eh_lenovo_loq(texto):
     t = normalizar(texto)
     if "loq" not in t:
@@ -218,11 +268,53 @@ def eh_lenovo_loq(texto):
 
 
 def tem_sinal_bug_explicito(texto):
-    return contem_alguma(texto, CONFIG.get("palavras_bug_explicito", []))
+    t = normalizar(texto)
+    return any(x in t for x in ["erro de preco", "preco errado", "bugou"])
+
+
+def tem_sinal_bug(texto):
+    return tem_sinal_bug_explicito(texto)
+
+
+def _tem_console_caro(texto):
+    t = normalizar(texto)
+    tem_console = any(x in t for x in ["console ps5", "playstation 5", "ps5 console", "xbox series", "nintendo switch"])
+    if not tem_console:
+        return False
+    bloqueios = ["jogo", "game", "edicao", "edição", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mídia física"]
+    return not any(b in t for b in bloqueios)
+
+
+def _tem_tv_celular_valido(texto):
+    t = normalizar(texto)
+    if "smart tv" in t:
+        return True
+    modelos = [
+        "iphone 13", "iphone 14", "iphone 15", "iphone 16", "iphone 17",
+        "galaxy s23", "galaxy s24", "galaxy s25", "galaxy a54", "galaxy a55", "galaxy a56",
+        "poco x6", "poco x7", "poco f6", "poco f7", "redmi note",
+    ]
+    return any(m in t for m in modelos)
 
 
 def tem_item_alto_valor(texto):
-    return contem_alguma(texto, CONFIG.get("palavras_alto_valor", []))
+    t = normalizar(texto)
+    if _tem_console_caro(texto):
+        return True
+    if _tem_tv_celular_valido(texto):
+        return True
+    itens = [
+        "notebook", "macbook", "monitor", "guarda-roupa", "guarda roupa", "roupeiro",
+        "geladeira", "lavadora", "maquina de lavar", "máquina de lavar", "ar condicionado",
+        "cadeira gamer", "air fryer", "micro-ondas", "microondas",
+        "placa de video", "placa de vídeo", "processador", "ssd 1tb", "tablet", "ipad",
+    ]
+    return any(x in t for x in itens)
+
+
+def eh_superfluo(texto):
+    t = normalizar(texto)
+    return any(x in t for x in SUPERFLUOS)
 
 
 def eh_acessorio_barato(texto):
@@ -235,17 +327,43 @@ def eh_acessorio_barato(texto):
     return any(a in t for a in acessorios)
 
 
+def limpar_texto_para_analise(texto):
+    """Remove assinaturas/rodapes/listas de cupons antes de extrair preco/palavras."""
+    if not texto:
+        return ""
+    t = str(texto)
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"t\.me/\S+", " ", t)
+    padroes = [
+        r"(?im)^\s*oferta\s+perfeita\s*$",
+        r"(?im)^\s*alerta\s+perfeito\s*$",
+        r"(?im)^\s*geral\s*:.*$",
+        r"(?im)^\s*tech\s*:.*$",
+        r"(?i)\bby\s+setup\s+perfeito\b",
+        r"(?im)^\s*#?an[uú]ncio\s*$",
+        r"(?i)\bresgate\s+todos\s+os\s+cupons\b.*$",
+        r"(?i)\bcupons?\s+mercado\s+livre\b.*$",
+        r"(?i)\bcupons?\s+shopee\b.*$",
+        r"(?i)\boff\s+acima\s+de\b.*$",
+        r"(?im)^\s*@[\w_]+\s*$",
+    ]
+    for pat in padroes:
+        t = re.sub(pat, " ", t)
+    t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
         return ""
-    t = str(texto)
-    # remove urls e mencoes
+    t = limpar_texto_para_analise(texto) or str(texto)
+    # remove urls e mencoes residuais
     t = re.sub(r"https?://\S+", " ", t)
     t = re.sub(r"t\.me/\S+", " ", t)
     t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
-    t = re.sub(r"#[A-Za-z0-9_?-?]+", " ", t)
-    # remove assinaturas/linhas promocionais
+    t = re.sub(r"#[A-Za-z0-9_À-ÿ]+", " ", t)
     padroes_remove = [
         r"\bby\s+setup\s+perfeito\b",
         r"\bsetup\s+perfeito\b",
@@ -253,6 +371,10 @@ def limpar_nome_produto(texto):
         r"\bcanal\s+de\s+ofertas\b",
         r"\bentre\s+no\s+grupo\b",
         r"\bsiga\s+o\s+canal\b",
+        r"\bresgate\s+todos\s+os\s+cupons\b",
+        r"\bcupons?\s+mercado\s+livre\b",
+        r"\bcupons?\s+shopee\b",
+        r"\boff\s+acima\s+de\b",
         r"\bconfira\b.*$",
         r"\bclique\s+aqui\b.*$",
         r"\baproveite\b.*$",
@@ -266,7 +388,7 @@ def limpar_nome_produto(texto):
         t = re.sub(pat, " ", t, flags=re.IGNORECASE)
     linhas = []
     for ln in t.splitlines():
-        ln2 = ln.strip(" -|?\t")
+        ln2 = ln.strip(" -|•\t")
         if not ln2:
             continue
         low = normalizar(ln2)
@@ -278,7 +400,7 @@ def limpar_nome_produto(texto):
             continue
         linhas.append(ln2)
     t = " ".join(linhas) if linhas else t
-    t = re.sub(r"\s+", " ", t).strip(" -|?")
+    t = re.sub(r"\s+", " ", t).strip(" -|•")
     if len(t) > 140:
         t = t[:137].rstrip() + "..."
     return t.strip() or "Oferta"
@@ -337,47 +459,70 @@ def limpar_url_produto(url):
 
 def mensagem_elegivel(texto):
     """Retorna (ok, preco, motivo, tipo)
-    tipo in {bug, loq, notebook, None}
+    tipo in {bug, loq, notebook, queda, None}
     """
     if not texto:
         return False, None, "vazio", None
-    preco = extrair_preco(texto)
-    t = str(texto)
+    texto_limpo = limpar_texto_para_analise(texto)
+    t = texto_limpo if texto_limpo else str(texto)
+    t_norm = normalizar(t)
+    preco = extrair_preco(t)
     loq = eh_lenovo_loq(t)
     alto_valor = tem_item_alto_valor(t)
     bug_explicito = tem_sinal_bug_explicito(t)
     notebook_ctx = contem_palavra_chave_notebook(t)
+    superfluo = eh_superfluo(t)
 
-    # REGRA 1 (BUG REAL RIGOROSO): somente nestes casos
-    # A) preco real entre R$1 e R$120 para produto de alto valor (nao acessorio barato)
+    bloqueios_msg = [
+        "cupons", "cupom disponivel", "off acima de", "lista:", "achados de games",
+        "jogo ", " game ", "midia fisica", "mídia física", "capa para", "pelicula para", "película para",
+        "controle para", "compre 2", "leve 2", "leve 3",
+    ]
+    t_norm_pad = f" {t_norm} "
+    if any(b in t_norm_pad or b in t_norm for b in bloqueios_msg):
+        return False, preco, "bloqueio_lista_jogo_cupom", None
+
+    # REGRA A - BUG EXTREMO (rigoroso)
     preco_bug = preco is not None and 1.0 <= preco <= 120.0
-    if preco_bug and alto_valor and not eh_acessorio_barato(t):
+    if preco_bug and alto_valor and not superfluo:
         return True, preco, "bug_preco_baixo", "bug"
-    # B) texto contem LITERALMENTE "erro de pre?o"/"pre?o errado"/"bugou"
-    # (ignorar "bug" sozinho, nome de canal, "imperdivel", "surreal")
-    if bug_explicito and (alto_valor or notebook_ctx or (preco is not None and preco <= 4300)):
+    if bug_explicito and (alto_valor or notebook_ctx):
         return True, preco, "bug_explicito", "bug"
 
-    # REGRA 2: promocao normal notebook/LOQ (SEM rotulo BUG)
+    # Superfluos: ignora, exceto bug absurdo R$1-R$15 em item alto valor
+    if superfluo:
+        if preco is not None and 1.0 <= preco <= 15.0 and alto_valor:
+            return True, preco, "bug_superfluo_absurdo", "bug"
+        return False, preco, "superfluo", None
+
+    # REGRA B - QUEDA BRUSCA (promo normal, sem BUG) - apenas com comparacao explicita
+    preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
+    if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
+        desconto = (preco_antigo_q - preco_atual_q) / preco_antigo_q
+        if desconto >= 0.65 and not (superfluo and preco_atual_q > 15):
+            if not eh_acessorio_barato(t):
+                return True, preco_atual_q, "queda_brusca", "queda"
+
+    # REGRA C - NOTEBOOKS / LOQ (promo normal, sem BUG)
     if contem_palavra_proibida(t):
         return False, preco, "proibida", None
-    if not notebook_ctx:
-        return False, preco, "sem_keyword", None
+    if notebook_ctx:
+        minimo = float(CONFIG.get("preco_minimo", 1))
+        if loq:
+            maximo = float(CONFIG.get("preco_maximo_loq", 4300))
+            tipo = "loq"
+        else:
+            maximo = float(CONFIG.get("preco_maximo", 4000))
+            tipo = "notebook"
+        if preco is not None:
+            if preco <= 120:
+                return False, preco, "preco_baixo_nao_bug", None
+            if minimo <= preco <= maximo:
+                return True, preco, "ok", tipo
+            return False, preco, "preco_fora", tipo
+        return False, None, "sem_preco", tipo
 
-    minimo = float(CONFIG.get("preco_minimo", 1))
-    if loq:
-        maximo = float(CONFIG.get("preco_maximo_loq", 4300))
-        tipo = "loq"
-    else:
-        maximo = float(CONFIG.get("preco_maximo", 4000))
-        tipo = "notebook"
-
-    if preco is not None:
-        if minimo <= preco <= maximo:
-            return True, preco, "ok", tipo
-        return False, preco, "preco_fora", tipo
-
-    return False, None, "sem_preco", tipo
+    return False, preco, "sem_regra", None
 
 
 def _carregar_alertados():
@@ -613,41 +758,46 @@ def _nome_canal(canal=None, origem=""):
     return canal_nome
 
 
-def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
-    nome = limpar_nome_produto(texto)
+def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None):
+    nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
     link_produto = limpar_url_produto(link)
     canal_nome = _nome_canal(canal, origem)
 
     if tipo == "bug":
-        linhas = ["?? <b>BUG EXTREMO</b> ??"]
+        linhas = ["🚨 <b>BUG EXTREMO</b> 🚨"]
         linhas.append(html.escape(nome))
         linhas.append("")
-        linhas.append(formatar_preco(preco) if preco is not None else "Pre?o no link")
+        linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+        if cupom:
+            linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
         linhas.append("")
         if link_produto:
             linhas.append(html.escape(link_produto))
-        if cupom:
-            linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
+        linhas.append("")
         if canal_nome:
             linhas.append(f"Canal: {html.escape(canal_nome)}")
         return "\n".join(linhas)
 
-    # Promo??o normal (LOQ / notebook) - SEM palavra BUG
+    # Promocao normal (queda brusca / notebook / LOQ) - SEM tag de bug
     linhas = [html.escape(nome)]
     linhas.append("")
-    linhas.append(formatar_preco(preco) if preco is not None else "Pre?o no link")
+    if preco is not None and preco_antigo is not None and preco_antigo > preco:
+        linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_antigo)})")
+    else:
+        linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+    if cupom:
+        linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
     linhas.append("")
     if link_produto:
         linhas.append(html.escape(link_produto))
-    if cupom:
-        linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
+    linhas.append("")
     if canal_nome:
         linhas.append(f"Canal: {html.escape(canal_nome)}")
     return "\n".join(linhas)
 
 
-def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
-    return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal)
+def formatar_alerta_telegram(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None):
+    return montar_alerta(texto, link, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom, canal=canal, preco_antigo=preco_antigo)
 
 
 # --------------------- MOTOR 1: TELEGRAM TEMPO REAL (MTProto) ---------------------
@@ -764,7 +914,8 @@ async def motor_telegram():
                     chave = chave_dedup(texto, link_prod or link_ext or link)
                     if ja_enviado(chave):
                         return
-                    alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal)
+                    preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+                    alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal, preco_antigo=preco_antigo_q)
                     # tenta foto (baixa bytes e envia via upload no enviar_telegram)
                     foto = None
                     try:
@@ -1198,9 +1349,11 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             if ja_enviado(chave):
                 continue
             origem = f"Telegram web @{canal}"
+            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             alerta = formatar_alerta_telegram(
                 texto, link, preco, origem, tipo=tipo,
-                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}"
+                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
+                preco_antigo=preco_antigo_q
             )
             if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto")):
                 novos += 1
