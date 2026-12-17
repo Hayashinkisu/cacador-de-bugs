@@ -290,32 +290,41 @@ def _tem_tv_celular_valido(texto):
     if "smart tv" in t:
         return True
     # modelos especificos / familias (conforme regra de item caro real)
-    if re.search(r"\biphone\s*1[3-7]\b", t):
+    if "iphone" in t:
         return True
-    if re.search(r"\bgalaxy\s+(s|a)\w*\b", t):
+    if "galaxy" in t:
         return True
-    if re.search(r"\bpoco\s+\w+", t):
+    if "poco" in t:
         return True
-    if "redmi note" in t:
+    if "redmi" in t:
         return True
     if "motorola" in t or re.search(r"\bmoto\s+g\b", t):
         return True
     return False
 
 
-def tem_item_alto_valor(texto):
+def tem_item_caro_real(texto):
+    """Item de alto valor real (lista restrita para BUG EXTREMO)."""
     t = normalizar(texto)
-    if _tem_console_caro(texto):
-        return True
+    # consoles especificos
+    if any(x in t for x in ["console ps5", "playstation 5", "ps5 console", "xbox series", "nintendo switch"]):
+        if not any(b in t for b in ["jogo", "game", "edicao", "edição", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mídia física"]):
+            return True
+    # tv/celulares especificos
     if _tem_tv_celular_valido(texto):
         return True
     itens = [
         "notebook", "macbook", "monitor", "guarda-roupa", "guarda roupa", "roupeiro",
         "geladeira", "lavadora", "maquina de lavar", "máquina de lavar", "ar condicionado",
         "cadeira gamer", "air fryer", "micro-ondas", "microondas",
-        "placa de video", "placa de vídeo", "processador", "ssd 1tb", "tablet", "ipad",
+        "placa de video", "placa de vídeo", "processador", "tablet", "ipad",
     ]
     return any(x in t for x in itens)
+
+
+def tem_item_alto_valor(texto):
+    # compat: usado em outras checagens
+    return tem_item_caro_real(texto)
 
 
 def eh_superfluo(texto):
@@ -369,7 +378,7 @@ def limpar_nome_produto(texto):
     t = re.sub(r"https?://\S+", " ", t)
     t = re.sub(r"t\.me/\S+", " ", t)
     t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
-    t = re.sub(r"#[A-Za-z0-9_À-ÿ]+", " ", t)
+    t = re.sub(r"#[A-Za-z0-9_?-?]+", " ", t)
     padroes_remove = [
         r"\bby\s+setup\s+perfeito\b",
         r"\bsetup\s+perfeito\b",
@@ -394,7 +403,7 @@ def limpar_nome_produto(texto):
         t = re.sub(pat, " ", t, flags=re.IGNORECASE)
     linhas = []
     for ln in t.splitlines():
-        ln2 = ln.strip(" -|•\t")
+        ln2 = ln.strip(" -|?\t")
         if not ln2:
             continue
         low = normalizar(ln2)
@@ -406,11 +415,39 @@ def limpar_nome_produto(texto):
             continue
         linhas.append(ln2)
     t = " ".join(linhas) if linhas else t
-    t = re.sub(r"\s+", " ", t).strip(" -|•")
-    if len(t) > 140:
-        t = t[:137].rstrip() + "..."
-    return t.strip() or "Oferta"
+    t = re.sub(r"\s+", " ", t).strip(" -|?")
+    # remove emojis/simbolos soltos para nome
+    t_limpo = re.sub(r"[^\w\s?-?\-\.,/()%+]", " ", t, flags=re.UNICODE)
+    t_limpo = re.sub(r"\s+", " ", t_limpo).strip()
+    if len(t_limpo) > 140:
+        t_limpo = t_limpo[:137].rstrip() + "..."
+    return t_limpo.strip() or t.strip() or "Oferta"
 
+
+def nome_produto_valido(texto):
+    """Exige nome real de produto (bloqueia banner so de cupom/imagem)."""
+    nome = limpar_nome_produto(texto)
+    t = normalizar(nome)
+    # remove precos/valores isolados, mas preserva tokens tipo ps5/iphone15
+    t = re.sub(r"r\$\s*[0-9\.,]+", " ", t)
+    t = re.sub(r"(?<![a-z])\d+[\d\.,]*(?![a-z0-9])", " ", t)
+    genericos = [
+        "cupom", "cupons", "shopee", "mercado livre", "mercadolivre", "amazon", "magalu", "magazine luiza",
+        "oferta", "ofertas", "promo", "promocao", "promo??o", "link", "clique", "aqui", "aproveite",
+        "desconto", "descontos", "frete gratis", "frete gr?tis", "por", "de", "ate", "at?",
+    ]
+    for g in genericos:
+        t = f" {t} "
+        t = t.replace(f" {g} ", " ")
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    letras = re.sub(r"[^a-z0-9]", "", t)
+    # precisa ter nome real (>=8 chars uteis) com conteudo alfabetico suficiente
+    # permite nomes curtos se contiverem token de produto conhecido
+    tem_produto = tem_item_caro_real(nome) or any(k in normalizar(nome) for k in ["notebook","console","ps5","xbox","switch","iphone","galaxy","motorola","tv","monitor","tablet","ipad","macbook","geladeira","lavadora","cadeira","air fryer"])
+    if tem_produto:
+        return len(re.sub(r"[^a-z0-9]", "", t)) >= 2
+    return len(t) >= 8 and len(re.sub(r"[^a-z]", "", t)) >= 2
 
 def extrair_cupom(texto):
     if not texto:
@@ -474,10 +511,14 @@ def mensagem_elegivel(texto):
     t_norm = normalizar(t)
     preco = extrair_preco(t)
     loq = eh_lenovo_loq(t)
-    alto_valor = tem_item_alto_valor(t)
+    alto_valor = tem_item_caro_real(t)
     bug_explicito = tem_sinal_bug_explicito(t)
     notebook_ctx = contem_palavra_chave_notebook(t)
     superfluo = eh_superfluo(t)
+
+    # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
+    if not nome_produto_valido(texto):
+        return False, preco, "sem_nome_produto", None
 
     t_norm_pad = f" {t_norm} "
 
@@ -493,7 +534,7 @@ def mensagem_elegivel(texto):
     if any(b in t_norm for b in bloqueios_vitrine):
         return False, preco, "bloqueio_vitrine", None
 
-    # Jogos de videogame (bloqueio com excecao)
+    # Jogos de videogame (bloqueio com excecao apenas para erro de preco literal)
     jogos_kw = [
         "achados de games", "jogos ", "jogo ", "games ", "game ",
         "midia fisica", "m?dia f?sica", "seekers edition", "deluxe edition", "standard edition",
@@ -502,11 +543,11 @@ def mensagem_elegivel(texto):
     ]
     eh_jogo = any(k in t_norm for k in jogos_kw)
     if eh_jogo:
-        if bug_explicito or (preco is not None and 1.0 <= preco <= 10.0):
-            return True, preco, "bug_jogo_excecao", "bug"
+        if bug_explicito:
+            return True, preco, "bug_jogo_explicito", "bug"
         return False, preco, "bloqueio_jogo", None
 
-    # Brinquedos e infantis (bloqueio com excecao)
+    # Brinquedos e infantis (bloqueio com excecao apenas para erro de preco literal)
     brinquedos_kw = [
         "lego", "brinquedo", "brinquedos", "boneco", "boneca", "carrinho",
         "hot wheels", "pelucia", "pel?cia", "jogo de tabuleiro",
@@ -515,24 +556,24 @@ def mensagem_elegivel(texto):
     ]
     eh_brinquedo = any(k in t_norm for k in brinquedos_kw)
     if eh_brinquedo:
-        if bug_explicito or (preco is not None and 1.0 <= preco <= 10.0):
-            return True, preco, "bug_brinquedo_excecao", "bug"
+        if bug_explicito:
+            return True, preco, "bug_brinquedo_explicito", "bug"
         return False, preco, "bloqueio_brinquedo", None
 
-    # Superfluos baratos (bloqueio com excecao R$1-15 => BUG EXTREMO)
+    # Superfluos baratos (bloqueio; excecao apenas erro de preco literal)
     if superfluo:
-        if preco is not None and 1.0 <= preco <= 15.0:
-            return True, preco, "bug_superfluo_absurdo", "bug"
+        if bug_explicito:
+            return True, preco, "bug_superfluo_explicito", "bug"
         return False, preco, "superfluo", None
 
-    # REGRA A - BUG EXTREMO (exclusivo para bugs reais)
-    # item de alto valor real (nunca jogo/controle/capa/acessorio) com preco R$1-120
+    # REGRA A - BUG EXTREMO (EXCLUSIVO e restrito)
+    # so quando: item caro REAL (lista restrita) com preco R$1-120
     # OU texto literal "erro de preco" / "preco errado" / "bugou"
     preco_bug = preco is not None and 1.0 <= preco <= 120.0
-    if preco_bug and alto_valor and not eh_acessorio_barato(t) and not eh_jogo and not eh_brinquedo:
-        return True, preco, "bug_preco_baixo", "bug"
     if bug_explicito:
         return True, preco, "bug_explicito", "bug"
+    if preco_bug and alto_valor and not eh_acessorio_barato(t) and not eh_jogo and not eh_brinquedo:
+        return True, preco, "bug_preco_baixo", "bug"
 
     # REGRA B - QUEDA BRUSCA (promo normal, SEM tag de bug)
     # somente com comparacao explicita antigo vs atual e desconto real >= 70%
