@@ -2,16 +2,15 @@ STATUS - cacador-de-bugs
 Atualizado: 2026-03-17
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 880af8d "Bloqueia banners sem titulo de produto e trava tag BUG EXTREMO" (pushed).
-- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Telethon MTProto ATIVO (6 canais/grupos). Auto-deploy GitHub ligado.
-- Travas finais no app.py (py_compile OK, smoke tests OK):
-  - Exige nome real de produto (bloqueia banner so emoji/cupom/sem titulo) => motivo sem_nome_produto.
-  - BUG EXTREMO so quando: item caro REAL (lista restrita: notebook/macbook/monitor/guarda-roupa/roupeiro/smart tv/iphone/galaxy/poco/redmi/motorola/geladeira/lavadora/maquina de lavar/ar condicionado/cadeira gamer/console ps5/playstation 5/xbox series/nintendo switch/air fryer/micro-ondas/placa de video/processador/tablet/ipad) com preco R$1-120, OU texto literal "erro de preco/preco errado/bugou". Qualquer outro caso sem BUG.
-  - Jogos/brinquedos/superfluos nao viram BUG por preco baixo (so literal erro de preco).
-  - Queda brusca >=70% com comparacao explicita = promo normal (sem tag). LOQ/notebooks faixas normais.
-  - Fallback web desligado quando Telethon ativo. Dedup URL normalizada.
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 020e697 "Monitora todos os canais do Telegram ao vivo e adiciona busca paralela Pelando/Promobit" (pushed).
+- Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Auto-deploy GitHub ligado.
+- Motor 1 (Telegram/Telethon): descobre automaticamente TODOS os canais broadcast da conta via get_dialogs() + inclui obrigatoriamente grupo privado Foguetao das Promos e @alertashark_bot. Exclui TELEGRAM_CHAT_ID (destino), grupos comuns de conversa (nao-broadcast) e nomes bloqueados (Gran Noticias, PROMO TECH CHAT). Loga quantidade+nomes conectados. Fallback web t.me/s desativado quando Telethon ativo.
+- Motor 2 (paralelo): asyncio.create_task dentro do motor_telegram roda Pelando (recentes + busca lenovo loq) e Promobit (promocoes) a cada 30s com headers Chrome/pt-BR, try/except isolado, sem derrubar Telethon. Itens passam pelas mesmas funcoes de limpeza/filtragem/dedup/layout; origem exibida como (Fonte: Pelando)/(Fonte: Promobit).
+- ML HTML direto desativado no boot (anti-bot no Render). /buscar-agora mantido.
+- Regras de filtragem/layout inalteradas (BUG EXTREMO restrito, queda >=70%, notebooks/LOQ, dedup, nome real obrigatorio). py_compile + import OK.
+- ATUALIZACAO 2026-12-17: removida tag 🚨 BUG EXTREMO 🚨 de todas as mensagens (layout minimalista unico: nome limpo, preco, cupom, link, canal/fonte). Envio restrito aos 5 nichos (Informatica/Notebooks, Celulares, Eletronicos/Consoles, Eletrodomesticos, Casa/Moveis grandes) com bloqueio de acessorios/pecas, jogos, brinquedos e produtos aleatorios; titulo limpo (remove "Link do produto...", "Preco ate dura estoqu...", "Em ate 12x de..."). Precos: R$1-150 = bug; queda comprovada >=65% OFF; Lenovo LOQ ate R$4.300 e notebooks ate R$4.000. Testes locais + py_compile OK.
 
 PENDENTE
-- Confirmar no painel Render que deploy do 880af8d ficou live.
+- Confirmar deploy live no painel Render e logs (quantidade de canais conectados + motor Pelando/Promobit sem erro).
 - Revogar RENDER_API_KEY no painel da Render.
-- Monitorar producao (falsos positivos).
+- Monitorar falsos positivos/latencia em producao.

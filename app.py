@@ -67,7 +67,7 @@ def health():
 
 @app.get("/teste")
 def teste():
-    msg = "✅ TESTE CONCLUÍDO: Robô de Bugs Extremos (R$ 1) e Lenovo LOQ online 24h no Render!"
+    msg = "✅ TESTE CONCLUÍDO: Robô de Ofertas dos Nichos (Informática, Celulares, Eletrônicos, Eletrodomésticos e Móveis) online 24h no Render!"
     ok = enviar_telegram(msg, origem="teste-manual")
     status = 200 if ok else 500
     return {"ok": bool(ok), "mensagem": msg}, status
@@ -79,9 +79,39 @@ def carregar_config():
         "preco_minimo": 1,
         "preco_maximo_loq": 4300,
         "bug_extremo_preco_min": 1,
-        "bug_extremo_preco_max": 120,
-        "bug_extremo_ml_preco_max": 120,
-        "bug_extremo_ml_desconto_min": 85,
+        "bug_extremo_preco_max": 150,
+        "bug_extremo_desconto_min": 65,
+        "bug_extremo_ml_preco_max": 150,
+        "bug_extremo_ml_desconto_min": 65,
+        "palavras_chave_nicho": [
+            # Informatica / Notebooks
+            "notebook", "macbook", "lenovo loq", "ideapad", "thinkpad", "legion",
+            "vivobook", "acer nitro", "galaxy book", "inspiron", "aspire", "zenbook",
+            "monitor", "placa de video", "rtx", "rx ", "processador", "ryzen",
+            "core i5", "core i7", "ssd", "memoria ram", "teclado mecanico",
+            "headset gamer", "cadeira gamer", "tablet", "ipad",
+            # Celulares
+            "iphone", "galaxy s", "galaxy a", "poco ", "redmi note", "motorola edge",
+            "moto g", "smartphone",
+            # Eletronicos & Consoles
+            "smart tv", "televisao", "soundbar", "caixa de som jbl", "console ps5",
+            "playstation 5", "xbox series", "nintendo switch", "kindle", "alexa", "echo dot",
+            # Eletrodomesticos
+            "geladeira", "refrigerador", "lavadora", "maquina de lavar", "lava e seca",
+            "ar condicionado", "ar-condicionado", "air fryer", "fritadeira eletrica",
+            "micro-ondas", "microondas", "fogao", "cooktop", "aspirador robo",
+            "ventilador", "cafeteira",
+            # Casa & Moveis (apenas moveis grandes)
+            "guarda-roupa", "guarda roupa", "roupeiro", "sofa", "cama box",
+            "colchao", "mesa de jantar", "escrivaninha",
+        ],
+        "palavras_acessorio": [
+            "capa", "capinha", "pelicula", "adesivo", "cabo", "suporte", "controle",
+            "reparo", "peca", "parafuso", "puxador", "dobradica", "rodizio", "borracha",
+            "filtro", "carregador", "fonte", "mouse", "mousepad", "case", "bumper",
+            "adaptador", "chaveiro", "cooler", "ventoinha", "tela de reposicao",
+            "tela lcd", "tela para", "bateria para", "bateria de reposicao",
+        ],
         "palavras_chave_notebook": [
             "notebook", "macbook", "ideapad", "vivobook", "nitro", "loq",
             "galaxy book", "inspiron", "thinkpad", "aspire", "zenbook",
@@ -239,7 +269,32 @@ def _parse_brl(bruto):
 
 def contem_alguma(texto, palavras):
     t = normalizar(texto)
-    return any(str(p).lower() in t for p in palavras)
+    return any(normalizar(p) in t for p in palavras)
+
+
+def contem_palavra_chave_nicho(texto):
+    return contem_alguma(texto, CONFIG.get("palavras_chave_nicho", []))
+
+
+def eh_acessorio_ou_peca(texto):
+    """Bloqueia acessorios/pecas (capa, cabo, pelicula, suporte, controle, reparo etc.)."""
+    t = normalizar(texto)
+    achados = []
+    for p in CONFIG.get("palavras_acessorio", []):
+        pn = normalizar(p).strip()
+        if not pn:
+            continue
+        padrao = r"(?<![a-z0-9])" + re.escape(pn) + r"s?(?![a-z0-9])"
+        if re.search(padrao, t):
+            achados.append(pn)
+    if not achados:
+        return False
+    # permite console anunciado com controle incluso (ex: "Console PS5 com 1 controle")
+    if all(a == "controle" for a in achados):
+        tem_console = re.search(r"(?<![a-z0-9])(console|xbox series|nintendo switch)(?![a-z0-9])", t)
+        if tem_console and not re.match(r"\s*controle\b", t):
+            return False
+    return True
 
 
 def contem_palavra_chave_notebook(texto):
@@ -304,7 +359,7 @@ def _tem_tv_celular_valido(texto):
 
 
 def tem_item_caro_real(texto):
-    """Item de alto valor real (lista restrita para BUG EXTREMO)."""
+    """Item de alto valor real."""
     t = normalizar(texto)
     # consoles especificos
     if any(x in t for x in ["console ps5", "playstation 5", "ps5 console", "xbox series", "nintendo switch"]):
@@ -393,6 +448,13 @@ def limpar_nome_produto(texto):
         r"\bconfira\b.*$",
         r"\bclique\s+aqui\b.*$",
         r"\baproveite\b.*$",
+        r"\blink\s+do\s+produto\b.*$",
+        r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
+        r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
+        r"\b\d{1,2}\s*x\s*de\s*r\$\s*[0-9.,]+(?:\s*sem\s+juros)?",
+        r"\b(?:de|era|antes)\s*:?\s*r\$\s*[0-9.,]+",
+        r"\b(?:por|sai\s+por|fica\s+por|a\s+partir\s+de|agora|caiu\s+para)\s*:?\s*r\$\s*[0-9.,]+",
+        r"\br\$\s*[0-9.,]+",
         r"\bcupom\b\s*:?.*$",
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
@@ -444,7 +506,7 @@ def nome_produto_valido(texto):
     letras = re.sub(r"[^a-z0-9]", "", t)
     # precisa ter nome real (>=8 chars uteis) com conteudo alfabetico suficiente
     # permite nomes curtos se contiverem token de produto conhecido
-    tem_produto = tem_item_caro_real(nome) or any(k in normalizar(nome) for k in ["notebook","console","ps5","xbox","switch","iphone","galaxy","motorola","tv","monitor","tablet","ipad","macbook","geladeira","lavadora","cadeira","air fryer"])
+    tem_produto = contem_palavra_chave_nicho(nome) or tem_item_caro_real(nome)
     if tem_produto:
         return len(re.sub(r"[^a-z0-9]", "", t)) >= 2
     return len(t) >= 8 and len(re.sub(r"[^a-z]", "", t)) >= 2
@@ -508,19 +570,16 @@ def mensagem_elegivel(texto):
         return False, None, "vazio", None
     texto_limpo = limpar_texto_para_analise(texto)
     t = texto_limpo if texto_limpo else str(texto)
+    nome_limpo = limpar_nome_produto(texto)
     t_norm = normalizar(t)
     preco = extrair_preco(t)
-    loq = eh_lenovo_loq(t)
-    alto_valor = tem_item_caro_real(t)
-    bug_explicito = tem_sinal_bug_explicito(t)
-    notebook_ctx = contem_palavra_chave_notebook(t)
-    superfluo = eh_superfluo(t)
+    loq = eh_lenovo_loq(nome_limpo)
+    notebook_ctx = contem_palavra_chave_notebook(nome_limpo)
+    superfluo = eh_superfluo(nome_limpo)
 
     # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
     if not nome_produto_valido(texto):
         return False, preco, "sem_nome_produto", None
-
-    t_norm_pad = f" {t_norm} "
 
     # Bloqueio imediato: vitrines/resumos/listas/cupons
     bloqueios_vitrine = [
@@ -534,62 +593,54 @@ def mensagem_elegivel(texto):
     if any(b in t_norm for b in bloqueios_vitrine):
         return False, preco, "bloqueio_vitrine", None
 
-    # Jogos de videogame (bloqueio com excecao apenas para erro de preco literal)
+    # Jogos de videogame (nunca enviar)
     jogos_kw = [
         "achados de games", "jogos ", "jogo ", "games ", "game ",
         "midia fisica", "m?dia f?sica", "seekers edition", "deluxe edition", "standard edition",
         "elden ring", "playstation hits", "ps4", "xbox one",
         "gift card", "assinatura ps plus", "game pass",
     ]
-    eh_jogo = any(k in t_norm for k in jogos_kw)
-    if eh_jogo:
-        if bug_explicito:
-            return True, preco, "bug_jogo_explicito", "bug"
+    if any(k in t_norm for k in jogos_kw):
         return False, preco, "bloqueio_jogo", None
 
-    # Brinquedos e infantis (bloqueio com excecao apenas para erro de preco literal)
+    # Brinquedos e infantis (nunca enviar)
     brinquedos_kw = [
         "lego", "brinquedo", "brinquedos", "boneco", "boneca", "carrinho",
         "hot wheels", "pelucia", "pel?cia", "jogo de tabuleiro",
         "quebra-cabeca", "quebra cabe?a", "quebra-cabe?a",
         "nerf", "barbie", "funko", "infantil",
     ]
-    eh_brinquedo = any(k in t_norm for k in brinquedos_kw)
-    if eh_brinquedo:
-        if bug_explicito:
-            return True, preco, "bug_brinquedo_explicito", "bug"
+    if any(k in t_norm for k in brinquedos_kw):
         return False, preco, "bloqueio_brinquedo", None
 
-    # Superfluos baratos (bloqueio; excecao apenas erro de preco literal)
+    # Superfluos baratos (nunca enviar)
     if superfluo:
-        if bug_explicito:
-            return True, preco, "bug_superfluo_explicito", "bug"
         return False, preco, "superfluo", None
 
-    # REGRA A - BUG EXTREMO (EXCLUSIVO e restrito)
-    # so quando: item caro REAL (lista restrita) com preco R$1-120
-    # OU texto literal "erro de preco" / "preco errado" / "bugou"
-    preco_bug = preco is not None and 1.0 <= preco <= 120.0
-    if bug_explicito:
-        return True, preco, "bug_explicito", "bug"
-    if preco_bug and alto_valor and not eh_acessorio_barato(t) and not eh_jogo and not eh_brinquedo:
+    # NICHO OBRIGATORIO: titulo limpo precisa conter palavra-chave real dos 5 nichos
+    if not contem_palavra_chave_nicho(nome_limpo):
+        return False, preco, "fora_dos_nichos", None
+
+    # Nao pode ser acessorio/peca (capa, cabo, pelicula, suporte, controle, reparo etc.)
+    if eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
+        return False, preco, "acessorio_ou_peca", None
+
+    # REGRA A - PRECO ABSURDO DENTRO DOS NICHOS: R$ 1,00 a R$ 150,00
+    preco_min_bug = max(1.0, float(CONFIG.get("bug_extremo_preco_min", 1)))
+    preco_max_bug = float(CONFIG.get("bug_extremo_preco_max", 150))
+    if preco is not None and preco_min_bug <= preco <= preco_max_bug:
         return True, preco, "bug_preco_baixo", "bug"
 
-    # REGRA B - QUEDA BRUSCA (promo normal, SEM tag de bug)
-    # somente com comparacao explicita antigo vs atual e desconto real >= 70%
+    # REGRA B - QUEDA BRUSCA COMPROVADA >= 65% OFF (de R$ X por R$ Y)
+    desconto_min = float(CONFIG.get("bug_extremo_desconto_min", 65)) / 100.0
     preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
     if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
         desconto = (preco_antigo_q - preco_atual_q) / preco_antigo_q
-        if desconto >= 0.70 and not eh_acessorio_barato(t):
-            if not (superfluo and preco_atual_q > 15):
-                # notebooks tambem podem entrar aqui como promo normal (queda brusca)
-                return True, preco_atual_q, "queda_brusca", "queda"
+        if desconto >= desconto_min:
+            return True, preco_atual_q, "queda_brusca", "queda"
 
-    # REGRA C - NOTEBOOKS / LOQ (promo normal, SEM tag de bug)
-    if contem_palavra_proibida(t):
-        return False, preco, "proibida", None
-    if notebook_ctx:
-        minimo = float(CONFIG.get("preco_minimo", 1))
+    # REGRA C - NOTEBOOKS / LENOVO LOQ
+    if loq or notebook_ctx:
         if loq:
             maximo = float(CONFIG.get("preco_maximo_loq", 4300))
             tipo = "loq"
@@ -597,9 +648,7 @@ def mensagem_elegivel(texto):
             maximo = float(CONFIG.get("preco_maximo", 4000))
             tipo = "notebook"
         if preco is not None:
-            if preco <= 120:
-                return False, preco, "preco_baixo_nao_bug", None
-            if minimo <= preco <= maximo:
+            if preco <= maximo:
                 return True, preco, "ok", tipo
             return False, preco, "preco_fora", tipo
         return False, None, "sem_preco", tipo
@@ -848,25 +897,6 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     canal_nome = _nome_canal(canal, origem)
     rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
 
-    if tipo == "bug":
-        linhas = ["🚨 <b>BUG EXTREMO</b> 🚨"]
-        linhas.append(html.escape(nome))
-        linhas.append("")
-        linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
-        if cupom:
-            linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
-        linhas.append("")
-        if link_produto:
-            linhas.append(html.escape(link_produto))
-        linhas.append("")
-        if canal_nome:
-            if rotulo_origem == "Fonte":
-                linhas.append(f"({html.escape(canal_nome)})")
-            else:
-                linhas.append(f"(Canal: {html.escape(canal_nome)})")
-        return "\n".join(linhas)
-
-    # Promocao normal (queda brusca / notebook / LOQ) - SEM tag de bug
     linhas = [html.escape(nome)]
     linhas.append("")
     if preco is not None and preco_antigo is not None and preco_antigo > preco:
@@ -1532,27 +1562,32 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
             desc = None
 
         tnorm = normalizar(titulo)
-        bloqueios_bug = [
-            "capa", "capinha", "película", "pelicula", "cabo", "controle remoto",
-            "peça", "peca", "suporte", "puxador", "dobradiça", "dobradica",
-            "rodízio", "rodizio", "borracha", "filtro", "adesivo",
+        bloqueios_jogo_brinquedo = [
+            "jogo ", "games ", "game ", "lego", "brinquedo", "boneco", "boneca",
+            "hot wheels", "pelucia", "funko", "barbie", "nerf", "infantil",
         ]
-        if any(b in tnorm for b in bloqueios_bug):
+        if any(b in tnorm for b in bloqueios_jogo_brinquedo):
             return False, preco, None
+
+        if not contem_palavra_chave_nicho(titulo):
+            return False, preco, None
+        if eh_acessorio_ou_peca(titulo) or eh_acessorio_barato(titulo):
+            return False, preco, None
+
+        preco_min_bug = max(1.0, float(CONFIG.get("bug_extremo_preco_min", 1)))
+        preco_max_bug = float(CONFIG.get("bug_extremo_preco_max", 150))
+        if preco_min_bug <= preco <= preco_max_bug:
+            return True, preco, "bug"
+
+        desconto_min = float(CONFIG.get("bug_extremo_desconto_min", 65))
+        if desc is not None and desc >= desconto_min:
+            return True, preco, "queda"
 
         loq = eh_lenovo_loq(titulo)
         eh_notebook = contem_palavra_chave_notebook(titulo) or "notebook" in tnorm
-        alto_valor = tem_item_alto_valor(titulo)
-
-        preco_max_bug = float(CONFIG.get("bug_extremo_ml_preco_max", 120))
-        bug_preco = 1.0 <= preco <= preco_max_bug
-        if bug_preco and alto_valor and not eh_acessorio_barato(titulo):
-            return True, preco, "bug"
-
-        if eh_notebook and not contem_palavra_proibida(titulo):
-            minimo = float(CONFIG.get("preco_minimo", 1))
+        if eh_notebook:
             maximo = float(CONFIG.get("preco_maximo_loq", 4300) if loq else CONFIG.get("preco_maximo", 4000))
-            if minimo <= preco <= maximo:
+            if preco <= maximo:
                 return True, preco, ("loq" if loq else "notebook")
 
         return False, preco, None
@@ -1644,7 +1679,15 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
                 continue
 
             canal = "Mercado Livre"
-            alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal)
+            preco_antigo_ml = None
+            if tipo == "queda":
+                try:
+                    orig = float(item.get("original_price"))
+                    if orig > float(preco):
+                        preco_antigo_ml = orig
+                except Exception:
+                    preco_antigo_ml = None
+            alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml)
             foto = item.get("image")
             if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto):
                 novos += 1
