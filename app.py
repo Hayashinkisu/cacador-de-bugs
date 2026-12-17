@@ -264,7 +264,7 @@ def formatar_alerta_telegram(texto, link, preco, origem, tipo=None):
     return "\n".join(linhas)
 
 
-# --------------------- MOTOR 1: TELEGRAM TEMPO REAL ---------------------
+# --------------------- MOTOR 1: TELEGRAM TEMPO REAL (MTProto) ---------------------
 
 async def resolver_canais(client, canais):
     entidades = []
@@ -311,10 +311,10 @@ async def motor_telegram():
     session_str = os.getenv("TELETHON_SESSION", "").strip()
 
     if not api_id or not api_hash:
-        log.warning("Motor Telegram desativado: API_ID/API_HASH vazios.")
+        log.warning("Motor Telegram MTProto desativado: API_ID/API_HASH vazios.")
         return
     if not session_str:
-        log.warning("Motor Telegram desativado: TELETHON_SESSION vazio. Gere com gerar_sessao.py.")
+        log.warning("Motor Telegram MTProto desativado: TELETHON_SESSION vazio. Gere com gerar_sessao.py.")
         return
 
     try:
@@ -369,12 +369,12 @@ async def motor_telegram():
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
-            log.info("Motor Telegram em tempo real ATIVO.")
+            log.info("Motor Telegram MTProto em tempo real ATIVO.")
             await client.run_until_disconnected()
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.error("Motor Telegram caiu: %s. Reiniciando em 10s...", e)
+            log.error("Motor Telegram MTProto caiu: %s. Reiniciando em 10s...", e)
             await asyncio.sleep(10)
         finally:
             try:
@@ -476,7 +476,6 @@ def extrair_itens_ml_html(html, origem_url=""):
     candidatos.extend(soup.select("li.ui-search-layout__item"))
     candidatos.extend(soup.select("div.poly-card"))
     candidatos.extend(soup.select("div.andes-card"))
-    candidatos.extend(soup.select("li.ui-search-layout__item"))
 
     vistos_obj = set()
     uniq = []
@@ -525,7 +524,6 @@ def extrair_itens_ml_html(html, origem_url=""):
         except Exception:
             continue
 
-    # fallback JSON-LD
     if not itens:
         for script in soup.select("script[type='application/ld+json']"):
             try:
@@ -664,15 +662,12 @@ def _buscar_ml_api_queries():
 
 def buscar_ml_html(max_por_fonte=40):
     resultados = []
-    # tenta API primeiro (pode funcionar em alguns ambientes)
     resultados.extend(_buscar_ml_api_queries())
 
-    # fallback HTML (lista publica)
     session = requests.Session()
     session.headers.update(ML_HEADERS)
     for fonte in ML_URLS:
         try:
-            # warmup homepage para cookies (ajuda em alguns bloqueios)
             try:
                 session.get("https://www.mercadolivre.com.br/", timeout=15)
             except Exception:
@@ -744,18 +739,130 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
     return novos, enviados
 
 
+# --------------------- MOTOR 3: TELEGRAM WEB PUBLICO (sem API_ID) ---------------------
+
+TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita"]
+
+
+def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
+    canais = canais or TG_WEB_CANAIS
+    encontrados = []
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": ML_HEADERS["User-Agent"],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://telegram.org/",
+    })
+    for canal in canais:
+        url = f"https://t.me/s/{canal}"
+        try:
+            r = session.get(url, timeout=20)
+            if r.status_code != 200:
+                log.warning("TG web HTTP %s em %s", r.status_code, canal)
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            wraps = soup.select(".tgme_widget_message_wrap")
+            count = 0
+            for wrap in wraps[-limite_por_canal:]:
+                try:
+                    msg_node = wrap.select_one(".tgme_widget_message")
+                    text_node = wrap.select_one(".tgme_widget_message_text")
+                    if not text_node:
+                        continue
+                    texto = text_node.get_text("\n", strip=True)
+                    if not texto:
+                        continue
+                    data_post = (msg_node.get("data-post") if msg_node else "") or ""
+                    link_msg = f"https://t.me/{data_post}" if data_post else f"https://t.me/s/{canal}"
+                    links_ext = []
+                    for a in text_node.select("a[href]"):
+                        href = (a.get("href") or "").strip()
+                        if href.startswith("http") and not href.startswith("https://t.me/") and not href.startswith("https://telegram.me/"):
+                            links_ext.append(href)
+                    link = links_ext[0] if links_ext else link_msg
+                    encontrados.append({
+                        "canal": canal,
+                        "texto": texto,
+                        "link": link,
+                        "id": data_post or hashlib.sha1(texto.encode("utf-8", errors="ignore")).hexdigest()[:16],
+                    })
+                    count += 1
+                except Exception:
+                    continue
+            log.info("TG web %s: %d msg(s)", canal, count)
+        except Exception as e:
+            log.warning("Erro TG web %s: %s", canal, e)
+    return encontrados
+
+
+def processar_e_enviar_tg_web(itens, limite_envio=None):
+    novos = 0
+    enviados = []
+    for item in itens:
+        try:
+            texto = item.get("texto") or ""
+            ok, preco, motivo, tipo = mensagem_elegivel(texto)
+            if not ok:
+                continue
+            canal = item.get("canal", "telegram")
+            link = item.get("link") or ""
+            chave = chave_msg("tgweb", item.get("id", ""), texto)
+            if ja_enviado(chave):
+                continue
+            origem = f"Telegram web @{canal}"
+            alerta = formatar_alerta_telegram(texto, link, preco, origem, tipo=tipo)
+            if enviar_telegram(alerta, origem=origem):
+                novos += 1
+                enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link, "trecho": texto[:140]})
+                if limite_envio is not None and novos >= limite_envio:
+                    break
+        except Exception as e:
+            log.debug("Erro processando TG web: %s", e)
+    return novos, enviados
+
+
+def motor_telegram_web():
+    log.info("Motor Telegram Web ATIVO (poll 15s, canais=%s).", ",".join(TG_WEB_CANAIS))
+    while True:
+        try:
+            itens = buscar_telegram_web_publico()
+            novos, _ = processar_e_enviar_tg_web(itens, limite_envio=None)
+            if novos:
+                log.info("TG web: %d alerta(s) novo(s)", novos)
+            else:
+                log.info("TG web: ciclo sem alertas novos (extraidos=%d)", len(itens))
+        except Exception as e:
+            log.error("Erro motor Telegram web: %s", e)
+        time.sleep(15)
+
+
 @app.get("/buscar-agora")
 def buscar_agora():
     try:
-        itens = buscar_ml_html(max_por_fonte=40)
-        total_extraidos = len(itens)
-        novos, enviados = processar_e_enviar_ml(itens, limite_envio=3, origem_label="Busca manual /buscar-agora")
+        itens_tg = buscar_telegram_web_publico()
+        novos_tg, enviados_tg = processar_e_enviar_tg_web(itens_tg, limite_envio=3)
+
+        itens_ml = []
+        novos_ml = 0
+        enviados_ml = []
+        try:
+            itens_ml = buscar_ml_html(max_por_fonte=30)
+            limite_restante = max(0, 3 - novos_tg)
+            if limite_restante > 0:
+                novos_ml, enviados_ml = processar_e_enviar_ml(itens_ml, limite_envio=limite_restante, origem_label="Busca manual /buscar-agora")
+        except Exception as e:
+            log.warning("ML na busca manual falhou: %s", e)
+
         return {
             "ok": True,
-            "extraidos": total_extraidos,
-            "enviados": novos,
-            "ofertas": enviados,
-            "obs": "Busca HTML executada ao vivo (sem api.mercadolibre.com).",
+            "telegram_web_extraidos": len(itens_tg),
+            "telegram_web_enviados": novos_tg,
+            "telegram_web_ofertas": enviados_tg,
+            "ml_extraidos": len(itens_ml),
+            "ml_enviados": novos_ml,
+            "ml_ofertas": enviados_ml,
+            "obs": "Busca imediata TG web + ML executada.",
         }, 200
     except Exception as e:
         log.error("Erro em /buscar-agora: %s", e)
@@ -783,17 +890,20 @@ def iniciar_motores():
     t = threading.Thread(target=motor_mercadolivre, name="motor-ml", daemon=True)
     t.start()
 
+    t_web = threading.Thread(target=motor_telegram_web, name="motor-tg-web", daemon=True)
+    t_web.start()
+
     def run_tg():
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             loop.run_until_complete(motor_telegram())
         except Exception as e:
-            log.error("Thread Telegram morreu: %s", e)
+            log.error("Thread Telegram MTProto morreu: %s", e)
 
     t2 = threading.Thread(target=run_tg, name="motor-telegram", daemon=True)
     t2.start()
-    log.info("Motores iniciados.")
+    log.info("Motores iniciados (ML HTML + TG web + TG MTProto).")
 
 
 if __name__ == "__main__":
