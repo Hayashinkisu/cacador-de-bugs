@@ -99,7 +99,10 @@ CONFIG = carregar_config()
 
 
 def normalizar(texto):
-    return str(texto or "").lower()
+    t = str(texto or "").lower()
+    # remove acentos simples para matching robusto
+    rep = str.maketrans("áàâãéêíóôõúüç", "aaaaeeiooouuc")
+    return t.translate(rep)
 
 
 def extrair_preco(texto):
