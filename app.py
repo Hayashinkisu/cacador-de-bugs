@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import html
 import json
 import logging
@@ -29,6 +30,34 @@ log = logging.getLogger("cacador-de-bugs")
 app = Flask(__name__)
 ENVIADOS = set()
 ENVIADOS_LOCK = threading.Lock()
+ALERTADOS_PATH = BASE_DIR / "alertados.json"
+
+
+def _carregar_alertados():
+    try:
+        if ALERTADOS_PATH.exists():
+            data = json.loads(ALERTADOS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(str(x) for x in data if x)
+            if isinstance(data, dict):
+                return set(str(k) for k, v in data.items() if v)
+    except Exception as e:
+        log.warning("Falha ao ler alertados.json: %s", e)
+    return set()
+
+
+def _salvar_alertados():
+    try:
+        with ENVIADOS_LOCK:
+            data = sorted(list(ENVIADOS))[-5000:]
+        ALERTADOS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        log.warning("Falha ao salvar alertados.json: %s", e)
+
+
+# carrega dedup persistente
+ENVIADOS.update(_carregar_alertados())
+ALERTADOS_PATH = BASE_DIR / "alertados.json"
 
 
 @app.get("/")
@@ -211,13 +240,12 @@ def limpar_nome_produto(texto):
     if not texto:
         return ""
     t = str(texto)
-    # remove urls
+    # remove urls e mencoes
     t = re.sub(r"https?://\S+", " ", t)
     t = re.sub(r"t\.me/\S+", " ", t)
-    # remove @mencoes e #hashtags
     t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
-    t = re.sub(r"#[A-Za-z0-9_À-ÿ]+", " ", t)
-    # remove assinaturas comuns
+    t = re.sub(r"#[A-Za-z0-9_?-?]+", " ", t)
+    # remove assinaturas/linhas promocionais
     padroes_remove = [
         r"\bby\s+setup\s+perfeito\b",
         r"\bsetup\s+perfeito\b",
@@ -228,26 +256,29 @@ def limpar_nome_produto(texto):
         r"\bconfira\b.*$",
         r"\bclique\s+aqui\b.*$",
         r"\baproveite\b.*$",
-        r"\bcupom\b\s*:?\s*[A-Z0-9_-]{3,30}\b",
+        r"\bcupom\b\s*:?.*$",
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
+        r"\banuncio\b",
+        r"\bpromo\b$",
     ]
-    for p in padroes_remove:
-        t = re.sub(p, " ", t, flags=re.IGNORECASE)
-    # remove linhas que sao so preco
+    for pat in padroes_remove:
+        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
     linhas = []
     for ln in t.splitlines():
-        ln2 = ln.strip(" -|•\t")
+        ln2 = ln.strip(" -|?\t")
         if not ln2:
             continue
+        low = normalizar(ln2)
         if re.fullmatch(r"(?i)r\$\s*[0-9\.,]+", ln2):
             continue
         if re.fullmatch(r"[0-9\.,%xX ]+", ln2):
             continue
+        if low in {"anuncio", "oferta", "promocao", "promo"}:
+            continue
         linhas.append(ln2)
     t = " ".join(linhas) if linhas else t
-    t = re.sub(r"\s+", " ", t).strip(" -|•")
-    # corta tamanho
+    t = re.sub(r"\s+", " ", t).strip(" -|?")
     if len(t) > 140:
         t = t[:137].rstrip() + "..."
     return t.strip() or "Oferta"
@@ -317,14 +348,14 @@ def mensagem_elegivel(texto):
     bug_explicito = tem_sinal_bug_explicito(t)
     notebook_ctx = contem_palavra_chave_notebook(t)
 
-    # REGRA 1 (BUG RIGOROSO): somente nestes casos
+    # REGRA 1 (BUG REAL RIGOROSO): somente nestes casos
     # A) preco real entre R$1 e R$120 para produto de alto valor (nao acessorio barato)
     preco_bug = preco is not None and 1.0 <= preco <= 120.0
     if preco_bug and alto_valor and not eh_acessorio_barato(t):
         return True, preco, "bug_preco_baixo", "bug"
-    # B) texto contem explicitamente "erro de pre?o"/"pre?o errado"/"bugou"/"bug de pre?o"
-    # (nao usar "bug" solto, "imperdivel", "surreal")
-    if bug_explicito and (alto_valor or notebook_ctx or preco is not None):
+    # B) texto contem LITERALMENTE "erro de pre?o"/"pre?o errado"/"bugou"
+    # (ignorar "bug" sozinho, nome de canal, "imperdivel", "surreal")
+    if bug_explicito and (alto_valor or notebook_ctx or (preco is not None and preco <= 4300)):
         return True, preco, "bug_explicito", "bug"
 
     # REGRA 2: promocao normal notebook/LOQ (SEM rotulo BUG)
@@ -349,20 +380,126 @@ def mensagem_elegivel(texto):
     return False, None, "sem_preco", tipo
 
 
+def _carregar_alertados():
+    try:
+        if ALERTADOS_PATH.exists():
+            data = json.loads(ALERTADOS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(str(x) for x in data if x)
+            if isinstance(data, dict):
+                return set(str(k) for k, v in data.items() if v)
+    except Exception as e:
+        log.warning("Falha ao ler alertados.json: %s", e)
+    return set()
+
+
+def _salvar_alertados():
+    try:
+        with ENVIADOS_LOCK:
+            data = list(ENVIADOS)[-5000:]
+        ALERTADOS_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log.warning("Falha ao salvar alertados.json: %s", e)
+
+
+# carrega dedup persistente
+ENVIADOS.update(_carregar_alertados())
+
+
+def _normalizar_link_dedup(url):
+    url = limpar_url_produto(url)
+    if not url:
+        return ""
+    try:
+        p = urlparse(url)
+        host = (p.netloc or "").lower()
+        # remove www
+        if host.startswith("www."):
+            host = host[4:]
+        path = p.path or "/"
+        # remove trailing slash redundante
+        if path != "/" and path.endswith("/"):
+            path = path[:-1]
+        # remove params de rastreio comuns
+        # mantem apenas params "essenciais" (nenhum por padrao)
+        return f"{host}{path}".lower()
+    except Exception:
+        return url.lower()
+
+
+def _titulo_dedup(texto):
+    t = limpar_nome_produto(texto).lower()
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:50]
+
+
+def normalizar_link_produto(link):
+    link = str(link or "").strip()
+    if not link:
+        return ""
+    try:
+        link_limpo = link.split("#")[0].strip()
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(link_limpo)
+        host = (parts.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        q = []
+        drop_prefixes = ("utm_",)
+        drop_exact = {
+            "tag","ref","ref_","aff","affiliate","afid","campanha","campaign","src","source",
+            "mkt","mc_cid","mc_eid","fbclid","gclid","igshid","si","_encoding","scm","spm",
+            "pd_rd_r","pd_rd_w","pd_rd_wg","pf_rd_p","pf_rd_r","psc","coupon","cupom"
+        }
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            kl = k.lower()
+            if kl.startswith(drop_prefixes) or kl in drop_exact:
+                continue
+            q.append((k, v))
+        query = urlencode(q, doseq=True)
+        path = parts.path or "/"
+        if path != "/" and path.endswith("/"):
+            path = path[:-1]
+        scheme = (parts.scheme or "https").lower()
+        return urlunsplit((scheme, host, path, query, ""))
+    except Exception:
+        return link.split("?")[0].split("#")[0].strip()
+
+
+def chave_dedup(texto, link=""):
+    link_norm = normalizar_link_produto(link)
+    if link_norm:
+        base = "url|" + link_norm
+    else:
+        nome = limpar_nome_produto(texto).lower()
+        nome = re.sub(r"[^a-z0-9 ]+", " ", nome)
+        nome = re.sub(r"\s+", " ", nome).strip()[:50]
+        base = "titulo|" + nome
+    return hashlib.sha1(base.encode("utf-8", errors="ignore")).hexdigest()
+
+
 def ja_enviado(chave):
     with ENVIADOS_LOCK:
         if chave in ENVIADOS:
             return True
         ENVIADOS.add(chave)
         if len(ENVIADOS) > 8000:
-            for i, k in enumerate(list(ENVIADOS)):
-                ENVIADOS.discard(k)
-                if i > 1500:
-                    break
-        return False
+            extras = len(ENVIADOS) - 5000
+            if extras > 0:
+                for i, k in enumerate(list(ENVIADOS)):
+                    ENVIADOS.discard(k)
+                    if i + 1 >= extras:
+                        break
+    try:
+        _salvar_alertados()
+    except Exception:
+        pass
+    return False
 
 
 def chave_msg(origem, identificador, texto):
+    # compat; dedup principal usa chave_dedup
     base = f"{origem}|{identificador}|{texto}".encode("utf-8", errors="ignore")
     return hashlib.sha1(base).hexdigest()
 
@@ -377,40 +514,56 @@ def enviar_telegram(texto=None, origem="", foto=None, caption=None):
     # preferir sendPhoto quando houver foto
     if foto:
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
-        payload = {
-            "chat_id": chat_id,
-            "photo": foto,
-            "caption": (caption or texto or "")[:1024],
-            "parse_mode": "HTML",
-            "disable_notification": False,
-        }
-        try:
-            r = requests.post(url, json=payload, timeout=20)
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("ok"):
+        # bytes direto (ex: Telethon)
+        if isinstance(foto, (bytes, bytearray)):
+            try:
+                files = {"photo": ("foto.jpg", bytes(foto), "image/jpeg")}
+                data = {
+                    "chat_id": chat_id,
+                    "caption": (caption or texto or "")[:1024],
+                    "parse_mode": "HTML",
+                }
+                r = requests.post(url, data=data, files=files, timeout=25)
+                if r.status_code == 200 and r.json().get("ok"):
                     log.info("Alerta enviado com foto (%s)", origem)
                     return True
-            # fallback: tenta baixar e enviar como multipart
-            try:
-                img = requests.get(foto, timeout=15, headers={"User-Agent": "Mozilla/5.0"}).content
-                if img and len(img) > 1000:
-                    files = {"photo": ("foto.jpg", img, "image/jpeg")}
-                    data = {
-                        "chat_id": chat_id,
-                        "caption": (caption or texto or "")[:1024],
-                        "parse_mode": "HTML",
-                    }
-                    r2 = requests.post(f"https://api.telegram.org/bot{token}/sendPhoto", data=data, files=files, timeout=25)
-                    if r2.status_code == 200 and r2.json().get("ok"):
-                        log.info("Alerta enviado com foto upload (%s)", origem)
-                        return True
+                log.warning("sendPhoto bytes falhou (%s): %s", origem, (r.text or "")[:200])
             except Exception as e:
-                log.warning("Fallback upload foto falhou (%s): %s", origem, e)
-            log.warning("sendPhoto falhou (%s): %s", origem, (r.text or "")[:200])
-            # cai para texto
-        except Exception as e:
-            log.warning("Erro sendPhoto (%s): %s", origem, e)
+                log.warning("Erro sendPhoto bytes (%s): %s", origem, e)
+        else:
+            payload = {
+                "chat_id": chat_id,
+                "photo": foto,
+                "caption": (caption or texto or "")[:1024],
+                "parse_mode": "HTML",
+                "disable_notification": False,
+            }
+            try:
+                r = requests.post(url, json=payload, timeout=20)
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("ok"):
+                        log.info("Alerta enviado com foto (%s)", origem)
+                        return True
+                # fallback: baixa e envia como multipart
+                try:
+                    img = requests.get(str(foto), timeout=15, headers={"User-Agent": "Mozilla/5.0"}).content
+                    if img and len(img) > 1000:
+                        files = {"photo": ("foto.jpg", img, "image/jpeg")}
+                        data = {
+                            "chat_id": chat_id,
+                            "caption": (caption or texto or "")[:1024],
+                            "parse_mode": "HTML",
+                        }
+                        r2 = requests.post(url, data=data, files=files, timeout=25)
+                        if r2.status_code == 200 and r2.json().get("ok"):
+                            log.info("Alerta enviado com foto upload (%s)", origem)
+                            return True
+                except Exception as e:
+                    log.warning("Fallback upload foto falhou (%s): %s", origem, e)
+                log.warning("sendPhoto falhou (%s): %s", origem, (r.text or "")[:200])
+            except Exception as e:
+                log.warning("Erro sendPhoto (%s): %s", origem, e)
 
     # fallback texto
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -440,49 +593,56 @@ def formatar_preco(preco):
     return f"R$ {preco:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
-    nome = limpar_nome_produto(texto)
-    if tipo == "bug":
-        titulo = f"🚨 ⚠️ <b>BUG</b> ⚠️ {html.escape(nome)}"
-    elif tipo == "loq":
-        titulo = f"🔥 <b>LENOVO LOQ</b> | {html.escape(nome)}"
-    else:
-        titulo = f"💻 <b>NOTEBOOK</b> | {html.escape(nome)}"
-
-    linhas = [titulo]
-    if preco is not None:
-        linhas.append(f"💰 <b>Preço Atual:</b> {formatar_preco(preco)}")
-    else:
-        linhas.append("💰 <b>Preço Atual:</b> ver no link")
-
-    if cupom:
-        linhas.append(f"🎟️ <b>Cupom:</b> <code>{html.escape(str(cupom).strip())}</code>")
-
-    link_limpo = limpar_url_produto(link)
-    if link_limpo:
-        linhas.append(f"🔗 <b>Link:</b> {html.escape(link_limpo)}")
-
-    if link_cupom:
-        linhas.append(f"🎟️ <b>Resgatar Cupom:</b> {html.escape(limpar_url_produto(link_cupom))}")
-
-    canal_nome = canal or origem or ""
-    canal_nome = str(canal_nome).strip()
+def _nome_canal(canal=None, origem=""):
+    canal_nome = str(canal or origem or "").strip()
     if canal_nome.startswith("Telegram web @"):
         canal_nome = "@" + canal_nome.replace("Telegram web @", "", 1)
     elif canal_nome.startswith("Telegram @"):
         canal_nome = "@" + canal_nome.replace("Telegram @", "", 1)
-    elif canal_nome.startswith("@"):
-        pass
-    else:
-        # tenta extrair @
-        m = re.search(r"@([A-Za-z0-9_]+)", str(origem))
+    elif canal_nome.startswith("https://t.me/s/"):
+        canal_nome = "@" + canal_nome.rsplit("/", 1)[-1]
+    elif canal_nome.startswith("https://t.me/"):
+        part = canal_nome.rsplit("/", 1)[-1]
+        canal_nome = "@" + part if not part.startswith("+") else canal_nome
+    if canal_nome and not canal_nome.startswith("@") and "Mercado Livre" not in canal_nome and " " not in canal_nome:
+        canal_nome = "@" + canal_nome
+    if not canal_nome:
+        m = re.search(r"@([A-Za-z0-9_]+)", str(origem or ""))
         if m:
             canal_nome = "@" + m.group(1)
-    if canal_nome and not canal_nome.startswith("@") and "Mercado Livre" not in canal_nome:
-        canal_nome = "@" + canal_nome
-    if canal_nome:
-        linhas.append(f"📢 <b>Canal:</b> {html.escape(canal_nome)}")
+    return canal_nome
 
+
+def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None):
+    nome = limpar_nome_produto(texto)
+    link_produto = limpar_url_produto(link)
+    canal_nome = _nome_canal(canal, origem)
+
+    if tipo == "bug":
+        linhas = ["?? <b>BUG EXTREMO</b> ??"]
+        linhas.append(html.escape(nome))
+        linhas.append("")
+        linhas.append(formatar_preco(preco) if preco is not None else "Pre?o no link")
+        linhas.append("")
+        if link_produto:
+            linhas.append(html.escape(link_produto))
+        if cupom:
+            linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
+        if canal_nome:
+            linhas.append(f"Canal: {html.escape(canal_nome)}")
+        return "\n".join(linhas)
+
+    # Promo??o normal (LOQ / notebook) - SEM palavra BUG
+    linhas = [html.escape(nome)]
+    linhas.append("")
+    linhas.append(formatar_preco(preco) if preco is not None else "Pre?o no link")
+    linhas.append("")
+    if link_produto:
+        linhas.append(html.escape(link_produto))
+    if cupom:
+        linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
+    if canal_nome:
+        linhas.append(f"Canal: {html.escape(canal_nome)}")
     return "\n".join(linhas)
 
 
@@ -601,18 +761,21 @@ async def motor_telegram():
                         link_prod = link_ext or link
                         # se houver link de cupom separado, mantem
                     cupom = extrair_cupom(texto)
-                    chave = chave_msg("tg", f"{getattr(chat,'id','?')}:{msg.id}", texto)
+                    chave = chave_dedup(texto, link_prod or link_ext or link)
                     if ja_enviado(chave):
                         return
                     alerta = formatar_alerta_telegram(texto, link_prod, preco, origem, tipo=tipo, cupom=cupom, link_cupom=link_cupom if link_cupom != link_prod else None, canal=canal)
-                    # tenta foto
+                    # tenta foto (baixa bytes e envia via upload no enviar_telegram)
                     foto = None
                     try:
-                        if msg.photo:
-                            # telethon pode baixar; mas aqui e async handler sem salvar facil.
-                            # fallback: sem foto direta por enquanto (MTProto desativado no ambiente atual)
-                            foto = None
-                    except Exception:
+                        if getattr(msg, "photo", None) or getattr(msg, "media", None):
+                            buf = io.BytesIO()
+                            await client.download_media(msg, file=buf)
+                            b = buf.getvalue()
+                            if b and len(b) > 1000:
+                                foto = b  # bytes; enviar_telegram fara upload
+                    except Exception as e:
+                        log.debug("Sem foto no Telegram MTProto: %s", e)
                         foto = None
                     enviar_telegram(caption=alerta, origem=origem, foto=foto)
                 except Exception as e:
@@ -909,7 +1072,7 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
             titulo = str(item.get("title") or "").strip()
             item_id = str(item.get("id") or "")
             permalink = str(item.get("permalink") or "")
-            chave = chave_msg("ml-html", item_id or permalink, titulo)
+            chave = chave_dedup(titulo, permalink)
             if ja_enviado(chave):
                 continue
 
@@ -1031,7 +1194,7 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
                 continue
             canal = item.get("canal", "telegram")
             link = item.get("link") or ""
-            chave = chave_msg("tgweb", item.get("id", ""), texto)
+            chave = chave_dedup(texto, item.get("link") or "")
             if ja_enviado(chave):
                 continue
             origem = f"Telegram web @{canal}"

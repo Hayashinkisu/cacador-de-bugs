@@ -14,8 +14,25 @@ if not api_id or not api_hash:
 
 api_id = int(api_id)
 
+def _salvar_env(chave, valor):
+    env_path = Path(".env")
+    linhas = []
+    found = False
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith(chave + "="):
+                linhas.append(f"{chave}={valor}")
+                found = True
+            else:
+                linhas.append(line)
+    if not found:
+        linhas.append(f"{chave}={valor}")
+    env_path.write_text("\n".join(linhas).rstrip() + "\n", encoding="utf-8")
+
+
 with TelegramClient(StringSession(), api_id, api_hash) as client:
     sessao = client.session.save()
-    print("\n=== TELETHON_SESSION (cole no .env e no Render) ===\n")
+    _salvar_env("TELETHON_SESSION", sessao)
+    print("\n=== TELETHON_SESSION (salva no .env) ===\n")
     print(sessao)
     print("\n=== FIM ===\n")
