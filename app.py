@@ -33,6 +33,14 @@ def health():
     return "Robo de Notebooks Ativo", 200
 
 
+@app.get("/teste")
+def teste():
+    msg = "? TESTE CONCLU?DO: Rob? de Bugs Extremos (R$ 1) e Lenovo LOQ online 24h no Render!"
+    ok = enviar_telegram(msg, origem="teste-manual")
+    status = 200 if ok else 500
+    return {"ok": bool(ok), "mensagem": msg}, status
+
+
 def carregar_config():
     padrao = {
         "preco_maximo": 4000,
