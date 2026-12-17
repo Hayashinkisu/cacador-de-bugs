@@ -1117,8 +1117,18 @@ def iniciar_motores():
     t = threading.Thread(target=motor_mercadolivre, name="motor-ml", daemon=True)
     t.start()
 
-    t_web = threading.Thread(target=motor_telegram_web, name="motor-tg-web", daemon=True)
-    t_web.start()
+    api_id = os.getenv("API_ID", "").strip()
+    api_hash = os.getenv("API_HASH", "").strip()
+    session_str = os.getenv("TELETHON_SESSION", "").strip()
+    telethon_ativo = bool(api_id and api_hash and session_str)
+
+    # fallback web publico so quando Telethon nao estiver ativo
+    if not telethon_ativo:
+        t_web = threading.Thread(target=motor_telegram_web, name="motor-tg-web", daemon=True)
+        t_web.start()
+        log.info("Motor Telegram Web habilitado (fallback, sem Telethon ativo).")
+    else:
+        log.info("Telethon ativo: fallback web t.me/s desativado (modo tempo real).")
 
     def run_tg():
         try:
@@ -1130,7 +1140,7 @@ def iniciar_motores():
 
     t2 = threading.Thread(target=run_tg, name="motor-telegram", daemon=True)
     t2.start()
-    log.info("Motores iniciados (ML HTML + TG web + TG MTProto).")
+    log.info("Motores iniciados (ML HTML%s + TG MTProto)." % ("" if telethon_ativo else " + TG web"))
 
 
 if __name__ == "__main__":
