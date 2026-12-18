@@ -5358,7 +5358,7 @@ def _montar_painel_comandos(chat_id=None):
             linhas_alertas.append(f"🚫 {html.escape(termo)} (monitoramento pausado — alvo {alvo_txt})")
         descritores.append({"tipo": "alerta", "id": alerta_id, "termo": termo, "ativo": ativo})
 
-    linhas = ["📋 <b>Comandos e filtros deste grupo</b>", ""]
+    linhas = ["⚙️ <b>PAINEL DE FILTROS E ALERTAS</b>", ""]
     linhas.append("🚫 <b>Bloqueados</b>")
     linhas.extend(linhas_bloqueados or ["Nenhum bloqueio ativo."])
     linhas.append("")
