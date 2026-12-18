@@ -70,6 +70,9 @@ MONITOR_SESSOES = {}
 MONITOR_SESSOES_LOCK = threading.Lock()
 CACHE_BUSCAS_MONITORAMENTO = {}
 CACHE_BUSCAS_LOCK = threading.Lock()
+_CALLBACK_COOLDOWN = {}
+_CALLBACK_COOLDOWN_LOCK = threading.Lock()
+_CALLBACK_COOLDOWN_SEGUNDOS = 4.0
 
 
 def chat_id_notebooks_vip():
@@ -1261,35 +1264,40 @@ def item_de_jogo_bloqueado(texto):
 
 
 TERMOS_CAFETEIRA_BLOQUEIO = [
-    "cafeteira", "nespresso", "dolce gusto", "tres coracoes",
+    "cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes",
 ]
 TERMOS_LIVRO_BLOQUEIO = [
-    "livro", "livros", "hq", "manga", "edicao de", "capa dura",
+    "livro", "livros", "aquabook", "aquabooks", "colorir", "livro de colorir",
+    "hq", "manga", "edicao de", "capa dura", "ubook",
 ]
 TERMOS_BRINQUEDOS_BLOQUEIO = [
-    "brinquedo", "brinquedos", "lego", "boneco", "boneca", "carrinho", "hot wheels",
-    "pelucia", "quebra cabeca", "funko", "barbie", "nerf", "jogo de tabuleiro",
+    "brinquedo", "brinquedos", "fut craques", "fut craque", "lego", "boneco", "boneca",
+    "carrinho", "hot wheels", "pelucia", "quebra cabeca", "funko", "barbie", "nerf",
+    "jogo de tabuleiro",
 ]
 TERMOS_VENTOINHA_FAN = [
     "ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers",
 ]
 TERMOS_VENTILADOR_BLOQUEIO = [
-    "ventilador", "ventiladores",
+    "ventilador", "ventiladores", "circulador de ar", "circulador",
 ]
 TERMOS_HEADSET_BLOQUEIO = [
     "headset", "headsets",
 ]
 TERMOS_COMIDA_LIXO_LIMPEZA = [
-    "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "alimento",
-    "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante",
-    "saco de lixo", "detergente", "sabao", "amaciante", "papel higienico",
+    "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
+    "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja",
+    "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante",
+    "papel higienico", "produto de limpeza", "produtos de limpeza", "limpeza",
 ]
 TERMOS_PECAS_AUTOMOTIVAS = [
     "pasta termica", "pisca", "chicote", "seta", "retrovisor", "manete",
-    "lampada", "vela", "filtro de oleo", "pastilha de freio",
+    "lampada", "vela", "filtro de oleo", "pastilha de freio", "peca automotiva",
+    "pecas automotivas", "peca de carro", "pecas de carro", "peca de moto",
+    "pecas de moto", "peca de veiculo", "pecas de veiculo",
 ]
 TERMOS_PNEU_BLOQUEIO = [
-    "pneu", "pneu aro", "pneu 175", "pneu 185", "pneu 195", "pneu 205",
+    "pneu", "pneus", "pneu aro", "pneu 175", "pneu 185", "pneu 195", "pneu 205",
     "pneu moto", "kit pneu",
 ]
 
@@ -1340,18 +1348,19 @@ def _eh_acessorio_hardware_proibido(texto):
         return False
     t = _normalizar_para_termos(texto)
     termos = [
-        "dissipador", "heatsink", "thermal pad", "pasta termica",
-        "case", "adaptador", "cabo", "suporte", "cooler", "fan",
+        "dissipador", "heatsink", "thermal pad",
+        "case", "adaptador", "cabo", "suporte",
     ]
     for termo in termos:
         tn = _normalizar_para_termos(termo)
         if not tn:
             continue
-        if tn == "fan":
-            if re.search(r"(?<![a-z0-9])fans?(?![a-z0-9])", t):
-                return True
-        elif re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:es|s)?(?![a-z0-9])", t):
+        if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:es|s)?(?![a-z0-9])", t):
             return True
+    if _contem_termo(texto, ["cooler", "coolers", "fan", "fans"]) and _contem_termo(
+        texto, ["ssd", "nvme", "m2", "m 2", "gpu", "placa de video", "processador", "memoria", "hardware"]
+    ):
+        return True
     return False
 
 
@@ -3614,7 +3623,7 @@ def buscar_pelando(max_items=40):
     out = []
     for url in urls:
         try:
-            r = requests.get(url, headers=PORTAL_HEADERS, timeout=20)
+            r = requests.get(url, headers=PORTAL_HEADERS, timeout=4)
             if r.status_code != 200:
                 log.warning("Pelando HTTP %s (%s)", r.status_code, url)
                 continue
@@ -3655,7 +3664,7 @@ def buscar_promobit(max_items=40):
     out = []
     for url in urls:
         try:
-            r = requests.get(url, headers=PORTAL_HEADERS, timeout=20)
+            r = requests.get(url, headers=PORTAL_HEADERS, timeout=4)
             if r.status_code != 200:
                 log.warning("Promobit HTTP %s (%s)", r.status_code, url)
                 continue
@@ -4605,7 +4614,7 @@ def _buscar_portal_termo(termo, origem, urls, base_url, limite=12):
     try:
         for url in urls:
             try:
-                r = session.get(url, headers=PORTAL_HEADERS, timeout=10)
+                r = session.get(url, headers=PORTAL_HEADERS, timeout=4)
                 if r.status_code != 200:
                     continue
                 soup = BeautifulSoup(r.text, "html.parser")
@@ -4662,7 +4671,7 @@ def buscar_mercado_livre_termo(termo):
             "https://api.mercadolibre.com/sites/MLB/search",
             headers=ML_API_HEADERS,
             params={"q": termo, "condition": "new", "sort": "price_asc", "limit": 20},
-            timeout=10,
+            timeout=4,
         )
         if r.status_code == 200:
             dados = r.json() if r.content else {}
@@ -4682,7 +4691,7 @@ def buscar_mercado_livre_termo(termo):
         return out[:12]
     try:
         url = f"https://lista.mercadolivre.com.br/{quote(termo)}_OrderId_PRICE_NoIndex_True"
-        r = requests.get(url, headers=ML_HEADERS, timeout=10)
+        r = requests.get(url, headers=ML_HEADERS, timeout=4)
         if r.status_code == 200:
             for item in extrair_itens_ml_html(r.text, url):
                 titulo = str(item.get("title") or "")
@@ -4706,7 +4715,7 @@ def buscar_amazon_termo(termo):
     try:
         headers = dict(PORTAL_HEADERS)
         headers["Accept-Language"] = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
-        r = requests.get(f"https://www.amazon.com.br/s?k={quote(termo)}", headers=headers, timeout=10)
+        r = requests.get(f"https://www.amazon.com.br/s?k={quote(termo)}", headers=headers, timeout=4)
         if r.status_code != 200:
             return out
         soup = BeautifulSoup(r.text, "html.parser")
@@ -4788,7 +4797,7 @@ def _coletar_loja_por_links(html_texto, base_url, origem, termo, href_pred, limi
 def buscar_magalu_termo(termo):
     try:
         url = f"https://www.magazineluiza.com.br/busca/{quote(termo)}/"
-        r = requests.get(url, headers=PORTAL_HEADERS, timeout=10)
+        r = requests.get(url, headers=PORTAL_HEADERS, timeout=4)
         if r.status_code != 200:
             return []
         return _coletar_loja_por_links(
@@ -4805,7 +4814,7 @@ def buscar_shopee_termo(termo):
         url = f"https://shopee.com.br/search?keyword={quote(termo)}"
         headers = dict(PORTAL_HEADERS)
         headers["Referer"] = "https://shopee.com.br/"
-        r = requests.get(url, headers=headers, timeout=10)
+        r = requests.get(url, headers=headers, timeout=4)
         if r.status_code != 200:
             return []
         return _coletar_loja_por_links(
@@ -4831,7 +4840,7 @@ def _buscar_fontes_monitoramento(termo):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(fontes), thread_name_prefix="mon-busca")
     futuros = {executor.submit(fn): nome for nome, fn in fontes}
     try:
-        for fut in concurrent.futures.as_completed(futuros, timeout=18):
+        for fut in concurrent.futures.as_completed(futuros, timeout=5):
             nome = futuros.get(fut, "fonte")
             try:
                 itens = fut.result() or []
@@ -5082,6 +5091,7 @@ def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     res = _bot_api("sendMessage", payload, timeout=15)
     if isinstance(res, dict) and res.get("message_id"):
         _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_busca"})
+    _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=reply_to_message_id)
     return res
 
 
@@ -5543,9 +5553,10 @@ def _montar_painel_comandos(chat_id=None):
         "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v5.0]</code>\n\n"
         "<b>Filtros Dinâmicos:</b>\n"
         f"{linhas_filtros}\n\n"
-        "<b>Travas do Sistema:</b>\n"
-        "• 🚫 ventilador (só bug)\n"
-        "• 🚫 brinquedos (só bug)\n\n"
+        "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
+        "• 🚫 cafeteira, livro, brinquedo, comida/limpeza (só bug)\n"
+        "• 🚫 ventoinha, ventilador, headset, teclado (só bug)\n"
+        "• 🚫 pneu, processador, monitor, peças auto (só bug)\n\n"
         "<b>Alertas Ativos:</b>\n"
         f"{linhas_alertas}\n\n"
         "Toque no filtro para alternar, em ✏️ para editar preço/faixa ou em 🗑️ para remover:"
@@ -5726,13 +5737,86 @@ def _enviar_force_reply(chat_id, texto, placeholder, pending, reply_to_message_i
     return res
 
 
+def _adquirir_callback_cooldown(chat_id, callback_data):
+    chave = (str(chat_id), str(callback_data))
+    agora = time.monotonic()
+    aviso = "⏳ Varredura já em andamento..."
+    with _CALLBACK_COOLDOWN_LOCK:
+        estado = _CALLBACK_COOLDOWN.get(chave)
+        if estado:
+            if estado.get("em_andamento"):
+                return False, aviso
+            if agora - float(estado.get("ts") or 0) < _CALLBACK_COOLDOWN_SEGUNDOS:
+                return False, aviso
+        _CALLBACK_COOLDOWN[chave] = {"em_andamento": True, "ts": agora}
+        if len(_CALLBACK_COOLDOWN) > 500:
+            for k, v in list(_CALLBACK_COOLDOWN.items()):
+                if not v.get("em_andamento") and agora - float(v.get("ts") or 0) > 120:
+                    _CALLBACK_COOLDOWN.pop(k, None)
+    return True, ""
+
+
+def _liberar_callback_cooldown(chat_id, callback_data):
+    chave = (str(chat_id), str(callback_data))
+    with _CALLBACK_COOLDOWN_LOCK:
+        estado = _CALLBACK_COOLDOWN.get(chave)
+        if estado is not None:
+            estado["em_andamento"] = False
+            estado["ts"] = time.monotonic()
+
+
+def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="pesquisar_bugs_agora"):
+    ok, aviso = _adquirir_callback_cooldown(chat_id, callback_data)
+    if not ok:
+        _bot_enviar_mensagem(chat_id, aviso)
+        return None
+
+    def _trabalho():
+        try:
+            _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo_chat)
+        except Exception as e:
+            log.error("Erro na pesquisa de bugs em thread: %s", e)
+        finally:
+            _liberar_callback_cooldown(chat_id, callback_data)
+
+    t = threading.Thread(target=_trabalho, name="pesquisa-bugs", daemon=True)
+    t.start()
+    return t
+
+
+def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=None):
+    def _trabalho():
+        try:
+            _iniciar_busca_monitoramento(chat_id, termo, reply_to_message_id=reply_to_message_id)
+        except Exception as e:
+            log.error("Erro na busca de monitoramento em thread: %s", e)
+
+    t = threading.Thread(target=_trabalho, name="monitorar-busca", daemon=True)
+    t.start()
+    return t
+
+
 def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None):
     itens = []
-    for fn in (buscar_pelando, buscar_promobit):
-        try:
-            itens.extend(fn(40) or [])
-        except Exception as e:
-            log.debug("Pesquisa de bugs: fonte %s falhou: %s", getattr(fn, "__name__", "fonte"), e)
+    fontes_busca = (buscar_pelando, buscar_promobit)
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=len(fontes_busca), thread_name_prefix="bugs-scan"
+    )
+    futuros = {executor.submit(fn, 40): fn for fn in fontes_busca}
+    try:
+        for fut in concurrent.futures.as_completed(futuros, timeout=5):
+            fn = futuros.get(fut)
+            try:
+                itens.extend(fut.result() or [])
+            except Exception as e:
+                log.debug(
+                    "Pesquisa de bugs: fonte %s falhou: %s",
+                    getattr(fn, "__name__", "fonte"), e,
+                )
+    except concurrent.futures.TimeoutError:
+        log.debug("Pesquisa de bugs: tempo limite das fontes esgotado")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     achados = []
     vistos = set()
     for item in itens:
@@ -5795,10 +5879,15 @@ def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "reply_markup": {
-            "inline_keyboard": [[
-                {"text": "🚫 Adicionar Bloqueio / Faixa de Preço", "callback_data": "novo_filtro_bloqueio"},
-                {"text": "🔔 Monitorar Produto / Só Bug", "callback_data": "novo_filtro_monitorar"},
-            ]]
+            "inline_keyboard": [
+                [
+                    {"text": "🚫 Adicionar Bloqueio / Faixa de Preço", "callback_data": "novo_filtro_bloqueio"},
+                    {"text": "🔔 Monitorar Produto / Só Bug", "callback_data": "novo_filtro_monitorar"},
+                ],
+                [
+                    {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+                ],
+            ]
         },
     }
     if reply_to_message_id:
@@ -5815,6 +5904,34 @@ def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
         {"acao": "novo_filtro"},
         reply_to_message_id=reply_to_message_id,
     )
+
+
+def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
+    return _enviar_force_reply(
+        chat_id,
+        "⚡ <b>Pesquisar Somente Bug</b>\nQual produto você quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "Nome do produto",
+        {"acao": "novo_alerta_so_bug"},
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
+def _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=None):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": "⚡ <b>Pesquisar Somente Bug</b>\nToque no botão para informar o produto e criar o alerta direto, sem digitar preço.",
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+            ]]
+        },
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    return _bot_api("sendMessage", payload, timeout=15)
 
 
 def _aplicar_acao_painel(chat_id, escopo_chat, desc, acao):
@@ -5868,7 +5985,7 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
         if not args:
             _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
             return ""
-        _iniciar_busca_monitoramento(chat_id, args, reply_to_message_id=message_id)
+        _iniciar_busca_monitoramento_em_thread(chat_id, args, reply_to_message_id=message_id)
         return ""
     if cmd == "bloquear":
         return enviar(executar_comando_bloquear(args, chat_id=escopo_chat), reply_to=message_id)
@@ -5900,7 +6017,34 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         return True
     escopo = _escopo_chat_id(chat_id)
     if dados.get("acao") == "monitorar_busca":
-        _iniciar_busca_monitoramento(chat_id, texto, reply_to_message_id=msg_id)
+        _iniciar_busca_monitoramento_em_thread(chat_id, texto, reply_to_message_id=msg_id)
+        return True
+    if dados.get("acao") == "novo_alerta_so_bug":
+        produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]
+        if not produto:
+            _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: RTX 4060.", reply_to_message_id=msg_id)
+            return True
+        usuario = (message or {}).get("from") or {}
+        alerta = _adicionar_alerta_monitorado({
+            "chat_id": str(chat_id),
+            "termo": produto,
+            "titulo": produto,
+            "tipo": "apenas_bug",
+            "preco_alvo": "BUG",
+            "alvo": "BUG",
+            "apenas_bug": True,
+            "so_bug": True,
+            "preco_referencia": None,
+            "link": None,
+            "foto": None,
+            "origem": None,
+            "usuario_id": usuario.get("id") if isinstance(usuario, dict) else None,
+            "ativo": True,
+            "ultimo_alerta_ts": 0.0,
+            "ultimo_preco_alertado": None,
+        })
+        _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
+        _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
         return True
     if dados.get("acao") == "monitorar_valor":
         token = dados.get("token")
@@ -5940,6 +6084,8 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
 
 def processar_callback_query(callback):
     cb_id = callback.get("id")
+    if cb_id:
+        _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": ""}, timeout=3)
     data = str(callback.get("data") or "")
     msg = callback.get("message") or {}
     chat = msg.get("chat") or {}
@@ -5947,15 +6093,25 @@ def processar_callback_query(callback):
     chat_id = str(chat.get("id") or from_user.get("id") or "")
     message_id = msg.get("message_id")
 
-    def responder(texto=""):
-        if cb_id:
-            _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(texto)[:200]}, timeout=10)
+    def responder(texto="", destaque=False):
+        t = str(texto or "").strip()
+        if not t or not chat_id:
+            return
+        critico = destaque or t.startswith(("❌", "⚠️", "⛔")) or any(
+            p in t for p in (
+                "desatualizado", "não encontrado", "inválid", "desconhecida", "Nada mudou",
+                "Sessão expirada", "outro chat", "Outro chat", "não está autorizado",
+                "Não foi possível",
+            )
+        )
+        if critico:
+            _bot_enviar_mensagem(chat_id, t[:4096])
 
     if not chat_id:
-        responder("Chat inválido.")
+        responder("❌ Chat inválido.")
         return
     if from_user and not _comando_autorizado(chat_id, user_id=from_user.get("id")):
-        responder("Este grupo não está autorizado.")
+        responder("⛔ Este grupo não está autorizado.")
         return
     escopo = _escopo_chat_id(chat_id)
 
@@ -5993,7 +6149,10 @@ def processar_callback_query(callback):
         aid = data.split(":", 1)[1]
         alertas = _montar_itens_alertas_painel(escopo)
         alerta = next((a for a in alertas if str(a.get("aid")) == str(aid)), None)
-        responder((f"🔔 {alerta['termo']} | Alvo: {alerta['alvo']}" if alerta else "Alerta não encontrado."))
+        responder(
+            (f"🔔 {alerta['termo']} | Alvo: {alerta['alvo']}" if alerta else "❌ Alerta não encontrado."),
+            destaque=True,
+        )
         return
     if data.startswith("edit_alerta:"):
         aid = data.split(":", 1)[1]
@@ -6014,25 +6173,25 @@ def processar_callback_query(callback):
             _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
         return
     if data == "pesquisar_bugs_agora":
-        responder("🔍 Buscando bugs agora...")
-        _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo)
+        thread = _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=escopo, callback_data=data)
+        if thread is not None:
+            _bot_enviar_mensagem(chat_id, "🔍 Buscando bugs agora...")
         return
     if data == "novo_filtro_menu":
         _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=message_id)
-        responder("➕ Escolha uma opção.")
         return
     if data == "novo_filtro_bloqueio":
         _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=message_id)
-        responder("🚫 Envie o item e a faixa na resposta.")
         return
     if data == "novo_filtro_monitorar":
         _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
-        responder("🔔 Envie o nome do produto na resposta.")
+        return
+    if data == "novo_filtro_so_bug":
+        _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=message_id)
         return
     if data == "limpar_todos_filtros":
         _limpar_filtros_escopo(escopo)
         _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
-        responder("🗑️ Todos os filtros foram removidos.")
         return
 
     if data.startswith("cmd:"):

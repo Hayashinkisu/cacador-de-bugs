@@ -48,3 +48,13 @@ PENDENTE
   - Validacao: test_v5.py executado com PASS (sintaxe, /status, painel v5.0, 3 botoes/item, toggle, edit_dyn ate 15, /monitorar modo BUG, trava acessorios SSD e API real Telegram sendMessage/editMessageText/deleteMessage); temporarios removidos.
   - Publicacao: novo commit v5.0-COMPLETA enviado para main (hash diferente de 7b39c8b).
   - PENDENTE: conferir logs do Render pos-deploy e confirmar endpoint /status no grupo de producao.
+
+- ATUALIZACAO 2026-12-18 (zero delay + 12 travas + Pesquisar Somente Bug):
+  - processar_callback_query responde answerCallbackQuery imediatamente (timeout=3) antes de qualquer acao; pesquisa de bugs roda em threading.Thread daemon e /monitorar com argumento roda a busca ao vivo em thread daemon.
+  - Cooldown de 4s por (chat_id, callback_data) para pesquisa de bugs, com aviso "⏳ Varredura já em andamento..." sem disparar threads/mensagens repetidas.
+  - Requisicoes HTTP de varredura (Pelando, Promobit, Mercado Livre API/HTML, Amazon, Magalu, Shopee) com timeout=4; fontes e busca de bugs rodam em ThreadPoolExecutor paralelo com limite de espera de 5s.
+  - Restauradas e validadas as 12 travas padrao (cafeteira, livro, brinquedo, ventoinha/fan, ventilador/circulador, headset, comida/lixo/limpeza, pecas automotivas/pasta termica, pneu, processador novo, monitor, teclado): passam como bug apenas no limite ou com sinal explicito, bloqueiam acima, respeitam base refrigerada de notebook ate R$120 e brinde Ubook em notebook, e aceitam override via /liberar.
+  - Painel /comandos exibe "Travas do Sistema (12 ativas — só bug):" em 3 linhas curtas. Menu Novo Filtro/Alerta e /monitorar incluem o botao "⚡ Pesquisar Somente Bug"; ForceReply pergunta o produto e salva alerta com so_bug=True sem pedir preco, exibindo "• 🔔 produto (Alvo: ⚡ Só BUG)".
+  - Validacao: py_compile OK e test_v5_final.py PASS (12 travas, variacoes, overrides, painel, botao, fluxo ForceReply/so_bug, cooldown 4s, threads nao bloqueantes); temporario removido.
+  - Publicacao: commit "Zero delay com threads/cooldown, restaura 12 travas padrao e adiciona Pesquisar Somente Bug" enviado para main.
+  - PENDENTE: conferir no Render pos-deploy o comportamento real do /status, painel, varredura em thread e cooldown.
