@@ -361,7 +361,7 @@ def _normalizar_lista_termos(valor):
 def _normalizar_lista_limites(valor):
     itens = []
     if isinstance(valor, dict):
-        pares = list(valor.items())
+        pares = [(k, v, True) for k, v in valor.items()]
     elif isinstance(valor, (list, tuple)):
         pares = []
         for item in valor:
@@ -369,12 +369,13 @@ def _normalizar_lista_limites(valor):
                 pares.append((
                     item.get("termo") or item.get("item") or "",
                     item.get("valor") if item.get("valor") is not None else item.get("limite"),
+                    bool(item.get("ativo", True)),
                 ))
             elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                pares.append((item[0], item[1]))
+                pares.append((item[0], item[1], True))
     else:
         pares = []
-    for termo_bruto, valor_bruto in pares:
+    for termo_bruto, valor_bruto, ativo_bruto in pares:
         termo = str(termo_bruto or "").strip()
         if not termo:
             continue
@@ -395,8 +396,12 @@ def _normalizar_lista_limites(valor):
         existente = next((x for x in itens if x["termo"].lower() == termo.lower()), None)
         if existente:
             existente["valor"] = valor
+            existente["ativo"] = bool(ativo_bruto)
         else:
-            itens.append({"termo": termo, "valor": valor})
+            item = {"termo": termo, "valor": valor}
+            if not bool(ativo_bruto):
+                item["ativo"] = False
+            itens.append(item)
     return itens
 
 
@@ -781,6 +786,8 @@ def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None, chat_id=None
         termo = entrada.get("termo") if isinstance(entrada, dict) else ""
         if not termo or not _contem_termo(texto, [termo]):
             continue
+        if entrada.get("ativo") is False:
+            continue
         limite = _limite_liberacao_dinamica(entrada.get("valor"))
         if preco is None or float(preco) > limite + 1e-9:
             return True, "bloqueado_ate_atingir_valor"
@@ -824,7 +831,7 @@ def _remover_termo_dos_filtros(termo, chat_id=None):
     return removeu
 
 
-def _adicionar_bloqueio_dinamico(termo, valor=None, chat_id=None):
+def _adicionar_bloqueio_dinamico(termo, valor=None, chat_id=None, modo=None):
     termo = str(termo or "").strip()
     if not termo:
         return False
@@ -836,14 +843,53 @@ def _adicionar_bloqueio_dinamico(termo, valor=None, chat_id=None):
         if escopo is None:
             return False
         override = escopo.get("liberados_override") or []
-        escopo["liberados_override"] = [t for t in override if _normalizar_para_termos(t) != _normalizar_para_termos(termo)]
+        escopo["liberados_override"] = [
+            t for t in override if _normalizar_para_termos(t) != _normalizar_para_termos(termo)
+        ]
         if valor is None:
             escopo.setdefault("bloqueados_total", []).append(termo)
         else:
             valor = round(float(valor), 2)
-            entrada = {"termo": termo, "valor": valor}
-            escopo.setdefault("bloqueados_ate", []).append(dict(entrada))
-            escopo.setdefault("bloqueados_acima", []).append(dict(entrada))
+            entrada = {"termo": termo, "valor": valor, "ativo": True}
+            if modo == "acima":
+                escopo.setdefault("bloqueados_acima", []).append(dict(entrada))
+            elif modo == "ate":
+                escopo.setdefault("bloqueados_ate", []).append(dict(entrada))
+            else:
+                escopo.setdefault("bloqueados_ate", []).append(dict(entrada))
+                escopo.setdefault("bloqueados_acima", []).append(dict(entrada))
+    salvar_filtros_dinamicos()
+    return True
+
+
+def _criar_filtro_por_modo(modo, termo, valor=None, chat_id=None):
+    modo = str(modo or "total").strip().lower()
+    termo = str(termo or "").strip()
+    if not termo:
+        return False
+    if modo in ("liberar", "liberado", "override"):
+        return _adicionar_liberacao_override(termo, chat_id=chat_id, remover_bloqueios=True)
+    if modo in ("ate", "até", "faixa"):
+        if valor is None:
+            return False
+        return _adicionar_bloqueio_dinamico(termo, valor, chat_id=chat_id, modo="ate")
+    if modo in ("acima", "acima_de"):
+        if valor is None:
+            return False
+        return _adicionar_bloqueio_dinamico(termo, valor, chat_id=chat_id, modo="acima")
+    return _adicionar_bloqueio_dinamico(termo, chat_id=chat_id, modo="total")
+
+
+def _limpar_filtros_escopo(chat_id=None):
+    with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id) if chat_id is not None else FILTROS_DINAMICOS
+        if escopo is None:
+            return False
+        escopo["bloqueados_total"] = []
+        escopo["bloqueados_ate"] = []
+        escopo["bloqueados_acima"] = []
+        escopo["desativados_temporarios"] = {}
+        escopo["liberados_override"] = []
     salvar_filtros_dinamicos()
     return True
 
@@ -1285,6 +1331,27 @@ def _eh_base_refrigerada_notebook(texto):
         "refrigerado", "refrigerada", "refrigeracao",
     ]):
         return True
+    return False
+
+
+def _eh_acessorio_hardware_proibido(texto):
+    """Acessorios baratos de SSD/hardware nunca podem receber alerta de bug."""
+    if not texto:
+        return False
+    t = _normalizar_para_termos(texto)
+    termos = [
+        "dissipador", "heatsink", "thermal pad", "pasta termica",
+        "case", "adaptador", "cabo", "suporte", "cooler", "fan",
+    ]
+    for termo in termos:
+        tn = _normalizar_para_termos(termo)
+        if not tn:
+            continue
+        if tn == "fan":
+            if re.search(r"(?<![a-z0-9])fans?(?![a-z0-9])", t):
+                return True
+        elif re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:es|s)?(?![a-z0-9])", t):
+            return True
     return False
 
 
@@ -1931,6 +1998,10 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
 
     if _contem_termo(nome_limpo, TERMOS_NAO_PRODUTO):
         return False, preco, "nao_produto", None
+
+    # Trava absoluta: acessorios baratos de SSD/hardware nunca viram bug.
+    if _eh_acessorio_hardware_proibido(nome_limpo) or _eh_acessorio_hardware_proibido(t):
+        return False, preco, "acessorio_hardware_proibido", None
 
     override_ativo = _filtro_em_override(nome_limpo, chat_id=chat_id) or _filtro_em_override(t, chat_id=chat_id)
     if override_ativo:
@@ -3455,6 +3526,8 @@ def _limpar_link_para_envio(url, origem=""):
     u = limpar_url_produto(url)
     if not u:
         return ""
+    if not u.lower().startswith(("http://", "https://")):
+        u = "https://" + u.lstrip("/")
     if _eh_link_social_intermediario(u):
         return ""
     if _eh_url_portal(u):
@@ -4860,7 +4933,7 @@ def _teclado_monitoramento(token, preco):
     return {
         "inline_keyboard": [
             [{"text": f"🔔 Alertar no menor preço ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"},
-             {"text": "⚡ Apenas se for BUG", "callback_data": f"mon:bug:{token}"}],
+             {"text": "⚡ Apenas se aparecer BUG", "callback_data": f"mon:bug:{token}"}],
             [{"text": f"📉 -5% ({formatar_preco(p5)})", "callback_data": f"mon:menos5:{token}"},
              {"text": f"📉 -10% ({formatar_preco(p10)})", "callback_data": f"mon:menos10:{token}"}],
             [{"text": "🎯 Digitar valor exato", "callback_data": f"mon:exato:{token}"}],
@@ -5049,7 +5122,7 @@ def _texto_confirmacao_monitoramento(alerta):
         return (
             f"✅ <b>Monitoramento ativado!</b>\n\n"
             f"Produto: <b>{termo}</b>\n"
-            "Modo: <b>⚡ Apenas se for BUG</b>\n"
+            "Modo: <b>⚡ Apenas se aparecer BUG</b>\n"
             "Avisarei somente quando aparecer bug extremo ou sinal explícito de bug."
         )
     alvo = float(alerta.get("preco_alvo") or 0)
@@ -5084,6 +5157,7 @@ def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_
             "preco_alvo": "BUG",
             "alvo": "BUG",
             "apenas_bug": True,
+            "so_bug": True,
         })
     else:
         base["preco_alvo"] = round(float(preco_alvo), 2)
@@ -5094,39 +5168,106 @@ def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_
 def _extrair_comando_bot(texto):
     if not texto:
         return None, ""
-    # normaliza: remove espacos, @nome_do_bot e barra inicial
-    primeiro = str(texto).strip().split()[0] if str(texto).strip() else ""
-    cmd = "/" + primeiro.split("@")[0].lstrip("/").lower()
-    resto = str(texto)[len(primeiro):].strip() if len(str(texto)) > len(primeiro) else ""
-    # remove barra inicial para aceitar tanto /comando quanto comandos
-    cmd_sem_barra = cmd.lstrip("/")
-    return cmd_sem_barra, resto
+    s = str(texto).strip()
+    if not s:
+        return None, ""
+    partes = s.split(None, 1)
+    primeiro = partes[0]
+    resto = partes[1].strip() if len(partes) > 1 else ""
+    if primeiro.startswith("@"):
+        if not resto:
+            return None, ""
+        partes2 = resto.split(None, 1)
+        primeiro = partes2[0]
+        resto = partes2[1].strip() if len(partes2) > 1 else ""
+    cmd = primeiro.split("@")[0].lstrip("/").lower().strip()
+    if not cmd or not re.fullmatch(r"[a-z0-9_]+", cmd):
+        return None, ""
+    return cmd, resto
+
+
+def _parse_faixa_texto(texto, termo_padrao=None):
+    bruto = re.sub(r"\s+", " ", str(texto or "")).strip()
+    m = re.match(r"(?is)^(.*?)\s+(?:at[eé]|ate)\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
+    if m and m.group(1).strip():
+        return m.group(1).strip(" -:;,"), "ate", _parse_valor_monitorado(m.group(2))
+    m = re.match(r"(?is)^(.*?)\s+acima(?:\s+de)?\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
+    if m and m.group(1).strip():
+        return m.group(1).strip(" -:;,"), "acima", _parse_valor_monitorado(m.group(2))
+    m = re.match(r"(?is)^(?:liberar|libera)\s+(.+)$", bruto)
+    if m:
+        return m.group(1).strip(), "liberar", None
+    m = re.match(r"(?is)^(?:bloquear|bloqueia|total)\s+(.+)$", bruto)
+    if m:
+        return m.group(1).strip(), "total", None
+    if termo_padrao:
+        m = re.match(r"(?is)^(?:ate|at[eé])\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*$", bruto)
+        if m:
+            return str(termo_padrao), "ate", _parse_valor_monitorado(m.group(1))
+        m = re.match(r"(?is)^(?:acima)(?:\s+de)?\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*$", bruto)
+        if m:
+            return str(termo_padrao), "acima", _parse_valor_monitorado(m.group(1))
+        if bruto.lower() in ("liberar", "liberado", "override"):
+            return str(termo_padrao), "liberar", None
+        if bruto.lower() in ("total", "bloquear", "bloqueado"):
+            return str(termo_padrao), "total", None
+    return bruto, "total", None
+
+
+def _aplicar_texto_filtro(texto, chat_id=None, termo_padrao=None):
+    termo, modo, valor = _parse_faixa_texto(texto, termo_padrao=termo_padrao)
+    if not termo:
+        return "❌ Informe o item. Ex: <code>tapete ate 10</code>"
+    if modo in ("ate", "acima") and valor is None:
+        return "❌ Valor inválido. Ex: <code>tapete ate 10</code>"
+    if not _criar_filtro_por_modo(modo, termo, valor, chat_id=chat_id):
+        return "❌ Não foi possível salvar o filtro neste chat."
+    if modo == "liberar":
+        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+    if modo == "ate":
+        limite = _limite_liberacao_dinamica(valor)
+        return (
+            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"Faixa: até <b>{formatar_preco(valor)}</b> "
+            f"(libera até {formatar_preco(limite)})."
+        )
+    if modo == "acima":
+        return (
+            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"Faixa: acima de <b>{formatar_preco(valor)}</b>."
+        )
+    return f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(termo)}\nExceto bug explícito."
 
 
 def executar_comando_bloquear(args, chat_id=None):
     bruto = re.sub(r"\s+", " ", str(args or "")).strip()
     if not bruto:
         return "❌ Uso: <code>/bloquear &lt;item&gt;</code> ou <code>/bloquear &lt;item&gt; até &lt;valor&gt;</code>"
-    m = re.match(r"(?is)^(.+?)\s+(?:at[eé])\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
-    if m:
-        item = m.group(1).strip(" -:;,")
-        valor = _parse_valor_monitorado(m.group(2))
-        if not item:
-            return "❌ Informe o nome do item antes do valor."
-        if valor is None:
-            return "❌ Valor inválido. Use, por exemplo: <code>/bloquear air fryer ate 100</code>"
-        if not _adicionar_bloqueio_dinamico(item, valor, chat_id=chat_id):
+    termo, modo, valor = _parse_faixa_texto(bruto)
+    if modo in ("ate", "acima"):
+        if not termo or valor is None:
+            return "❌ Valor inválido. Use, por exemplo: <code>/bloquear tapete ate 10</code>"
+        if not _criar_filtro_por_modo(modo, termo, valor, chat_id=chat_id):
             return "❌ Não foi possível aplicar o bloqueio neste chat."
-        limite = _limite_liberacao_dinamica(valor)
+        if modo == "ate":
+            limite = _limite_liberacao_dinamica(valor)
+            return (
+                f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+                f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
+                f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
+            )
         return (
-            f"🚫 <b>Bloqueado:</b> {html.escape(item)}\n"
-            f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
-            f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
+            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"Faixa acima de <b>{formatar_preco(valor)}</b>."
         )
-    if not _adicionar_bloqueio_dinamico(bruto, chat_id=chat_id):
+    if modo == "liberar":
+        if not _adicionar_liberacao_override(termo, chat_id=chat_id):
+            return "❌ Não foi possível liberar neste chat."
+        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+    if not _adicionar_bloqueio_dinamico(termo, chat_id=chat_id, modo="total"):
         return "❌ Não foi possível aplicar o bloqueio neste chat."
     return (
-        f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(bruto)}\n"
+        f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(termo)}\n"
         "Exceto bug explícito."
     )
 
@@ -5199,7 +5340,9 @@ AJUDA_COMANDOS = (
     "<code>/monitorar &lt;produto&gt;</code> — busca o menor preço e mostra botões de alerta\n"
     "<code>/monitorar</code> — pergunta o produto (ForceReply)\n"
     "<code>/bloquear &lt;item&gt;</code> — bloqueia em qualquer preço (exceto bug explícito)\n"
-    "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> — só libera quando chegar perto do valor\n"
+    "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> — bloqueia acima/faixa até o valor\n"
+    "<code>/bloquear &lt;item&gt; acima &lt;valor&gt;</code> — bloqueia faixa acima do valor\n"
+    "<code>/status</code> — verifica se o bot está online\n"
     "<code>/desbloquear &lt;item&gt;</code> — remove bloqueio\n"
     "<code>/liberar &lt;item&gt;</code> — libera item ou categoria explicitamente\n"
     "<code>/comandos</code> — painel com bloqueios, liberações, alertas e botões\n"
@@ -5220,15 +5363,23 @@ def _admin_user_id():
     return str(os.getenv("ADMIN_USER_ID", "") or "").strip()
 
 
-def _usuario_eh_admin(user_id):
+def _usuario_eh_admin(user_id=None, chat_id=None):
     admin = _admin_user_id()
-    if not admin or user_id is None:
+    if not admin:
         return False
-    return str(user_id).strip() == admin
+    if user_id is not None and str(user_id).strip() == admin:
+        return True
+    if chat_id is not None and _normalizar_chat_id(chat_id) == _normalizar_chat_id(admin):
+        return True
+    return False
 
 
 def _chat_comandos_autorizado(chat_id):
-    return _eh_id_principal_telegram(chat_id) or _grupo_convidado_ativo(chat_id)
+    return _eh_id_principal_telegram(chat_id) or _grupo_convidado_ativo(chat_id) or _usuario_eh_admin(chat_id=chat_id)
+
+
+def _comando_autorizado(chat_id, user_id=None):
+    return _usuario_eh_admin(user_id=user_id, chat_id=chat_id) or _chat_comandos_autorizado(chat_id)
 
 
 def ativar_grupo_telegram(chat_id):
@@ -5282,154 +5433,404 @@ def _categoria_coberta_por_overrides(categoria, overrides):
     return False
 
 
-def _montar_painel_comandos(chat_id=None):
-    dados = _ler_escopo_filtros(chat_id)
-    total = list(dados.get("bloqueados_total") or [])
-    ate_bruto = [dict(x) for x in (dados.get("bloqueados_ate") or []) if isinstance(x, dict)]
-    overrides = list(dados.get("liberados_override") or [])
-    alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if isinstance(x, dict)]
+def _fid_filtro(termo):
+    tn = _normalizar_para_termos(termo) or str(termo or "").strip()
+    return "f" + hashlib.sha1(tn.encode("utf-8")).hexdigest()[:10]
 
-    descritores = []
-    linhas_bloqueados = []
-    linhas_liberados = []
-    linhas_alertas = []
-    vistos_bloqueados = set()
 
-    for termo in total:
+def _valor_formatado_simples(valor):
+    try:
+        return formatar_preco(float(valor)).replace("R$ ", "")
+    except (TypeError, ValueError):
+        return str(valor or "")
+
+
+def _montar_itens_filtros_painel(chat_id=None):
+    escopo = chat_id if _grupo_convidado_ativo(chat_id) else None
+    dados = _ler_escopo_filtros(escopo)
+    itens = []
+    vistos = set()
+
+    def adicionar(termo, modo, valor=None, ativo=True):
         termo = str(termo or "").strip()
-        chave = _normalizar_para_termos(termo)
-        if not termo or not chave or chave in vistos_bloqueados:
-            continue
-        vistos_bloqueados.add(chave)
-        if _override_em_texto(termo, overrides):
-            continue
-        linhas_bloqueados.append(f"🚫 {html.escape(termo)} (bloqueado em qualquer preço)")
-        descritores.append({"tipo": "bloqueado_total", "termo": termo})
-
-    for entrada in ate_bruto:
-        termo = str(entrada.get("termo") or "").strip()
-        chave = _normalizar_para_termos(termo)
-        if not termo or not chave or chave in vistos_bloqueados:
-            continue
-        vistos_bloqueados.add(chave)
-        if _override_em_texto(termo, overrides):
-            continue
-        valor = entrada.get("valor")
-        limite = _limite_liberacao_dinamica(valor)
-        try:
-            alvo_txt = formatar_preco(float(valor))
-        except (TypeError, ValueError):
-            alvo_txt = str(valor)
-        linhas_bloqueados.append(f"🚫 {html.escape(termo)} até {alvo_txt} (libera até {formatar_preco(limite)})")
-        descritores.append({"tipo": "bloqueado_ate", "termo": termo})
-
-    for categoria, rotulo in CATEGORIAS_FIXAS_PAINEL:
-        if _categoria_coberta_por_overrides(categoria, overrides):
-            continue
-        linhas_bloqueados.append(f"🚫 {html.escape(rotulo)} (só bug)")
-        descritores.append({
-            "tipo": "categoria",
-            "categoria": categoria,
-            "termo_override": _CATEGORIA_PARA_TERMO_PAINEL.get(categoria, rotulo),
-            "label": rotulo,
-            "locked": True,
+        if not termo:
+            return
+        fid = _fid_filtro(termo)
+        if fid in vistos:
+            return
+        vistos.add(fid)
+        ativo = bool(ativo)
+        if modo == "ate" and valor is not None:
+            label = f"{termo} até R$ {_valor_formatado_simples(valor)}"
+        elif modo == "acima" and valor is not None:
+            label = f"{termo} acima R$ {_valor_formatado_simples(valor)}"
+        else:
+            label = termo
+        bloqueado = ativo and modo != "liberar"
+        itens.append({
+            "tipo": "filtro",
+            "fid": fid,
+            "termo": termo,
+            "modo": modo,
+            "valor": valor,
+            "ativo": ativo,
+            "icone": "🚫" if bloqueado else "✅",
+            "status": "Bloqueado" if bloqueado else "Liberado",
+            "label": label,
+            "bloqueado": bloqueado,
         })
 
-    vistos_override = set()
-    for termo in overrides:
-        termo = str(termo or "").strip()
-        chave = _normalizar_para_termos(termo)
-        if not termo or not chave or chave in vistos_override:
-            continue
-        vistos_override.add(chave)
-        linhas_liberados.append(f"✅ {html.escape(termo)} (liberado)")
-        descritores.append({"tipo": "override", "termo": termo})
+    for termo in (dados.get("liberados_override") or []):
+        adicionar(termo, "liberar", None, False)
+    for termo in (dados.get("bloqueados_total") or []):
+        adicionar(termo, "total", None, True)
+    for entrada in (dados.get("bloqueados_ate") or []):
+        if isinstance(entrada, dict):
+            adicionar(entrada.get("termo"), "ate", entrada.get("valor"), bool(entrada.get("ativo", True)))
+    for entrada in (dados.get("bloqueados_acima") or []):
+        if isinstance(entrada, dict):
+            adicionar(entrada.get("termo"), "acima", entrada.get("valor"), bool(entrada.get("ativo", True)))
+    return itens
 
-    for alerta in alertas:
+
+def _montar_itens_alertas_painel(chat_id=None):
+    escopo = chat_id if _grupo_convidado_ativo(chat_id) else None
+    dados = _ler_escopo_filtros(escopo)
+    alertas = []
+    for alerta in dados.get("alertas_monitorados") or []:
+        if not isinstance(alerta, dict) or not alerta.get("ativo", True):
+            continue
+        aid = str(alerta.get("id") or "").strip()
         termo = str(alerta.get("termo") or "").strip()
-        alerta_id = str(alerta.get("id") or "").strip()
-        if not termo or not alerta_id:
+        if not aid or not termo:
             continue
-        ativo = bool(alerta.get("ativo", True))
-        alvo_txt = "apenas BUG" if _alerta_apenas_bug(alerta) else formatar_preco(float(alerta.get("preco_alvo") or 0))
-        if ativo:
-            linhas_alertas.append(f"✅ {html.escape(termo)} (monitorando — alvo {alvo_txt})")
+        if _alerta_apenas_bug(alerta):
+            alvo_txt = "⚡ Só BUG"
         else:
-            linhas_alertas.append(f"🚫 {html.escape(termo)} (monitoramento pausado — alvo {alvo_txt})")
-        descritores.append({"tipo": "alerta", "id": alerta_id, "termo": termo, "ativo": ativo})
+            try:
+                alvo_txt = formatar_preco(float(alerta.get("preco_alvo") or 0))
+            except (TypeError, ValueError):
+                alvo_txt = str(alerta.get("preco_alvo") or "")
+        alertas.append({
+            "tipo": "alerta",
+            "aid": aid,
+            "id": aid,
+            "termo": termo,
+            "alvo": alvo_txt,
+            "apenas_bug": _alerta_apenas_bug(alerta),
+            "label": f"🔔 {termo} (Alvo: {alvo_txt})",
+        })
+    return alertas
 
-    linhas = ["⚙️ <b>PAINEL DE FILTROS E ALERTAS</b>", ""]
-    linhas.append("🚫 <b>Bloqueados</b>")
-    linhas.extend(linhas_bloqueados or ["Nenhum bloqueio ativo."])
-    linhas.append("")
-    linhas.append("✅ <b>Liberados</b>")
-    linhas.extend(linhas_liberados or ["Nenhum item liberado."])
-    linhas.append("")
-    linhas.append("🔔 <b>Monitoramentos</b>")
-    linhas.extend(linhas_alertas or ["Nenhum monitoramento ativo."])
-    texto = "\n".join(linhas)
+
+def _montar_painel_comandos(chat_id=None):
+    filtros = _montar_itens_filtros_painel(chat_id)
+    alertas = _montar_itens_alertas_painel(chat_id)
+
+    if filtros:
+        linhas_filtros = "\n".join(
+            f"• {item['icone']} {item['label']} ({item['status']})" for item in filtros
+        )
+    else:
+        linhas_filtros = "• Nenhum filtro dinâmico criado."
+
+    if alertas:
+        linhas_alertas = "\n".join(f"• {item['label']}" for item in alertas)
+    else:
+        linhas_alertas = "• Nenhum alerta ativo."
+
+    texto = (
+        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v5.0]</code>\n\n"
+        "<b>Filtros Dinâmicos:</b>\n"
+        f"{linhas_filtros}\n\n"
+        "<b>Travas do Sistema:</b>\n"
+        "• 🚫 ventilador (só bug)\n"
+        "• 🚫 brinquedos (só bug)\n\n"
+        "<b>Alertas Ativos:</b>\n"
+        f"{linhas_alertas}\n\n"
+        "Toque no filtro para alternar, em ✏️ para editar preço/faixa ou em 🗑️ para remover:"
+    )
 
     teclado = []
-    for indice, desc in enumerate(descritores):
-        tipo = desc.get("tipo")
-        if tipo == "override":
-            rotulo = desc.get("termo") or ""
-            alternar = "✅"
-        elif tipo == "alerta":
-            rotulo = desc.get("termo") or ""
-            alternar = "✅" if desc.get("ativo") else "🚫"
-        else:
-            rotulo = desc.get("label") or desc.get("termo") or ""
-            alternar = "🚫"
-        curto = str(rotulo).strip()
-        if len(curto) > 28:
-            curto = curto[:27].rstrip() + "…"
+    for item in filtros:
         teclado.append([
-            {"text": f"{alternar} {curto}", "callback_data": f"cmd:toggle:{indice}"},
-            {"text": f"🗑️ {curto}", "callback_data": f"cmd:remove:{indice}"},
+            {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
+            {"text": "✏️", "callback_data": f"edit_dyn:{item['fid']}"},
+            {"text": "🗑️", "callback_data": f"del_dyn:{item['fid']}"},
         ])
-    return texto[:4096], {"inline_keyboard": teclado}, descritores
+    for alerta in alertas:
+        teclado.append([
+            {"text": f"🔔 {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
+            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
+            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
+        ])
+    teclado.append([
+        {"text": "🔍 Pesquisar Bugs Agora", "callback_data": "pesquisar_bugs_agora"},
+        {"text": "➕ Novo Filtro / Alerta", "callback_data": "novo_filtro_menu"},
+    ])
+    teclado.append([
+        {"text": "🗑️ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
+    ])
+    return texto[:4096], {"inline_keyboard": teclado}, filtros + alertas
+
+
+def montar_painel_comandos(chat_id=None):
+    return _montar_painel_comandos(chat_id)
+
+
+def _escopo_chat_id(chat_id):
+    return chat_id if _grupo_convidado_ativo(chat_id) else None
+
+
+def _editar_mensagem_painel(chat_id, message_id, texto, teclado):
+    if not message_id:
+        return False
+    res = _bot_api(
+        "editMessageText",
+        {
+            "chat_id": str(chat_id),
+            "message_id": int(message_id),
+            "text": str(texto)[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": teclado,
+        },
+        timeout=15,
+    )
+    return bool(res)
+
+
+def _enviar_painel_atualizado(chat_id, message_id=None, escopo_chat=None):
+    texto, teclado, _ = _montar_painel_comandos(escopo_chat)
+    if message_id and _editar_mensagem_painel(chat_id, message_id, texto, teclado):
+        return True
+    _bot_enviar_mensagem(chat_id, texto, reply_markup=teclado)
+    return True
+
+
+def _buscar_item_painel_por_fid(chat_id, fid):
+    escopo = _escopo_chat_id(chat_id)
+    for item in _montar_itens_filtros_painel(escopo):
+        if item.get("fid") == str(fid):
+            return item
+    return None
+
+
+def _alternar_filtro_painel(chat_id, fid):
+    item = _buscar_item_painel_por_fid(chat_id, fid)
+    if not item:
+        return False, "Painel desatualizado. Use /comandos novamente."
+    escopo = _escopo_chat_id(chat_id)
+    termo = item["termo"]
+    modo = item["modo"]
+    if modo in ("ate", "acima"):
+        campo = "bloqueados_ate" if modo == "ate" else "bloqueados_acima"
+        novo_ativo = not bool(item.get("ativo", True))
+        alvo = _normalizar_para_termos(termo)
+        with FILTROS_LOCK:
+            cfg = _obter_escopo_filtros_locked(escopo) if escopo is not None else FILTROS_DINAMICOS
+            if cfg is None:
+                return False, "Não foi possível localizar os filtros deste chat."
+            for entrada in cfg.get(campo) or []:
+                if isinstance(entrada, dict) and _normalizar_para_termos(entrada.get("termo")) == alvo:
+                    entrada["ativo"] = novo_ativo
+        salvar_filtros_dinamicos()
+        return True, ("✅ Filtro liberado" if not novo_ativo else "🚫 Filtro ativado")
+    if modo == "total":
+        _remover_termo_dos_filtros(termo, chat_id=escopo)
+        _adicionar_liberacao_override(termo, chat_id=escopo, remover_bloqueios=False)
+        return True, "✅ Filtro liberado"
+    if modo == "liberar":
+        _adicionar_bloqueio_dinamico(termo, chat_id=escopo, modo="total")
+        return True, "🚫 Filtro ativado"
+    return False, "Ação inválida."
+
+
+def _remover_filtro_painel(chat_id, fid):
+    item = _buscar_item_painel_por_fid(chat_id, fid)
+    if not item:
+        return False
+    escopo = _escopo_chat_id(chat_id)
+    removeu = _remover_termo_dos_filtros(item["termo"], chat_id=escopo)
+    if removeu:
+        salvar_filtros_dinamicos()
+    return removeu
+
+
+def _remover_alerta_painel(chat_id, aid):
+    escopo = _escopo_chat_id(chat_id)
+    return _remover_alerta_monitorado(aid, chat_id=escopo)
+
+
+def _editar_filtro_painel_por_fid(chat_id, fid, texto):
+    item = _buscar_item_painel_por_fid(chat_id, fid)
+    if not item:
+        return False, "Painel desatualizado. Use /comandos novamente."
+    escopo = _escopo_chat_id(chat_id)
+    termo, modo, valor = _parse_faixa_texto(texto, termo_padrao=item["termo"])
+    if modo in ("ate", "acima") and valor is None:
+        return False, "❌ Valor inválido. Ex: <code>ate 15</code>, <code>acima 30</code>, <code>total</code> ou <code>liberar</code>."
+    ok = _criar_filtro_por_modo(modo, termo, valor, chat_id=escopo)
+    if not ok:
+        return False, "❌ Não foi possível atualizar este filtro."
+    if modo == "liberar":
+        return True, f"✅ Filtro atualizado: {html.escape(termo)} (Liberado)"
+    if modo == "ate":
+        return True, f"✅ Filtro atualizado: {html.escape(termo)} até R$ {_valor_formatado_simples(valor)}"
+    if modo == "acima":
+        return True, f"✅ Filtro atualizado: {html.escape(termo)} acima R$ {_valor_formatado_simples(valor)}"
+    return True, f"✅ Filtro atualizado: {html.escape(termo)} (bloqueio total)"
+
+
+def _editar_alerta_painel(chat_id, aid, texto):
+    escopo = _escopo_chat_id(chat_id)
+    escopo_dados = _ler_escopo_filtros(escopo)
+    alerta = next((a for a in (escopo_dados.get("alertas_monitorados") or []) if str(a.get("id")) == str(aid)), None)
+    if not alerta:
+        return False, "Alerta não encontrado."
+    bruto = str(texto or "").strip()
+    if bruto.lower() in ("bug", "apenas bug", "so bug", "só bug", "apenas_bug"):
+        _atualizar_alerta_monitorado(
+            aid, chat_id=escopo,
+            tipo="apenas_bug", preco_alvo="BUG", alvo="BUG", apenas_bug=True, so_bug=True, ativo=True,
+        )
+        return True, "✅ Alerta atualizado para ⚡ Só BUG"
+    valor = _parse_valor_monitorado(bruto)
+    if valor is None:
+        return False, "❌ Valor inválido. Digite um preço (ex: 250) ou <code>bug</code>."
+    _atualizar_alerta_monitorado(
+        aid, chat_id=escopo,
+        tipo="valor_exato", preco_alvo=round(float(valor), 2), alvo=round(float(valor), 2),
+        apenas_bug=False, so_bug=False, ativo=True,
+    )
+    return True, f"✅ Alerta atualizado para {formatar_preco(valor)}"
+
+
+def _enviar_force_reply(chat_id, texto, placeholder, pending, reply_to_message_id=None):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": str(texto)[:4096],
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "force_reply": True,
+            "input_field_placeholder": str(placeholder or "Digite aqui")[:64],
+            "selective": True,
+        },
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    res = _bot_api("sendMessage", payload, timeout=15)
+    if isinstance(res, dict) and res.get("message_id"):
+        _registrar_pending_resposta(chat_id, res.get("message_id"), pending)
+    return res
+
+
+def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None):
+    itens = []
+    for fn in (buscar_pelando, buscar_promobit):
+        try:
+            itens.extend(fn(40) or [])
+        except Exception as e:
+            log.debug("Pesquisa de bugs: fonte %s falhou: %s", getattr(fn, "__name__", "fonte"), e)
+    achados = []
+    vistos = set()
+    for item in itens:
+        if not isinstance(item, dict):
+            continue
+        texto = str(item.get("texto") or item.get("titulo") or "").strip()
+        if not texto:
+            continue
+        item_norm = _normalizar_para_termos(texto)
+        if item_norm in vistos:
+            continue
+        try:
+            ok, preco, _motivo, tipo = avaliar_oferta(texto, preco=item.get("preco"), chat_id=escopo_chat)
+        except Exception:
+            continue
+        if not ok or tipo != "bug":
+            continue
+        link = str(item.get("link") or extrair_primeiro_link(texto) or "").strip()
+        if not link:
+            continue
+        vistos.add(item_norm)
+        origem = str(item.get("origem") or "Portal")
+        achados.append({
+            "texto": texto,
+            "link": link,
+            "preco": preco,
+            "origem": origem,
+            "canal": item.get("canal") or f"Fonte: {origem}",
+            "cupom": item.get("cupom"),
+        })
+        if len(achados) >= 5:
+            break
+    if not achados:
+        _bot_enviar_mensagem(chat_id, "🔍 Varredura concluída: nenhum bug ativo encontrado agora.")
+        return 0
+    enviados = 0
+    for achado in achados:
+        try:
+            alerta = montar_alerta(
+                achado["texto"], achado["link"], achado["preco"], achado["origem"],
+                tipo="bug", cupom=achado.get("cupom"), canal=achado.get("canal"),
+            )
+        except Exception:
+            alerta = (
+                f"⚡ <b>ALERTA DE BUG — URGENTE</b> ⚡\n"
+                f"{html.escape(achado['texto'][:200])}\n"
+                f"{formatar_preco(achado['preco'])}\n{html.escape(achado['link'])}"
+            )
+        if _bot_enviar_mensagem(chat_id, alerta):
+            enviados += 1
+    if enviados == 0:
+        _bot_enviar_mensagem(chat_id, "🔍 Varredura concluída: nenhum bug ativo encontrado agora.")
+    return enviados
+
+
+def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": "➕ <b>Novo Filtro / Alerta</b>\nEscolha o que deseja criar:",
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": "🚫 Adicionar Bloqueio / Faixa de Preço", "callback_data": "novo_filtro_bloqueio"},
+                {"text": "🔔 Monitorar Produto / Só Bug", "callback_data": "novo_filtro_monitorar"},
+            ]]
+        },
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    return _bot_api("sendMessage", payload, timeout=15)
+
+
+def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
+    return _enviar_force_reply(
+        chat_id,
+        "🚫 <b>Novo filtro</b>\nDigite o item e a faixa (ex: <code>tapete ate 10</code>, <code>headset acima 30</code>, <code>cadeira</code> ou <code>liberar perfume</code>).",
+        "Ex: tapete ate 10",
+        {"acao": "novo_filtro"},
+        reply_to_message_id=reply_to_message_id,
+    )
 
 
 def _aplicar_acao_painel(chat_id, escopo_chat, desc, acao):
-    tipo = desc.get("tipo")
-    if tipo == "alerta":
-        alerta_id = desc.get("id")
+    if not isinstance(desc, dict):
+        return False
+    if desc.get("tipo") == "alerta":
+        aid = desc.get("aid") or desc.get("id")
         if acao == "remove":
-            return _remover_alerta_monitorado(alerta_id, chat_id=escopo_chat)
-        _atualizar_alerta_monitorado(alerta_id, chat_id=escopo_chat, ativo=not bool(desc.get("ativo")))
-        return True
-    if tipo == "override":
-        termo = desc.get("termo")
+            return _remover_alerta_painel(chat_id, aid)
+        return False
+    if desc.get("tipo") == "filtro" or desc.get("fid"):
         if acao == "remove":
-            removeu = _remover_termo_dos_filtros(termo, chat_id=escopo_chat)
-            if not removeu:
-                removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
-            if removeu:
-                salvar_filtros_dinamicos()
-            return removeu
-        removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
-        if removeu:
-            salvar_filtros_dinamicos()
-        return removeu
-    if tipo == "categoria":
-        termo = desc.get("termo_override") or desc.get("label")
-        if acao == "remove":
-            return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
-        if desc.get("locked"):
-            return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
-        removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
-        if removeu:
-            salvar_filtros_dinamicos()
-        return removeu
-    if tipo in ("bloqueado_total", "bloqueado_ate"):
-        termo = desc.get("termo")
-        if acao == "remove":
-            removeu = _remover_termo_dos_filtros(termo, chat_id=escopo_chat)
-            if removeu:
-                salvar_filtros_dinamicos()
-            return removeu
-        return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
+            return _remover_filtro_painel(chat_id, desc.get("fid"))
+        if acao == "toggle":
+            ok, _ = _alternar_filtro_painel(chat_id, desc.get("fid"))
+            return ok
     return False
 
 
@@ -5437,72 +5838,56 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
     cmd, args = _extrair_comando_bot(texto)
     if not cmd:
         return None
-    is_slash = bool(texto) and texto[0] == "/"
-    resposta = ""
+    if not _comando_autorizado(chat_id, user_id=user_id):
+        if str(texto or "").strip().startswith("/"):
+            resposta = "⛔ Este chat não está autorizado a usar os comandos do robô."
+            _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+            return resposta
+        return None
     escopo_chat = chat_id if _grupo_convidado_ativo(chat_id) else None
 
-    if cmd in ("ativar_grupo", "desativar_grupo"):
-        if not _usuario_eh_admin(user_id):
-            resposta = "⛔ Apenas o administrador pode usar este comando."
-        elif cmd == "ativar_grupo":
-            if not args:
-                resposta = "❌ Uso: <code>/ativar_grupo &lt;chat_id&gt;</code>"
-            else:
-                resposta = ativar_grupo_telegram(args.split()[0])
+    def enviar(resposta, markup=None, reply_to=None):
+        if resposta is None:
+            return None
+        if markup is not None:
+            _bot_enviar_mensagem(chat_id, resposta, reply_markup=markup, reply_to_message_id=reply_to)
         else:
-            alvo = args.split()[0] if args else (escopo_chat or "")
-            if not alvo:
-                resposta = "❌ Uso: <code>/desativar_grupo &lt;chat_id&gt;</code>"
-            else:
-                resposta = desativar_grupo_telegram(alvo)
-        if resposta:
-            _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+            _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=reply_to)
         return resposta
 
     if cmd == "status":
-        return "🤖 Bot Online! Versão atualizada ativa."
-    elif cmd == "comandos" or cmd == "painel":
+        return enviar("🤖 <b>Bot Online — Versão v5.0-COMPLETA Ativa!</b>", reply_to=message_id)
+    if cmd in ("comandos", "filtros", "lista", "painel"):
         texto_painel, teclado, _ = _montar_painel_comandos(escopo_chat)
-        _bot_enviar_mensagem(chat_id, texto_painel, reply_markup=teclado, reply_to_message_id=message_id)
-        return texto_painel
-    elif cmd == "filtros" or cmd == "lista":
-        resposta = executar_comando_listar_filtros(chat_id=escopo_chat)
-    elif cmd == "monitorando":
-        resposta = executar_comando_monitorando(chat_id=escopo_chat)
-    elif cmd == "cancelar":
-        resposta = executar_comando_cancelar(args, chat_id=escopo_chat)
-    elif cmd == "monitorar":
+        return enviar(texto_painel, markup=teclado, reply_to=message_id)
+    if cmd == "monitorando":
+        return enviar(executar_comando_monitorando(chat_id=escopo_chat), reply_to=message_id)
+    if cmd == "cancelar":
+        return enviar(executar_comando_cancelar(args, chat_id=escopo_chat), reply_to=message_id)
+    if cmd == "monitorar":
         if not args:
             _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
             return ""
         _iniciar_busca_monitoramento(chat_id, args, reply_to_message_id=message_id)
         return ""
-    elif cmd == "bloquear":
-        resposta = executar_comando_bloquear(args, chat_id=escopo_chat)
-    elif cmd == "liberar":
-        resposta = executar_comando_desbloquear(args, liberar_override=True, chat_id=escopo_chat)
-    elif cmd == "desbloquear":
-        resposta = executar_comando_desbloquear(args, liberar_override=False, chat_id=escopo_chat)
-    elif cmd == "ativar_grupo":
-        if not args:
-            resposta = "❌ Uso: <code>/ativar_grupo &lt;chat_id&gt;</code>"
-        else:
-            resposta = ativar_grupo_telegram(args.split()[0])
-    elif cmd == "desativar_grupo":
-        if not args:
-            resposta = "❌ Uso: <code>/desativar_grupo &lt;chat_id&gt;</code>"
-        else:
-            resposta = desativar_grupo_telegram(args.split()[0])
-    elif cmd in ("start", "ajuda", "help"):
-        resposta = AJUDA_COMANDOS
-    else:
-        if is_slash:
-            resposta = "❓ Comando não reconhecido. Use /comandos ou /ajuda."
-        else:
-            resposta = None
-    if resposta:
-        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
-    return resposta
+    if cmd == "bloquear":
+        return enviar(executar_comando_bloquear(args, chat_id=escopo_chat), reply_to=message_id)
+    if cmd == "liberar":
+        return enviar(executar_comando_desbloquear(args, liberar_override=True, chat_id=escopo_chat), reply_to=message_id)
+    if cmd == "desbloquear":
+        return enviar(executar_comando_desbloquear(args, liberar_override=False, chat_id=escopo_chat), reply_to=message_id)
+    if cmd in ("ativar_grupo", "desativar_grupo"):
+        if not _usuario_eh_admin(user_id=user_id, chat_id=chat_id):
+            return enviar("⛔ Apenas o administrador pode usar este comando.", reply_to=message_id)
+        alvo = args.split()[0] if args else str(chat_id)
+        if cmd == "ativar_grupo":
+            return enviar(ativar_grupo_telegram(alvo), reply_to=message_id)
+        return enviar(desativar_grupo_telegram(alvo), reply_to=message_id)
+    if cmd in ("start", "ajuda", "help"):
+        return enviar(AJUDA_COMANDOS, reply_to=message_id)
+    if str(texto or "").strip().startswith("/"):
+        return enviar("❓ Comando não reconhecido. Use /comandos ou /ajuda.", reply_to=message_id)
+    return None
 
 
 def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
@@ -5513,6 +5898,7 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
     if dados.get("acao") == "expirada":
         _bot_enviar_mensagem(chat_id, "⚠️ Sessão expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
         return True
+    escopo = _escopo_chat_id(chat_id)
     if dados.get("acao") == "monitorar_busca":
         _iniciar_busca_monitoramento(chat_id, texto, reply_to_message_id=msg_id)
         return True
@@ -5532,6 +5918,23 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
             MONITOR_SESSOES.pop(token, None)
         _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
         return True
+    if dados.get("acao") == "novo_filtro":
+        resposta = _aplicar_texto_filtro(texto, chat_id=escopo)
+        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=msg_id)
+        _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
+        return True
+    if dados.get("acao") == "edit_filtro":
+        ok, resposta = _editar_filtro_painel_por_fid(chat_id, dados.get("fid"), texto)
+        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=msg_id)
+        if ok:
+            _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
+        return True
+    if dados.get("acao") == "edit_alerta":
+        ok, resposta = _editar_alerta_painel(chat_id, dados.get("alerta_id"), texto)
+        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=msg_id)
+        if ok:
+            _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
+        return True
     return False
 
 
@@ -5548,52 +5951,112 @@ def processar_callback_query(callback):
         if cb_id:
             _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(texto)[:200]}, timeout=10)
 
-    escopo_chat = chat_id if _grupo_convidado_ativo(chat_id) else None
+    if not chat_id:
+        responder("Chat inválido.")
+        return
+    if from_user and not _comando_autorizado(chat_id, user_id=from_user.get("id")):
+        responder("Este grupo não está autorizado.")
+        return
+    escopo = _escopo_chat_id(chat_id)
 
-    if data.startswith("cmd:"):
-        if from_user and not _chat_comandos_autorizado(chat_id):
-            responder("Este grupo não está autorizado.")
-            return
-        partes = data.split(":")
-        if len(partes) != 3 or not chat_id:
-            responder("Ação inválida.")
-            return
-        acao = partes[1]
-        if acao not in ("toggle", "remove"):
-            responder("Ação inválida.")
-            return
-        try:
-            indice = int(partes[2])
-        except (TypeError, ValueError):
-            responder("Ação inválida.")
-            return
-        _, _, descritores = _montar_painel_comandos(escopo_chat)
-        if indice < 0 or indice >= len(descritores):
+    if data.startswith("tog_dyn:"):
+        fid = data.split(":", 1)[1]
+        ok, toast = _alternar_filtro_painel(chat_id, fid)
+        responder(toast if ok else "Painel desatualizado. Use /comandos novamente.")
+        if ok:
+            _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
+        return
+    if data.startswith("del_dyn:"):
+        fid = data.split(":", 1)[1]
+        removeu = _remover_filtro_painel(chat_id, fid)
+        responder("🗑️ Filtro removido." if removeu else "Filtro não encontrado.")
+        if removeu:
+            _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
+        return
+    if data.startswith("edit_dyn:"):
+        fid = data.split(":", 1)[1]
+        item = _buscar_item_painel_por_fid(chat_id, fid)
+        if not item:
             responder("Painel desatualizado. Use /comandos novamente.")
             return
-        aplicou = _aplicar_acao_painel(chat_id, escopo_chat, descritores[indice], acao)
-        novo_texto, novo_teclado, _ = _montar_painel_comandos(escopo_chat)
-        editado = False
-        if message_id:
-            res = _bot_api("editMessageText", {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": novo_texto,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "reply_markup": novo_teclado,
-            }, timeout=15)
-            editado = bool(res)
-        if not editado:
-            _bot_enviar_mensagem(chat_id, novo_texto, reply_markup=novo_teclado)
-        responder("Atualizado." if aplicou else "Nada mudou.")
+        _enviar_force_reply(
+            chat_id,
+            f"✏️ <b>Editar filtro:</b> {html.escape(item['label'])}\n"
+            "Digite <code>ate 15</code>, <code>acima 30</code>, <code>total</code> ou <code>liberar</code>.",
+            "Ex: ate 15",
+            {"acao": "edit_filtro", "fid": fid},
+            reply_to_message_id=message_id,
+        )
+        responder("✏️ Envie o novo valor/faixa na resposta.")
+        return
+    if data.startswith("info_alerta:"):
+        aid = data.split(":", 1)[1]
+        alertas = _montar_itens_alertas_painel(escopo)
+        alerta = next((a for a in alertas if str(a.get("aid")) == str(aid)), None)
+        responder((f"🔔 {alerta['termo']} | Alvo: {alerta['alvo']}" if alerta else "Alerta não encontrado."))
+        return
+    if data.startswith("edit_alerta:"):
+        aid = data.split(":", 1)[1]
+        _enviar_force_reply(
+            chat_id,
+            "✏️ <b>Editar alerta</b>\nDigite o novo preço alvo (ex: <code>250</code>) ou <code>bug</code> para ⚡ Só BUG.",
+            "Ex: 250 ou bug",
+            {"acao": "edit_alerta", "alerta_id": aid},
+            reply_to_message_id=message_id,
+        )
+        responder("✏️ Envie o novo alvo na resposta.")
+        return
+    if data.startswith("del_alerta:"):
+        aid = data.split(":", 1)[1]
+        removeu = _remover_alerta_painel(chat_id, aid)
+        responder("🗑️ Alerta removido." if removeu else "Alerta não encontrado.")
+        if removeu:
+            _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
+        return
+    if data == "pesquisar_bugs_agora":
+        responder("🔍 Buscando bugs agora...")
+        _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo)
+        return
+    if data == "novo_filtro_menu":
+        _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=message_id)
+        responder("➕ Escolha uma opção.")
+        return
+    if data == "novo_filtro_bloqueio":
+        _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=message_id)
+        responder("🚫 Envie o item e a faixa na resposta.")
+        return
+    if data == "novo_filtro_monitorar":
+        _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
+        responder("🔔 Envie o nome do produto na resposta.")
+        return
+    if data == "limpar_todos_filtros":
+        _limpar_filtros_escopo(escopo)
+        _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
+        responder("🗑️ Todos os filtros foram removidos.")
+        return
+
+    if data.startswith("cmd:"):
+        partes = data.split(":")
+        if len(partes) == 3:
+            try:
+                indice = int(partes[2])
+            except (TypeError, ValueError):
+                responder("Ação inválida.")
+                return
+            descritores = _montar_itens_filtros_painel(escopo) + _montar_itens_alertas_painel(escopo)
+            if 0 <= indice < len(descritores):
+                aplicou = _aplicar_acao_painel(chat_id, escopo, descritores[indice], partes[1])
+                responder("Atualizado." if aplicou else "Nada mudou.")
+                _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
+                return
+        responder("Painel desatualizado. Use /comandos novamente.")
         return
 
     if not data.startswith("mon:"):
         responder("Ação desconhecida.")
         return
     partes = data.split(":")
-    if len(partes) < 3 or not chat_id:
+    if len(partes) < 3:
         responder("Ação inválida.")
         return
     acao, token = partes[1], partes[2]
@@ -5653,6 +6116,13 @@ def processar_callback_query(callback):
     _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta))
 
 
+_PAINEL_COMANDOS_CONHECIDOS = {
+    "status", "comandos", "filtros", "lista", "painel", "monitorar",
+    "monitorando", "cancelar", "bloquear", "liberar", "desbloquear",
+    "ativar_grupo", "desativar_grupo", "start", "ajuda", "help",
+}
+
+
 def processar_update_telegram(update):
     if not isinstance(update, dict):
         return
@@ -5669,11 +6139,15 @@ def processar_update_telegram(update):
         return
     reply = msg.get("reply_to_message") or {}
     reply_to_id = reply.get("message_id") if isinstance(reply, dict) else None
-    if not texto.startswith("/"):
-        processar_resposta_pendente(chat_id, reply_to_id, texto, msg)
-        return
     from_user = msg.get("from") or {}
     user_id = from_user.get("id") if isinstance(from_user, dict) else None
+    cmd, _ = _extrair_comando_bot(texto)
+    eh_comando = bool(cmd) and (cmd in _PAINEL_COMANDOS_CONHECIDOS or texto.startswith("/"))
+    if not eh_comando:
+        processar_resposta_pendente(chat_id, reply_to_id, texto, msg)
+        return
+    if not _comando_autorizado(chat_id, user_id=user_id):
+        return
     processar_comando_texto(chat_id, texto, message_id=msg.get("message_id"), user_id=user_id)
 
 

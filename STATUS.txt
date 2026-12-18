@@ -38,3 +38,13 @@ PENDENTE
   - Urgencia: itens reais de alto valor (notebook, smart TV, celular, monitor, placa de video, ar-condicionado, geladeira, lavadora, sofa, air fryer, console etc.) entre R$0 e R$40 viram bug urgente com prioridade de envio nos lotes; /liberar e override. Topo de bug urgente e layout VIP preservados; link Amazon canonicalizado para /dp/ASIN e links de busca/portal/social/encurtador rejeitados.
   - Testes locais: py_compile OK e 133 verificacoes com mocks (90 + 43) com 0 falhas, cobrindo regras, links, layouts, persistencia, backup/restauracao, comandos, callbacks, busca e alertas monitorados.
   - Publicacao: commit 8f49a43 enviado para main; Render respondeu HTTP 200 ("Robo de Notebooks Ativo") apos o push. Conferir nos logs do Render as threads do bot (getUpdates), backup fixado e fontes de monitoramento.
+
+- ATUALIZACAO 2026-12-18 (v5.0-COMPLETA):
+  - Roteamento Telegram corrigido para todos os comandos com/sem barra e com/sem @NomeDoBot; /status responde "🤖 <b>Bot Online — Versão v5.0-COMPLETA Ativa!</b>".
+  - Painel /comandos reconstruido no layout v5.0: filtros dinamicos e alertas com 3 botoes por item (alternar, editar preco/faixa, excluir), travas do sistema reduzidas a ventilador e brinquedos (so bug), acoes rapidas Pesquisar Bugs Agora, Novo Filtro/Alerta e Limpar Todos os Filtros; removidas as 12 travas fixas da lista.
+  - Implementados callbacks tog_dyn, edit_dyn, del_dyn, info_alerta, edit_alerta, del_alerta, pesquisar_bugs_agora, novo_filtro_menu, limpar_todos_filtros, ForceReply para editar termo/valor exato e modo ⚡ Apenas se aparecer BUG no /monitorar.
+  - Trava anti-falso-bug: acessorios/pecas de hardware SSD (dissipador, heatsink, case, adaptador, cabo, suporte, thermal pad, pasta termica, cooler, fan) nao disparam alerta de bug.
+  - Corrigido _limpar_link_para_envio para restaurar https em links Amazon retornados sem esquema por limpar_url_produto.
+  - Validacao: test_v5.py executado com PASS (sintaxe, /status, painel v5.0, 3 botoes/item, toggle, edit_dyn ate 15, /monitorar modo BUG, trava acessorios SSD e API real Telegram sendMessage/editMessageText/deleteMessage); temporarios removidos.
+  - Publicacao: novo commit v5.0-COMPLETA enviado para main (hash diferente de 7b39c8b).
+  - PENDENTE: conferir logs do Render pos-deploy e confirmar endpoint /status no grupo de producao.
