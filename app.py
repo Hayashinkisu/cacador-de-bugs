@@ -1,4 +1,6 @@
 import asyncio
+import collections
+import concurrent.futures
 import contextlib
 import hashlib
 import io
@@ -11,8 +13,9 @@ import socket
 import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -57,6 +60,16 @@ _PALAVRAS_GENERICAS_ASSINATURA = {
 }
 _PRODUTOS_ASYNC_LOCK = None
 TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO = "-5394310388"
+HISTORICO_MENSAGENS_TG = collections.deque(maxlen=2000)
+HISTORICO_TG_LOCK = threading.Lock()
+_BACKUP_LOCK = threading.Lock()
+PENDING_REPLIES = {}
+PENDING_REPLIES_LOCK = threading.Lock()
+PENDING_LAST_CHAT = {}
+MONITOR_SESSOES = {}
+MONITOR_SESSOES_LOCK = threading.Lock()
+CACHE_BUSCAS_MONITORAMENTO = {}
+CACHE_BUSCAS_LOCK = threading.Lock()
 
 
 def chat_id_notebooks_vip():
@@ -237,6 +250,323 @@ def _contem_termo(texto, termos):
         if re.search(padrao, t):
             return True
     return False
+
+
+FILTROS_DINAMICOS_PATH = BASE_DIR / "filtros_dinamicos.json"
+FILTROS_LOCK = threading.RLock()
+_BACKUP_AUTOMATICO_ATIVO = threading.Event()
+_BACKUP_MSG_ID = None
+
+
+def _filtros_dinamicos_vazios():
+    return {
+        "bloqueados_total": [],
+        "bloqueados_ate": [],
+        "bloqueados_acima": [],
+        "desativados_temporarios": {},
+        "liberados_override": [],
+        "alertas_monitorados": [],
+    }
+
+
+def _normalizar_lista_termos(valor):
+    termos = []
+    if isinstance(valor, dict):
+        itens = list(valor.keys())
+    elif isinstance(valor, (list, tuple, set)):
+        itens = list(valor)
+    else:
+        itens = []
+    for item in itens:
+        if isinstance(item, dict):
+            termo = str(item.get("termo") or item.get("item") or "").strip()
+        else:
+            termo = str(item or "").strip()
+        if termo and termo not in termos:
+            termos.append(termo)
+    return termos
+
+
+def _normalizar_lista_limites(valor):
+    itens = []
+    if isinstance(valor, dict):
+        pares = list(valor.items())
+    elif isinstance(valor, (list, tuple)):
+        pares = []
+        for item in valor:
+            if isinstance(item, dict):
+                pares.append((
+                    item.get("termo") or item.get("item") or "",
+                    item.get("valor") if item.get("valor") is not None else item.get("limite"),
+                ))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                pares.append((item[0], item[1]))
+    else:
+        pares = []
+    for termo_bruto, valor_bruto in pares:
+        termo = str(termo_bruto or "").strip()
+        if not termo:
+            continue
+        try:
+            if isinstance(valor_bruto, (int, float)):
+                valor = float(valor_bruto)
+            else:
+                s = str(valor_bruto or "").replace("R$", "").replace(" ", "").strip()
+                if "," in s:
+                    s = s.replace(".", "").replace(",", ".")
+                elif s.count(".") > 1:
+                    s = s.replace(".", "")
+                valor = float(s)
+        except (TypeError, ValueError):
+            continue
+        if valor < 0:
+            continue
+        existente = next((x for x in itens if x["termo"].lower() == termo.lower()), None)
+        if existente:
+            existente["valor"] = valor
+        else:
+            itens.append({"termo": termo, "valor": valor})
+    return itens
+
+
+def _normalizar_desativados(valor):
+    saida = {}
+    if isinstance(valor, dict):
+        for termo, expira in valor.items():
+            t = str(termo or "").strip()
+            try:
+                ts = float(expira)
+            except (TypeError, ValueError):
+                continue
+            if t and ts > 0:
+                saida[t] = ts
+    elif isinstance(valor, (list, tuple)):
+        for item in valor:
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("termo") or item.get("item") or "").strip()
+            try:
+                ts = float(item.get("expira_em") or item.get("expira") or item.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            if t and ts > 0:
+                saida[t] = ts
+    return saida
+
+
+def _normalizar_filtros_dinamicos(dados):
+    base = _filtros_dinamicos_vazios()
+    if not isinstance(dados, dict):
+        return base
+    base["bloqueados_total"] = _normalizar_lista_termos(dados.get("bloqueados_total"))
+    base["bloqueados_ate"] = _normalizar_lista_limites(dados.get("bloqueados_ate"))
+    base["bloqueados_acima"] = _normalizar_lista_limites(dados.get("bloqueados_acima"))
+    base["desativados_temporarios"] = _normalizar_desativados(dados.get("desativados_temporarios"))
+    base["liberados_override"] = _normalizar_lista_termos(dados.get("liberados_override"))
+    alertas = dados.get("alertas_monitorados")
+    if isinstance(alertas, list):
+        base["alertas_monitorados"] = [dict(a) for a in alertas if isinstance(a, dict)]
+    elif isinstance(alertas, dict):
+        base["alertas_monitorados"] = [dict(a, id=k) for k, a in alertas.items() if isinstance(a, dict)]
+    return base
+
+
+def _carregar_filtros_dinamicos():
+    try:
+        if FILTROS_DINAMICOS_PATH.exists():
+            bruto = json.loads(FILTROS_DINAMICOS_PATH.read_text(encoding="utf-8") or "{}")
+            return _normalizar_filtros_dinamicos(bruto)
+    except Exception as e:
+        log.warning("Falha ao ler filtros_dinamicos.json: %s", e)
+    return _filtros_dinamicos_vazios()
+
+
+FILTROS_DINAMICOS = _carregar_filtros_dinamicos()
+
+
+def carregar_filtros_dinamicos():
+    with FILTROS_LOCK:
+        return json.loads(json.dumps(FILTROS_DINAMICOS, ensure_ascii=False))
+
+
+def _gravar_filtros_dinamicos_arquivo():
+    with FILTROS_LOCK:
+        dados = json.dumps(FILTROS_DINAMICOS, ensure_ascii=False, indent=2)
+    tmp = FILTROS_DINAMICOS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(dados, encoding="utf-8")
+    os.replace(tmp, FILTROS_DINAMICOS_PATH)
+
+
+def salvar_filtros_dinamicos():
+    try:
+        with FILTROS_LOCK:
+            _gravar_filtros_dinamicos_arquivo()
+    except Exception as e:
+        log.warning("Falha ao salvar filtros_dinamicos.json: %s", e)
+    if _BACKUP_AUTOMATICO_ATIVO.is_set():
+        threading.Thread(target=_backup_filtros_fixado, name="backup-filtros", daemon=True).start()
+
+
+def _margem_liberacao_dinamica(valor):
+    try:
+        v = float(valor)
+    except (TypeError, ValueError):
+        return 0.0
+    if v <= 0:
+        return 0.0
+    return max(v * 0.10, 1.0)
+
+
+def _limite_liberacao_dinamica(valor):
+    try:
+        v = float(valor)
+    except (TypeError, ValueError):
+        return 0.0
+    return v + _margem_liberacao_dinamica(v)
+
+
+def _filtro_em_override(texto):
+    with FILTROS_LOCK:
+        overrides = list(FILTROS_DINAMICOS.get("liberados_override") or [])
+    for termo in overrides:
+        if _contem_termo(texto, [termo]):
+            return True
+    return False
+
+
+def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None):
+    if not texto:
+        return False, None
+    with FILTROS_LOCK:
+        total = list(FILTROS_DINAMICOS.get("bloqueados_total") or [])
+        ate = list(FILTROS_DINAMICOS.get("bloqueados_ate") or [])
+        acima = list(FILTROS_DINAMICOS.get("bloqueados_acima") or [])
+        desativados = dict(FILTROS_DINAMICOS.get("desativados_temporarios") or {})
+        overrides = list(FILTROS_DINAMICOS.get("liberados_override") or [])
+    if any(_contem_termo(texto, [termo]) for termo in overrides):
+        return False, None
+    if tem_sinal_bug_explicito(texto):
+        return False, None
+    agora = time.time()
+    for termo, expira in desativados.items():
+        try:
+            if float(expira) > agora and _contem_termo(texto, [termo]):
+                return True, "desativado_temporario"
+        except (TypeError, ValueError):
+            continue
+    for termo in total:
+        if _contem_termo(texto, [termo]):
+            return True, "bloqueado_total"
+    for entrada in list(ate) + list(acima):
+        termo = entrada.get("termo") if isinstance(entrada, dict) else ""
+        if not termo or not _contem_termo(texto, [termo]):
+            continue
+        limite = _limite_liberacao_dinamica(entrada.get("valor"))
+        if preco is None or float(preco) > limite + 1e-9:
+            return True, "bloqueado_ate_atingir_valor"
+    return False, None
+
+
+def _remover_termo_dos_filtros(termo):
+    alvo = _normalizar_para_termos(termo)
+    if not alvo:
+        return False
+    removeu = False
+    with FILTROS_LOCK:
+        def mesmo(valor):
+            return _normalizar_para_termos(valor) == alvo
+
+        total = FILTROS_DINAMICOS.get("bloqueados_total") or []
+        nova = [t for t in total if not mesmo(t)]
+        if len(nova) != len(total):
+            FILTROS_DINAMICOS["bloqueados_total"] = nova
+            removeu = True
+        for chave in ("bloqueados_ate", "bloqueados_acima"):
+            lista = FILTROS_DINAMICOS.get(chave) or []
+            nova = [e for e in lista if not (isinstance(e, dict) and mesmo(e.get("termo")))]
+            if len(nova) != len(lista):
+                FILTROS_DINAMICOS[chave] = nova
+                removeu = True
+        desativados = FILTROS_DINAMICOS.get("desativados_temporarios") or {}
+        for t in list(desativados.keys()):
+            if mesmo(t):
+                desativados.pop(t, None)
+                removeu = True
+        overrides = FILTROS_DINAMICOS.get("liberados_override") or []
+        nova_override = [t for t in overrides if not mesmo(t)]
+        if len(nova_override) != len(overrides):
+            FILTROS_DINAMICOS["liberados_override"] = nova_override
+            removeu = True
+    return removeu
+
+
+def _adicionar_bloqueio_dinamico(termo, valor=None):
+    termo = str(termo or "").strip()
+    if not termo:
+        return False
+    _remover_termo_dos_filtros(termo)
+    with FILTROS_LOCK:
+        override = FILTROS_DINAMICOS.get("liberados_override") or []
+        FILTROS_DINAMICOS["liberados_override"] = [t for t in override if _normalizar_para_termos(t) != _normalizar_para_termos(termo)]
+        if valor is None:
+            FILTROS_DINAMICOS.setdefault("bloqueados_total", []).append(termo)
+        else:
+            valor = round(float(valor), 2)
+            entrada = {"termo": termo, "valor": valor}
+            FILTROS_DINAMICOS.setdefault("bloqueados_ate", []).append(dict(entrada))
+            FILTROS_DINAMICOS.setdefault("bloqueados_acima", []).append(dict(entrada))
+    salvar_filtros_dinamicos()
+    return True
+
+
+def _adicionar_liberacao_override(termo):
+    termo = str(termo or "").strip()
+    if not termo:
+        return False
+    _remover_termo_dos_filtros(termo)
+    with FILTROS_LOCK:
+        override = FILTROS_DINAMICOS.get("liberados_override") or []
+        if not any(_normalizar_para_termos(t) == _normalizar_para_termos(termo) for t in override):
+            override.append(termo)
+        FILTROS_DINAMICOS["liberados_override"] = override
+    salvar_filtros_dinamicos()
+    return True
+
+
+def _adicionar_alerta_monitorado(alerta):
+    if not isinstance(alerta, dict):
+        return None
+    item = dict(alerta)
+    item.setdefault("id", uuid.uuid4().hex[:10])
+    item.setdefault("criado_em", time.time())
+    item.setdefault("ativo", True)
+    item.setdefault("ultimo_alerta_ts", 0.0)
+    item.setdefault("ultimo_preco_alertado", None)
+    with FILTROS_LOCK:
+        alertas = FILTROS_DINAMICOS.setdefault("alertas_monitorados", [])
+        alertas.append(item)
+    salvar_filtros_dinamicos()
+    return item
+
+
+def _remover_alerta_monitorado(alerta_id):
+    with FILTROS_LOCK:
+        alertas = FILTROS_DINAMICOS.get("alertas_monitorados") or []
+        nova = [a for a in alertas if str(a.get("id")) != str(alerta_id)]
+        removeu = len(nova) != len(alertas)
+        FILTROS_DINAMICOS["alertas_monitorados"] = nova
+    if removeu:
+        salvar_filtros_dinamicos()
+    return removeu
+
+
+def _atualizar_alerta_monitorado(alerta_id, **campos):
+    with FILTROS_LOCK:
+        for alerta in FILTROS_DINAMICOS.get("alertas_monitorados") or []:
+            if str(alerta.get("id")) == str(alerta_id):
+                alerta.update(campos)
+                break
+    salvar_filtros_dinamicos()
 
 
 def _remover_ruido_preco(texto):
@@ -523,6 +853,19 @@ TERMOS_CAFETEIRA_BLOQUEIO = [
 TERMOS_LIVRO_BLOQUEIO = [
     "livro", "livros", "hq", "manga", "edicao de", "capa dura",
 ]
+TERMOS_BRINQUEDOS_BLOQUEIO = [
+    "brinquedo", "brinquedos", "lego", "boneco", "boneca", "carrinho", "hot wheels",
+    "pelucia", "quebra cabeca", "funko", "barbie", "nerf", "jogo de tabuleiro",
+]
+TERMOS_VENTOINHA_FAN = [
+    "ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers",
+]
+TERMOS_VENTILADOR_BLOQUEIO = [
+    "ventilador", "ventiladores",
+]
+TERMOS_HEADSET_BLOQUEIO = [
+    "headset", "headsets",
+]
 TERMOS_COMIDA_LIXO_LIMPEZA = [
     "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "alimento",
     "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante",
@@ -548,6 +891,65 @@ def _em_contexto_notebook(texto):
     ])
 
 
+def _eh_brinde_livro_notebook(texto):
+    if not _em_contexto_notebook(texto):
+        return False
+    if _contem_termo(texto, ["ubook", "livro digital", "livros digitais"]):
+        return True
+    if _contem_termo(texto, ["livro", "livros"]):
+        return _contem_termo(texto, ["brinde", "gratis", "bonus", "acompanha", "incluso"])
+    return False
+
+
+def _eh_base_refrigerada_notebook(texto):
+    if not _em_contexto_notebook(texto):
+        return False
+    if _contem_termo(texto, [
+        "base refrigerada", "base de refrigeracao", "base cooler", "base com cooler",
+        "cooler para notebook", "cooler notebook", "suporte cooler", "suporte com cooler",
+        "suporte refrigerado", "almofada refrigerada", "base para notebook com cooler",
+        "base refrigerada para notebook", "suporte para notebook com cooler",
+    ]):
+        return True
+    if _contem_termo(texto, [
+        "base", "bases", "suporte", "suportes", "almofada", "almofadas", "mesa", "mesas",
+    ]) and _contem_termo(texto, [
+        "cooler", "coolers", "ventoinha", "ventoinhas", "fan", "fans",
+        "refrigerado", "refrigerada", "refrigeracao",
+    ]):
+        return True
+    return False
+
+
+def _eh_acessorio_headset(texto):
+    return eh_acessorio_ou_peca(texto)
+
+
+def _ventoinha_fan_produto_principal(texto):
+    t = _normalizar_para_termos(texto)
+    if not t:
+        return True
+    for prefixo in (
+        "cooler", "coolers", "ventoinha", "ventoinhas", "fan", "fans",
+        "base", "bases", "suporte", "suportes", "almofada", "almofadas",
+        "kit", "kit de",
+    ):
+        if t == prefixo or t.startswith(prefixo + " "):
+            return True
+    produtos_principais = [
+        "notebook", "notebooks", "laptop", "laptops", "macbook", "ideapad", "loq",
+        "thinkpad", "vivobook", "inspiron", "aspire", "zenbook", "legion", "galaxy book",
+        "placa de video", "gpu", "rtx", "radeon", "processador", "cpu", "core i5",
+        "core i7", "core i9", "ryzen", "computador", "pc gamer", "desktop",
+        "console", "playstation", "ps5", "xbox", "nintendo switch",
+        "monitor", "smart tv", "televisao", "televisor", "tablet", "ipad", "celular",
+        "smartphone", "iphone", "galaxy", "geladeira", "refrigerador", "lavadora",
+        "maquina de lavar", "ar condicionado", "micro-ondas", "microondas", "fogao",
+        "cooktop", "cafeteira", "guarda roupa", "sofa", "cama box", "colchao",
+    ]
+    return not _contem_termo(texto, produtos_principais)
+
+
 def categoria_produto_bloqueado(texto):
     """Retorna (categoria, limite_max_bug) para categorias restritas, ou None.
 
@@ -558,11 +960,23 @@ def categoria_produto_bloqueado(texto):
         return None
     if _contem_termo(texto, TERMOS_CAFETEIRA_BLOQUEIO):
         return "cafeteira", 10.0
-    if _contem_termo(texto, TERMOS_LIVRO_BLOQUEIO):
+    if _contem_termo(texto, TERMOS_LIVRO_BLOQUEIO) and not _eh_brinde_livro_notebook(texto):
         return "livro", 1.99
     if _contem_termo(texto, ["box"]):
         if not _contem_termo(texto, ["tv box", "android box", "smart box", "set top box", "caixa de som"]):
             return "livro", 1.99
+    if _contem_termo(texto, TERMOS_BRINQUEDOS_BLOQUEIO):
+        return "brinquedo", 1.50
+    if _eh_base_refrigerada_notebook(texto):
+        return "ventoinha_fan", 5.0
+    if _contem_termo(texto, TERMOS_VENTOINHA_FAN) and _ventoinha_fan_produto_principal(texto):
+        return "ventoinha_fan", 5.0
+    if _contem_termo(texto, TERMOS_VENTILADOR_BLOQUEIO):
+        return "ventilador", 25.0
+    if _contem_termo(texto, TERMOS_HEADSET_BLOQUEIO):
+        if _eh_acessorio_headset(texto):
+            return "headset_acessorio", -1.0
+        return "headset", 30.0
     if _contem_termo(texto, TERMOS_COMIDA_LIXO_LIMPEZA):
         return "comida_lixo_limpeza", 1.50
     if _contem_termo(texto, TERMOS_PECAS_AUTOMOTIVAS):
@@ -588,9 +1002,15 @@ def _acessorio_mascara_categoria(texto, categoria):
     Ex.: "Suporte para monitor" e "Capa de livro" sao bloqueados, enquanto
     "Monitor com suporte ajustavel" e "Filtro de oleo" continuam validos.
     """
+    if categoria == "ventoinha_fan" and _eh_base_refrigerada_notebook(texto):
+        return False
     ancoras = {
         "cafeteira": TERMOS_CAFETEIRA_BLOQUEIO,
         "livro": TERMOS_LIVRO_BLOQUEIO + ["box"],
+        "brinquedo": TERMOS_BRINQUEDOS_BLOQUEIO,
+        "ventoinha_fan": TERMOS_VENTOINHA_FAN + ["base refrigerada", "base de refrigeracao", "suporte cooler"],
+        "ventilador": TERMOS_VENTILADOR_BLOQUEIO,
+        "headset": TERMOS_HEADSET_BLOQUEIO,
         "comida_lixo_limpeza": TERMOS_COMIDA_LIXO_LIMPEZA,
         "pecas_automotivas": TERMOS_PECAS_AUTOMOTIVAS,
         "pneu": TERMOS_PNEU_BLOQUEIO,
@@ -634,7 +1054,14 @@ def produto_em_nicho(texto):
         return False
     if item_de_jogo_bloqueado(texto):
         return False
-    t = _normalizar_para_termos(texto)
+    texto_nicho = str(texto or "")
+    if _eh_brinde_livro_notebook(texto):
+        texto_nicho = re.sub(
+            r"(?i)\b(?:ubook|livros?\s+digitais?|livros?)\b",
+            " ",
+            texto_nicho,
+        )
+    t = _normalizar_para_termos(texto_nicho)
     t_sem_colisoes = re.sub(r"\bguarda roupas?\b", "guarda movel", t)
     t_sem_colisoes = re.sub(
         r"\b(?:lavadora e secadora|maquina de lavar e secar|maquina de lavar|lava e seca|lavadora|tanquinho)(?:\s+de)?\s+roupas?\b",
@@ -653,7 +1080,7 @@ def produto_em_nicho(texto):
         return False
     if eh_notebook_vip(texto):
         return True
-    return contem_palavra_chave_nicho(texto)
+    return contem_palavra_chave_nicho(texto_nicho)
 
 
 CODIGOS_VIP_LOQ = {
@@ -756,9 +1183,11 @@ def tem_item_caro_real(texto):
         return True
     itens = [
         "notebook", "macbook", "monitor", "guarda-roupa", "guarda roupa", "roupeiro",
-        "geladeira", "lavadora", "maquina de lavar", "máquina de lavar", "ar condicionado",
-        "cadeira gamer", "air fryer", "micro-ondas", "microondas",
-        "placa de video", "placa de vídeo", "processador", "tablet", "ipad",
+        "geladeira", "refrigerador", "lavadora", "maquina de lavar", "máquina de lavar",
+        "ar condicionado", "ar-condicionado", "cadeira gamer", "air fryer", "fritadeira eletrica",
+        "micro-ondas", "microondas", "placa de video", "placa de vídeo", "processador",
+        "tablet", "ipad", "sofa", "sofá", "smart tv", "televisao", "televisão", "televisor",
+        "celular", "smartphone",
     ]
     return any(x in t for x in itens)
 
@@ -766,6 +1195,22 @@ def tem_item_caro_real(texto):
 def tem_item_alto_valor(texto):
     # compat: usado em outras checagens
     return tem_item_caro_real(texto)
+
+
+def eh_bug_urgente_alto_valor(texto, preco):
+    if preco is None:
+        return False
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 <= p <= 40.0 and tem_item_caro_real(texto)
+
+
+def prioridade_envio_oferta(texto, tipo, preco):
+    if tipo == "bug":
+        return 0 if eh_bug_urgente_alto_valor(texto, preco) else 1
+    return 2
 
 
 def eh_superfluo(texto):
@@ -1041,16 +1486,37 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None):
     if _contem_termo(nome_limpo, TERMOS_NAO_PRODUTO):
         return False, preco, "nao_produto", None
 
+    override_ativo = _filtro_em_override(nome_limpo) or _filtro_em_override(t)
+    if override_ativo:
+        tipo_override = "bug" if tem_sinal_bug_explicito(t) or eh_bug_urgente_alto_valor(nome_limpo, preco) else None
+        return True, preco, "liberado_override", tipo_override
+
+    bloqueado_din, motivo_din = aplicar_filtros_dinamicos(nome_limpo, preco, preco_antigo)
+    if not bloqueado_din and nome_limpo != t:
+        bloqueado_din, motivo_din = aplicar_filtros_dinamicos(t, preco, preco_antigo)
+    if bloqueado_din:
+        return False, preco, motivo_din or "bloqueado_dinamico", None
+
     categoria_bloqueada = categoria_produto_bloqueado(nome_limpo) or categoria_produto_bloqueado(t)
     if categoria_bloqueada:
         categoria, limite = categoria_bloqueada
         if categoria == "processador_usado":
             return False, preco, "processador_usado", None
+        if categoria == "headset_acessorio":
+            return False, preco, "acessorio_ou_peca", None
         if _acessorio_mascara_categoria(nome_limpo or t, categoria):
             return False, preco, "acessorio_ou_peca", None
         if categoria in {"processador", "monitor", "teclado"}:
             if eh_superfluo(nome_limpo) or eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
                 return False, preco, "acessorio_ou_peca", None
+        if categoria == "ventoinha_fan":
+            if tem_sinal_bug_explicito(t) and preco is not None:
+                return True, preco, "ventoinha_fan_bug_explicito", "bug"
+            if preco is not None and 0.0 <= preco <= limite:
+                return True, preco, "ventoinha_fan_bug_preco", "bug"
+            if _eh_base_refrigerada_notebook(nome_limpo or t) and preco is not None and preco <= 120.0:
+                return True, preco, "ventoinha_base_refrigerada", None
+            return False, preco, "ventoinha_fan_bloqueado", None
         if tem_sinal_bug_explicito(t) and preco is not None:
             return True, preco, f"{categoria}_bug_explicito", "bug"
         if limite >= 0 and preco is not None and 0.0 <= preco <= limite:
@@ -1083,6 +1549,9 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None):
                 return True, preco, "ok_vip", vip_categoria
             return False, preco, "preco_fora", vip_categoria
         return False, None, "sem_preco", vip_categoria
+
+    if eh_bug_urgente_alto_valor(nome_limpo, preco):
+        return True, preco, "bug_urgente_alto_valor", "bug"
 
     # REGRA A - PRECO ABSURDO DENTRO DOS NICHOS: R$ 0,00 a R$ 150,00
     preco_min_bug = max(0.0, float(CONFIG.get("bug_extremo_preco_min", 0)))
@@ -1179,8 +1648,17 @@ def normalizar_link_produto(link):
         from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
         parts = urlsplit(link_limpo)
         host = (parts.netloc or "").lower()
-        if host.startswith("www."):
-            host = host[4:]
+        host_sem_www = host[4:] if host.startswith("www.") else host
+        path = parts.path or "/"
+        if host_sem_www.endswith("amazon.com.br") or host_sem_www == "amazon.com" or host_sem_www.endswith(".amazon.com"):
+            path_amz = re.split(r"/ref=", path, maxsplit=1, flags=re.IGNORECASE)[0]
+            m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:/|$)", path_amz, flags=re.IGNORECASE)
+            if m_asin:
+                return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
+            path = path_amz
+            host = "www.amazon.com.br"
+        else:
+            host = host_sem_www
         q = []
         drop_prefixes = ("utm_",)
         drop_exact = {
@@ -1194,7 +1672,6 @@ def normalizar_link_produto(link):
                 continue
             q.append((k, v))
         query = urlencode(q, doseq=True)
-        path = parts.path or "/"
         if path != "/" and path.endswith("/"):
             path = path[:-1]
         scheme = (parts.scheme or "https").lower()
@@ -1208,6 +1685,7 @@ def url_limpa_dedup(link):
     link = limpar_url_produto(link)
     if not link:
         return ""
+    link = normalizar_link_produto(link) or link
     try:
         base = link.split("#")[0].split("?")[0].strip()
         if not base:
@@ -1592,7 +2070,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
     vip_notebook = eh_notebook_vip(nome)
     link_produto = limpar_url_produto(link)
-    if vip_notebook:
+    if link_produto:
         link_produto = normalizar_link_produto(link_produto) or link_produto
     canal_nome = _nome_canal(canal, origem)
     rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
@@ -1820,17 +2298,31 @@ async def motor_telegram():
                         texto = str(getattr(msg, "caption", "") or "").strip()
                     if not texto:
                         return
-                    ok, preco, motivo, tipo = mensagem_elegivel(texto)
-                    if not ok:
-                        return
                     chat = await event.get_chat()
-                    # excluir destino (evita loop lendo o proprio grupo/canal)
                     chat_id_ev = getattr(chat, "id", None)
                     try:
                         if chat_id_esta_em_destinos(chat_id_ev, destino_ids):
                             return
                     except Exception:
                         pass
+                    try:
+                        username_hist = getattr(chat, "username", None)
+                        titulo_hist = getattr(chat, "title", None) or getattr(chat, "first_name", None)
+                        origem_hist = f"Telegram @{username_hist}" if username_hist else f"Telegram {titulo_hist or 'canal'}"
+                        canal_hist = f"@{username_hist}" if username_hist else (titulo_hist or "canal")
+                        _registrar_historico_telegram({
+                            "texto": texto,
+                            "link": extrair_primeiro_link(texto),
+                            "origem": origem_hist,
+                            "canal": canal_hist,
+                            "msg_id": getattr(msg, "id", None),
+                            "ts": time.time(),
+                        })
+                    except Exception:
+                        pass
+                    ok, preco, motivo, tipo = mensagem_elegivel(texto)
+                    if not ok:
+                        return
                     username = getattr(chat, "username", None)
                     if username:
                         link = f"https://t.me/{username}/{msg.id}"
@@ -2025,6 +2517,8 @@ def _eh_link_produto_direto(url):
             return False
         if any(x in path for x in ("/login", "/cadastro", "/entrar", "/register", "/carrinho", "/cart")):
             return False
+        if any(x in path for x in ("/busca", "/search", "/pesquisa", "/categoria", "/categorias")):
+            return False
         if host.endswith("mercadolivre.com.br") or host == "mercadolivre.com" or host.endswith(".mercadolivre.com"):
             if host.startswith("produto.") and "mlb" in path:
                 return True
@@ -2032,15 +2526,15 @@ def _eh_link_produto_direto(url):
                 return True
             return re.search(r"/mlb-?\d+", path) is not None
         if host.endswith("amazon.com.br") or host == "amazon.com" or host.endswith(".amazon.com"):
-            return any(x in path for x in ("/dp/", "/gp/product/", "/gp/aw/d/"))
+            return re.search(r"/(?:dp|gp/product|gp/aw/d)/[a-z0-9]{10}(?:/|$)", path) is not None
         if host.endswith("shopee.com.br"):
             return bool(path.strip("/"))
         if host.endswith("magazineluiza.com.br"):
             return path.startswith("/p/") or "/produto/" in path or "/p/" in path
         if host.endswith("kabum.com.br"):
             return "/produto/" in path
-        if any(x in path for x in ("/busca", "/search", "/pesquisa", "/categoria", "/categorias")):
-            return False
+        if host.endswith("terabyteshop.com.br"):
+            return "/produto/" in path
         return bool(path.strip("/"))
     except Exception:
         return False
@@ -2496,11 +2990,7 @@ def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=6):
 
 
 def _limpar_link_para_envio(url, origem=""):
-    """Garante que a mensagem final nunca contenha Pelando/Promobit ou /social/.
-
-    Para links de portal, resolve ate a URL direta da loja; se falhar, retorna "".
-    Para links externos, apenas limpa e rejeita intermediarios /social/.
-    """
+    """Retorna somente URL direta de produto em loja; caso contrario, vazio."""
     u = limpar_url_produto(url)
     if not u:
         return ""
@@ -2511,7 +3001,12 @@ def _limpar_link_para_envio(url, origem=""):
         if destino and _eh_link_produto_direto(destino):
             return normalizar_link_produto(destino)
         return ""
-    return normalizar_link_produto(u) or u
+    if _eh_link_redirecionamento_portal(u):
+        return ""
+    limpo = normalizar_link_produto(u)
+    if not limpo or not _eh_link_produto_direto(limpo):
+        return ""
+    return limpo
 
 
 def _extrair_preco_de_texto_portal(texto):
@@ -2553,7 +3048,24 @@ def _coletar_links_portal(soup, base_url, max_items=60):
         if key in vistos:
             continue
         vistos.add(key)
-        itens.append({"texto": texto[:1200], "link": href})
+        foto = None
+        try:
+            img = card.select_one("img") if card else a.select_one("img")
+            if img:
+                for attr in ("src", "data-src", "data-lazy-src", "data-original"):
+                    val = (img.get(attr) or "").strip()
+                    if val and not val.startswith("data:") and not val.endswith(".svg"):
+                        foto = urljoin(base_url, val)
+                        break
+                if not foto:
+                    srcset = (img.get("srcset") or img.get("data-srcset") or "").strip()
+                    if srcset:
+                        primeiro = srcset.split(",")[0].strip().split(" ")[0]
+                        if primeiro and not primeiro.startswith("data:") and not primeiro.endswith(".svg"):
+                            foto = urljoin(base_url, primeiro)
+        except Exception:
+            foto = None
+        itens.append({"texto": texto[:1200], "link": href, "foto": foto})
         if len(itens) >= max_items:
             break
     return itens
@@ -2654,7 +3166,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             ok, preco, motivo, tipo = mensagem_elegivel(texto)
             if not ok:
                 continue
-            prioridade = 0 if tipo == "bug" else 1
+            prioridade = prioridade_envio_oferta(texto, tipo, preco)
             avaliados.append((prioridade, ordem, item, texto, preco, tipo))
         except Exception as e:
             log.debug("Erro avaliando portal: %s", e)
@@ -2968,7 +3480,7 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
             ok, preco, tipo = item_elegivel_ml(item, item.get("fonte_tipo", "notebook"))
             if not ok:
                 continue
-            prioridade = 0 if tipo == "bug" else 1
+            prioridade = prioridade_envio_oferta(str(item.get("title") or ""), tipo, preco)
             avaliados.append((prioridade, ordem, item, preco, tipo))
         except Exception as e:
             log.debug("Erro avaliando item ML: %s", e)
@@ -3119,7 +3631,7 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             ok, preco, motivo, tipo = mensagem_elegivel(texto)
             if not ok:
                 continue
-            prioridade = 0 if tipo == "bug" else 1
+            prioridade = prioridade_envio_oferta(texto, tipo, preco)
             avaliados.append((prioridade, ordem, item, texto, preco, tipo))
         except Exception as e:
             log.debug("Erro avaliando TG web: %s", e)
@@ -3228,6 +3740,1199 @@ def motor_mercadolivre():
         time.sleep(60)
 
 
+# --------------------- PAINEL TELEGRAM (BOT API) + FILTROS DINAMICOS ---------------------
+
+def _token_bot_telegram():
+    return os.getenv("TELEGRAM_TOKEN", "").strip()
+
+
+def _bot_api(metodo, payload=None, files=None, timeout=20):
+    token = _token_bot_telegram()
+    if not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/{metodo}"
+    try:
+        if files:
+            data = {}
+            for k, v in (payload or {}).items():
+                if v is None:
+                    continue
+                if isinstance(v, (dict, list)):
+                    data[k] = json.dumps(v, ensure_ascii=False)
+                elif isinstance(v, bool):
+                    data[k] = "true" if v else "false"
+                else:
+                    data[k] = str(v)
+            r = requests.post(url, data=data, files=files, timeout=timeout)
+        else:
+            r = requests.post(url, json=payload or {}, timeout=timeout)
+        try:
+            corpo = r.json()
+        except Exception:
+            corpo = {}
+        if r.status_code == 200 and isinstance(corpo, dict) and corpo.get("ok"):
+            return corpo.get("result")
+        log.warning("Bot API %s falhou: HTTP %s %s", metodo, r.status_code, str(corpo.get("description") or r.text or "")[:200])
+    except Exception as e:
+        erro = str(e).replace(token, "***") if token else str(e)
+        log.debug("Erro Bot API %s: %s", metodo, erro)
+    return None
+
+
+def _bot_enviar_mensagem(chat_id, texto, reply_markup=None, reply_to_message_id=None, disable_notification=False):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": str(texto or "")[:4096],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    if disable_notification:
+        payload["disable_notification"] = True
+    return _bot_api("sendMessage", payload, timeout=15)
+
+
+def _backup_chat_id():
+    return (
+        os.getenv("TELEGRAM_BACKUP_CHAT_ID", "").strip()
+        or os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        or chat_id_notebooks_vip()
+    )
+
+
+def _backup_filtros_fixado():
+    global _BACKUP_MSG_ID
+    token = _token_bot_telegram()
+    chat_id = _backup_chat_id()
+    if not token or not chat_id:
+        return False
+    with _BACKUP_LOCK:
+        with FILTROS_LOCK:
+            texto_json = json.dumps(FILTROS_DINAMICOS, ensure_ascii=False, separators=(",", ":"))
+        texto = "BACKUP_FILTROS_DINAMICOS\n" + texto_json
+        if len(texto) > 4096:
+            log.warning("Backup de filtros excede 4096 caracteres (%d); envio ignorado.", len(texto))
+            return False
+        res = None
+        if _BACKUP_MSG_ID:
+            res = _bot_api(
+                "editMessageText",
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": int(_BACKUP_MSG_ID),
+                    "text": texto,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+        if not res:
+            anterior = _BACKUP_MSG_ID
+            res = _bot_api(
+                "sendMessage",
+                {
+                    "chat_id": str(chat_id),
+                    "text": texto,
+                    "disable_notification": True,
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            if not isinstance(res, dict) or not res.get("message_id"):
+                return False
+            _BACKUP_MSG_ID = int(res["message_id"])
+            _bot_api(
+                "pinChatMessage",
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": int(_BACKUP_MSG_ID),
+                    "disable_notification": True,
+                },
+                timeout=15,
+            )
+            if anterior and int(anterior) != int(_BACKUP_MSG_ID):
+                _bot_api(
+                    "unpinChatMessage",
+                    {"chat_id": str(chat_id), "message_id": int(anterior)},
+                    timeout=15,
+                )
+        return True
+
+
+def _extrair_json_do_backup(texto):
+    if not texto:
+        return None
+    idx = str(texto).find("{")
+    if idx < 0:
+        return None
+    try:
+        dados, _ = json.JSONDecoder().raw_decode(str(texto)[idx:])
+        return dados if isinstance(dados, dict) else None
+    except Exception:
+        return None
+
+
+def _filtros_precisam_restaurar():
+    if not FILTROS_DINAMICOS_PATH.exists():
+        return True
+    try:
+        dados = json.loads(FILTROS_DINAMICOS_PATH.read_text(encoding="utf-8") or "{}")
+        return not isinstance(dados, dict)
+    except Exception:
+        return True
+
+
+def _restaurar_filtros_do_backup():
+    global _BACKUP_MSG_ID
+    token = _token_bot_telegram()
+    chat_id = _backup_chat_id()
+    if not token or not chat_id:
+        return False
+    res = _bot_api("getChat", {"chat_id": str(chat_id)}, timeout=15)
+    if not isinstance(res, dict):
+        return False
+    pinned = res.get("pinned_message")
+    if not isinstance(pinned, dict):
+        return False
+    dados = _extrair_json_do_backup(pinned.get("text") or pinned.get("caption") or "")
+    chaves_validas = {
+        "bloqueados_total", "bloqueados_ate", "bloqueados_acima",
+        "desativados_temporarios", "liberados_override", "alertas_monitorados",
+    }
+    if not isinstance(dados, dict) or not (set(dados.keys()) & chaves_validas):
+        return False
+    with FILTROS_LOCK:
+        FILTROS_DINAMICOS.clear()
+        FILTROS_DINAMICOS.update(_normalizar_filtros_dinamicos(dados))
+    try:
+        _gravar_filtros_dinamicos_arquivo()
+    except Exception as e:
+        log.warning("Falha ao gravar filtros restaurados: %s", e)
+    _BACKUP_MSG_ID = int(pinned.get("message_id") or 0) or None
+    log.info("Filtros dinamicos restaurados do backup fixado no Telegram.")
+    return True
+
+
+def _registrar_historico_telegram(item):
+    if not isinstance(item, dict) or not item.get("texto"):
+        return
+    with HISTORICO_TG_LOCK:
+        HISTORICO_MENSAGENS_TG.append(dict(item, ts=float(item.get("ts") or time.time())))
+
+
+def _parse_valor_monitorado(valor):
+    if valor is None:
+        return None
+    s = str(valor).strip()
+    s = re.sub(r"(?i)r\$", "", s)
+    s = s.replace(" ", "").strip(".,;:")
+    m = re.search(r"-?\d[\d.,]*", s)
+    if not m:
+        return None
+    s = m.group(0)
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif s.count(".") > 1:
+        s = s.replace(".", "")
+    elif s.count(".") == 1:
+        inteiro, dec = s.split(".")
+        if len(dec) == 3 and 1 <= len(inteiro) <= 3:
+            s = inteiro + dec
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    if v < 0:
+        return None
+    return round(v, 2)
+
+
+def _tokens_termo_monitoramento(termo):
+    ignorar = {
+        "a", "o", "as", "os", "um", "uma", "de", "da", "do", "das", "dos",
+        "e", "ou", "com", "sem", "para", "por", "em", "no", "na", "nos", "nas",
+    }
+    tokens = [t for t in _normalizar_para_termos(termo).split() if len(t) >= 2 and t not in ignorar]
+    return tokens or [t for t in _normalizar_para_termos(termo).split() if t]
+
+
+def _texto_corresponde_termo(texto, termo):
+    t = _normalizar_para_termos(texto)
+    tokens = _tokens_termo_monitoramento(termo)
+    if not t or not tokens:
+        return False
+    for tok in tokens:
+        variantes = {tok}
+        if tok.endswith("s") and len(tok) >= 3:
+            variantes.add(tok[:-1])
+        if tok.endswith("es") and len(tok) > 4:
+            variantes.add(tok[:-2])
+        alternativas = "|".join(re.escape(v) for v in sorted(variantes, key=len, reverse=True))
+        if not re.search(r"(?<![a-z0-9])(?:" + alternativas + r")(?:s|es)?(?![a-z0-9])", t):
+            return False
+    return True
+
+
+def _criar_resultado_monitoramento(titulo, preco, link, foto=None, origem="", texto=""):
+    if preco is None and texto:
+        preco = extrair_preco(texto)
+    if preco is None and eh_oferta_de_graca(texto or titulo or ""):
+        preco = 0.0
+    if preco is None:
+        return None
+    try:
+        preco_num = round(float(preco), 2)
+    except (TypeError, ValueError):
+        return None
+    if preco_num < 0:
+        return None
+    link = str(link or "").strip()
+    if not link:
+        return None
+    if _eh_link_produto_direto(link):
+        link = normalizar_link_produto(link)
+    elif not (_eh_link_redirecionamento_portal(link) or _eh_url_portal(link)):
+        return None
+    nome = limpar_nome_produto(titulo or texto or "") or str(titulo or texto or "").strip()
+    if not nome:
+        return None
+    return {
+        "titulo": nome,
+        "texto": str(texto or titulo or ""),
+        "preco": preco_num,
+        "link": link,
+        "foto": foto if isinstance(foto, str) and foto.startswith(("http://", "https://")) else None,
+        "origem": origem or "Oferta",
+    }
+
+
+def buscar_telegram_historico(termo, limite=12):
+    out = []
+    with HISTORICO_TG_LOCK:
+        registros = list(HISTORICO_MENSAGENS_TG)
+    for reg in reversed(registros):
+        texto = str(reg.get("texto") or "")
+        if not texto or not _texto_corresponde_termo(texto, termo):
+            continue
+        preco = extrair_preco(limpar_texto_para_analise(texto) or texto)
+        if preco is None and eh_oferta_de_graca(texto):
+            preco = 0.0
+        if preco is None:
+            continue
+        link = reg.get("link") or extrair_primeiro_link(texto)
+        if not link:
+            continue
+        res = _criar_resultado_monitoramento(
+            limpar_nome_produto(texto), preco, link, None,
+            origem=str(reg.get("origem") or "Telegram"), texto=texto,
+        )
+        if res:
+            out.append(res)
+        if len(out) >= limite:
+            break
+    return out
+
+
+def _buscar_portal_termo(termo, origem, urls, base_url, limite=12):
+    out = []
+    session = requests.Session()
+    session.headers.update(PORTAL_HEADERS)
+    try:
+        for url in urls:
+            try:
+                r = session.get(url, headers=PORTAL_HEADERS, timeout=10)
+                if r.status_code != 200:
+                    continue
+                soup = BeautifulSoup(r.text, "html.parser")
+                for item in _coletar_links_portal(soup, base_url, max_items=30):
+                    texto = item.get("texto") or ""
+                    if not _texto_corresponde_termo(texto, termo):
+                        continue
+                    preco = extrair_preco(texto)
+                    if preco is None:
+                        continue
+                    link = extrair_primeiro_link(texto) or item.get("link") or ""
+                    res = _criar_resultado_monitoramento(
+                        limpar_nome_produto(texto), preco, link,
+                        item.get("foto"), origem=origem, texto=texto,
+                    )
+                    if res:
+                        out.append(res)
+                    if len(out) >= limite:
+                        return out
+            except Exception as e:
+                log.debug("Busca monitor %s falhou em %s: %s", origem, url, e)
+                continue
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+    return out
+
+
+def buscar_pelando_termo(termo):
+    return _buscar_portal_termo(
+        termo,
+        "Pelando",
+        [f"https://www.pelando.com.br/busca/{quote(termo)}"],
+        "https://www.pelando.com.br",
+    )
+
+
+def buscar_promobit_termo(termo):
+    q = quote(termo)
+    return _buscar_portal_termo(
+        termo,
+        "Promobit",
+        [f"https://www.promobit.com.br/busca/?q={q}", f"https://www.promobit.com.br/busca/{q}/"],
+        "https://www.promobit.com.br",
+    )
+
+
+def buscar_mercado_livre_termo(termo):
+    out = []
+    try:
+        r = requests.get(
+            "https://api.mercadolibre.com/sites/MLB/search",
+            headers=ML_API_HEADERS,
+            params={"q": termo, "condition": "new", "sort": "price_asc", "limit": 20},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            dados = r.json() if r.content else {}
+            for item in (dados.get("results") or [])[:20]:
+                titulo = str(item.get("title") or "")
+                if not titulo or not _texto_corresponde_termo(titulo, termo):
+                    continue
+                preco = item.get("price")
+                link = str(item.get("permalink") or "")
+                foto = str(item.get("thumbnail") or "").replace("http://", "https://")
+                res = _criar_resultado_monitoramento(titulo, preco, link, foto, origem="Mercado Livre", texto=titulo)
+                if res:
+                    out.append(res)
+    except Exception as e:
+        log.debug("Busca ML API monitor falhou: %s", e)
+    if out:
+        return out[:12]
+    try:
+        url = f"https://lista.mercadolivre.com.br/{quote(termo)}_OrderId_PRICE_NoIndex_True"
+        r = requests.get(url, headers=ML_HEADERS, timeout=10)
+        if r.status_code == 200:
+            for item in extrair_itens_ml_html(r.text, url):
+                titulo = str(item.get("title") or "")
+                if not titulo or not _texto_corresponde_termo(titulo, termo):
+                    continue
+                res = _criar_resultado_monitoramento(
+                    titulo, item.get("price"), item.get("permalink"),
+                    item.get("image"), origem="Mercado Livre", texto=titulo,
+                )
+                if res:
+                    out.append(res)
+                if len(out) >= 12:
+                    break
+    except Exception as e:
+        log.debug("Busca ML HTML monitor falhou: %s", e)
+    return out[:12]
+
+
+def buscar_amazon_termo(termo):
+    out = []
+    try:
+        headers = dict(PORTAL_HEADERS)
+        headers["Accept-Language"] = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
+        r = requests.get(f"https://www.amazon.com.br/s?k={quote(termo)}", headers=headers, timeout=10)
+        if r.status_code != 200:
+            return out
+        soup = BeautifulSoup(r.text, "html.parser")
+        for card in soup.select("div[data-asin]"):
+            asin = str(card.get("data-asin") or "").strip()
+            if not asin:
+                continue
+            h2 = card.select_one("h2")
+            img = card.select_one("img.s-image") or card.select_one("img")
+            titulo = h2.get_text(" ", strip=True) if h2 else ""
+            if not titulo and img:
+                titulo = str(img.get("alt") or "").strip()
+            if not titulo or not _texto_corresponde_termo(titulo, termo):
+                continue
+            preco_node = card.select_one(".a-price .a-offscreen") or card.select_one(".a-price")
+            preco = extrair_preco(preco_node.get_text(" ", strip=True)) if preco_node else None
+            if preco is None:
+                continue
+            foto = str(img.get("src") or "") if img else None
+            link = f"https://www.amazon.com.br/dp/{asin.upper()}"
+            res = _criar_resultado_monitoramento(titulo, preco, link, foto, origem="Amazon", texto=titulo)
+            if res:
+                out.append(res)
+            if len(out) >= 12:
+                break
+    except Exception as e:
+        log.debug("Busca Amazon monitor falhou: %s", e)
+    return out
+
+
+def _coletar_loja_por_links(html_texto, base_url, origem, termo, href_pred, limite=12):
+    out = []
+    soup = BeautifulSoup(html_texto or "", "html.parser")
+    vistos = set()
+    for a in soup.select("a[href]"):
+        href = urljoin(base_url, (a.get("href") or "").strip())
+        if not href.startswith(("http://", "https://")):
+            continue
+        if href_pred and not href_pred(href):
+            continue
+        chave = href.split("?")[0].split("#")[0]
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        card = a
+        for _ in range(5):
+            parent = getattr(card, "parent", None)
+            if parent is None or getattr(parent, "name", "") in ("body", "html"):
+                break
+            card = parent
+            txt_p = card.get_text(" ", strip=True)
+            if len(txt_p) >= 40:
+                break
+        texto = card.get_text(" ", strip=True)
+        if len(texto) > 1500:
+            texto = texto[:1500]
+        if not texto or not _texto_corresponde_termo(texto, termo):
+            continue
+        preco = extrair_preco(texto)
+        if preco is None:
+            continue
+        img = card.select_one("img")
+        foto = None
+        if img:
+            for attr in ("src", "data-src", "data-lazy-src", "data-original"):
+                val = str(img.get(attr) or "").strip()
+                if val and not val.startswith("data:") and not val.endswith(".svg"):
+                    foto = urljoin(base_url, val)
+                    break
+        titulo = limpar_nome_produto(texto)
+        res = _criar_resultado_monitoramento(titulo, preco, href, foto, origem=origem, texto=texto)
+        if res:
+            out.append(res)
+        if len(out) >= limite:
+            break
+    return out
+
+
+def buscar_magalu_termo(termo):
+    try:
+        url = f"https://www.magazineluiza.com.br/busca/{quote(termo)}/"
+        r = requests.get(url, headers=PORTAL_HEADERS, timeout=10)
+        if r.status_code != 200:
+            return []
+        return _coletar_loja_por_links(
+            r.text, "https://www.magazineluiza.com.br", "Magazine Luiza", termo,
+            lambda h: "/p/" in urlparse(h).path or "/produto/" in urlparse(h).path,
+        )
+    except Exception as e:
+        log.debug("Busca Magalu monitor falhou: %s", e)
+        return []
+
+
+def buscar_shopee_termo(termo):
+    try:
+        url = f"https://shopee.com.br/search?keyword={quote(termo)}"
+        headers = dict(PORTAL_HEADERS)
+        headers["Referer"] = "https://shopee.com.br/"
+        r = requests.get(url, headers=headers, timeout=10)
+        if r.status_code != 200:
+            return []
+        return _coletar_loja_por_links(
+            r.text, "https://shopee.com.br", "Shopee", termo,
+            lambda h: "/product/" in urlparse(h).path, limite=12,
+        )
+    except Exception as e:
+        log.debug("Busca Shopee monitor falhou: %s", e)
+        return []
+
+
+def _buscar_fontes_monitoramento(termo):
+    fontes = [
+        ("Telegram", lambda: buscar_telegram_historico(termo)),
+        ("Pelando", lambda: buscar_pelando_termo(termo)),
+        ("Promobit", lambda: buscar_promobit_termo(termo)),
+        ("Mercado Livre", lambda: buscar_mercado_livre_termo(termo)),
+        ("Amazon", lambda: buscar_amazon_termo(termo)),
+        ("Magazine Luiza", lambda: buscar_magalu_termo(termo)),
+        ("Shopee", lambda: buscar_shopee_termo(termo)),
+    ]
+    todos = []
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(fontes), thread_name_prefix="mon-busca")
+    futuros = {executor.submit(fn): nome for nome, fn in fontes}
+    try:
+        for fut in concurrent.futures.as_completed(futuros, timeout=18):
+            nome = futuros.get(fut, "fonte")
+            try:
+                itens = fut.result() or []
+                for item in itens:
+                    if isinstance(item, dict):
+                        item.setdefault("origem", nome)
+                        todos.append(item)
+            except Exception as e:
+                log.debug("Fonte monitor %s falhou: %s", nome, e)
+    except concurrent.futures.TimeoutError:
+        log.debug("Busca monitor parcialmente expirada para %s", termo)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return todos
+
+
+def _deduplicar_resultados_monitoramento(itens):
+    uniq = {}
+    for item in itens or []:
+        if not isinstance(item, dict):
+            continue
+        preco = item.get("preco")
+        if preco is None:
+            continue
+        try:
+            preco = float(preco)
+        except (TypeError, ValueError):
+            continue
+        titulo = str(item.get("titulo") or "").strip()
+        link = str(item.get("link") or "").strip()
+        chave = gerar_assinatura_produto(titulo) or url_limpa_dedup(link) or _normalizar_para_termos(titulo)[:100]
+        if not chave:
+            continue
+        atual = uniq.get(chave)
+        if atual is None or preco < float(atual.get("preco") or 0):
+            uniq[chave] = dict(item, preco=round(preco, 2))
+    return sorted(uniq.values(), key=lambda x: (float(x.get("preco") or 0), str(x.get("titulo") or "")))
+
+
+def buscar_ofertas_monitoradas(termo, usar_cache=True):
+    termo = re.sub(r"\s+", " ", str(termo or "")).strip()
+    if not termo:
+        return []
+    chave_cache = _normalizar_para_termos(termo)
+    if usar_cache:
+        with CACHE_BUSCAS_LOCK:
+            cache = CACHE_BUSCAS_MONITORAMENTO.get(chave_cache)
+        if cache and time.time() - float(cache.get("ts") or 0) < 45:
+            return [dict(x) for x in cache.get("itens") or []]
+    brutos = _buscar_fontes_monitoramento(termo)
+    filtrados = []
+    for item in brutos:
+        texto = f"{item.get('titulo') or ''} {item.get('texto') or ''}"
+        if not _texto_corresponde_termo(texto, termo):
+            continue
+        filtrados.append(item)
+    uniq = _deduplicar_resultados_monitoramento(filtrados)
+    with CACHE_BUSCAS_LOCK:
+        CACHE_BUSCAS_MONITORAMENTO[chave_cache] = {"ts": time.time(), "itens": [dict(x) for x in uniq]}
+        if len(CACHE_BUSCAS_MONITORAMENTO) > 100:
+            for k in sorted(CACHE_BUSCAS_MONITORAMENTO, key=lambda x: CACHE_BUSCAS_MONITORAMENTO[x].get("ts", 0))[:20]:
+                CACHE_BUSCAS_MONITORAMENTO.pop(k, None)
+    return uniq
+
+
+def melhor_resultado_monitoramento(resultados):
+    for item in sorted(resultados or [], key=lambda x: (float(x.get("preco") or 0), str(x.get("titulo") or ""))):
+        link = str(item.get("link") or "").strip()
+        if not link:
+            continue
+        link_envio = _limpar_link_para_envio(link, origem=f"Monitoramento {item.get('origem') or ''}".strip())
+        if not link_envio or not _eh_link_produto_direto(link_envio):
+            continue
+        copia = dict(item)
+        copia["link"] = link_envio
+        return copia
+    return None
+
+
+def _caption_card_monitoramento(termo, resultado):
+    nome = limpar_nome_produto(resultado.get("titulo") or "") or str(resultado.get("titulo") or "")
+    preco = float(resultado.get("preco") or 0)
+    origem = str(resultado.get("origem") or "Oferta")
+    link = str(resultado.get("link") or "")
+    return (
+        f"🔎 <b>Monitoramento: {html.escape(termo)}</b>\n\n"
+        f"{html.escape(nome)}\n"
+        f"Menor preço encontrado: <b>{formatar_preco(preco)}</b>\n"
+        f"Fonte: {html.escape(origem)}\n"
+        f"{html.escape(link)}\n\n"
+        "Escolha o gatilho:"
+    )
+
+
+def _teclado_monitoramento(token, preco):
+    preco = float(preco)
+    p5 = round(preco * 0.95, 2)
+    p10 = round(preco * 0.90, 2)
+    return {
+        "inline_keyboard": [
+            [{"text": f"🔔 Alertar no menor preço ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"}],
+            [{"text": f"📉 -5% ({formatar_preco(p5)})", "callback_data": f"mon:menos5:{token}"},
+             {"text": f"📉 -10% ({formatar_preco(p10)})", "callback_data": f"mon:menos10:{token}"}],
+            [{"text": "🎯 Digitar valor exato", "callback_data": f"mon:exato:{token}"}],
+            [{"text": "❌ Cancelar", "callback_data": f"mon:cancelar:{token}"}],
+        ]
+    }
+
+
+def _enviar_card_monitoramento(chat_id, caption, foto, reply_markup):
+    foto_bytes = None
+    if isinstance(foto, (bytes, bytearray)):
+        if _imagem_bytes_valida(bytes(foto)):
+            foto_bytes = bytes(foto)
+    elif foto:
+        foto_bytes = _baixar_foto_fresca(foto)
+    if foto_bytes:
+        mime, ext = _formato_imagem_bytes(foto_bytes) or ("image/jpeg", ".jpg")
+        res = _bot_api(
+            "sendPhoto",
+            {
+                "chat_id": str(chat_id),
+                "caption": caption[:1024],
+                "parse_mode": "HTML",
+                "reply_markup": reply_markup,
+            },
+            files={"photo": (f"foto{ext}", foto_bytes, mime)},
+            timeout=25,
+        )
+        if res:
+            return res
+    return _bot_api(
+        "sendMessage",
+        {
+            "chat_id": str(chat_id),
+            "text": caption[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
+        },
+        timeout=15,
+    )
+
+
+def _criar_sessao_monitoramento(chat_id, termo, resultado):
+    token = uuid.uuid4().hex[:10]
+    sessao = {
+        "token": token,
+        "chat_id": str(chat_id),
+        "termo": termo,
+        "titulo": resultado.get("titulo"),
+        "preco_menor": float(resultado.get("preco") or 0),
+        "link": resultado.get("link"),
+        "foto": resultado.get("foto"),
+        "origem": resultado.get("origem"),
+        "criado_em": time.time(),
+    }
+    with MONITOR_SESSOES_LOCK:
+        MONITOR_SESSOES[token] = sessao
+    return token, sessao
+
+
+def _obter_sessao_monitoramento(token):
+    with MONITOR_SESSOES_LOCK:
+        sessao = MONITOR_SESSOES.get(str(token or ""))
+        if not sessao:
+            return None
+        if time.time() - float(sessao.get("criado_em") or 0) > 3600:
+            MONITOR_SESSOES.pop(str(token), None)
+            return None
+        return dict(sessao)
+
+
+def _iniciar_busca_monitoramento(chat_id, termo, reply_to_message_id=None):
+    termo = re.sub(r"\s+", " ", str(termo or "")).strip()
+    if not termo:
+        return _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: <code>/monitorar RTX 4060</code>", reply_to_message_id=reply_to_message_id)
+    resultados = buscar_ofertas_monitoradas(termo)
+    melhor = melhor_resultado_monitoramento(resultados)
+    if not melhor:
+        return _bot_enviar_mensagem(
+            chat_id,
+            f"❌ Nenhuma oferta encontrada para <b>{html.escape(termo)}</b> nas fontes monitoradas.",
+            reply_to_message_id=reply_to_message_id,
+        )
+    token, sessao = _criar_sessao_monitoramento(chat_id, termo, melhor)
+    caption = _caption_card_monitoramento(termo, melhor)
+    teclado = _teclado_monitoramento(token, sessao["preco_menor"])
+    res = _enviar_card_monitoramento(chat_id, caption, melhor.get("foto"), teclado)
+    if not res:
+        with MONITOR_SESSOES_LOCK:
+            MONITOR_SESSOES.pop(token, None)
+        return None
+    return res
+
+
+def _registrar_pending_resposta(chat_id, message_id, dados):
+    if message_id is None:
+        return
+    chave = (str(chat_id), int(message_id))
+    agora = time.time()
+    with PENDING_REPLIES_LOCK:
+        PENDING_REPLIES[chave] = dict(dados, criado_em=agora)
+        PENDING_LAST_CHAT[str(chat_id)] = {"chave": chave, "criado_em": agora}
+        if len(PENDING_REPLIES) > 500:
+            for k, v in list(PENDING_REPLIES.items()):
+                if agora - float(v.get("criado_em") or 0) > 1800:
+                    PENDING_REPLIES.pop(k, None)
+
+
+def _consumir_pending_resposta(chat_id, reply_to_id):
+    agora = time.time()
+    with PENDING_REPLIES_LOCK:
+        dados = None
+        if reply_to_id is not None:
+            chave = (str(chat_id), int(reply_to_id))
+            dados = PENDING_REPLIES.pop(chave, None)
+            ultimo = PENDING_LAST_CHAT.get(str(chat_id))
+            if ultimo and ultimo.get("chave") == chave:
+                PENDING_LAST_CHAT.pop(str(chat_id), None)
+        if dados is None:
+            ultimo = PENDING_LAST_CHAT.get(str(chat_id))
+            if ultimo and agora - float(ultimo.get("criado_em") or 0) <= 1800:
+                dados = PENDING_REPLIES.pop(ultimo.get("chave"), None)
+                PENDING_LAST_CHAT.pop(str(chat_id), None)
+    if dados is None:
+        return None
+    if agora - float(dados.get("criado_em") or 0) > 1800:
+        return {"acao": "expirada"}
+    return dados
+
+
+def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": "🔎 <b>Qual produto você quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "force_reply": True,
+            "input_field_placeholder": "Nome do produto",
+            "selective": True,
+        },
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    res = _bot_api("sendMessage", payload, timeout=15)
+    if isinstance(res, dict) and res.get("message_id"):
+        _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_busca"})
+    return res
+
+
+def _pedir_valor_exato(chat_id, token, reply_to_message_id=None):
+    payload = {
+        "chat_id": str(chat_id),
+        "text": "🎯 <b>Qual o valor exato?</b>\nDigite somente o valor em reais (ex: 199,90 ou 1500).",
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "force_reply": True,
+            "input_field_placeholder": "Valor em R$",
+            "selective": True,
+        },
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["allow_sending_without_reply"] = True
+    res = _bot_api("sendMessage", payload, timeout=15)
+    if isinstance(res, dict) and res.get("message_id"):
+        _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_valor", "token": token})
+    return res
+
+
+def _texto_confirmacao_monitoramento(alerta):
+    termo = html.escape(str(alerta.get("termo") or ""))
+    alvo = float(alerta.get("preco_alvo") or 0)
+    limite = round(alvo * 1.02, 2) if alvo >= 0 else alvo
+    return (
+        f"✅ <b>Monitoramento ativado!</b>\n\n"
+        f"Produto: <b>{termo}</b>\n"
+        f"Alvo: <b>{formatar_preco(alvo)}</b>\n"
+        f"Avisarei neste chat quando o preço ficar em até <b>{formatar_preco(limite)}</b>."
+    )
+
+
+def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_id=None):
+    alerta = _adicionar_alerta_monitorado({
+        "chat_id": str(chat_id or sessao.get("chat_id") or ""),
+        "termo": sessao.get("termo"),
+        "titulo": sessao.get("titulo"),
+        "tipo": tipo,
+        "preco_alvo": round(float(preco_alvo), 2),
+        "preco_referencia": float(sessao.get("preco_menor") or 0),
+        "link": sessao.get("link"),
+        "foto": sessao.get("foto"),
+        "origem": sessao.get("origem"),
+        "usuario_id": usuario_id,
+        "ativo": True,
+        "ultimo_alerta_ts": 0.0,
+        "ultimo_preco_alertado": None,
+    })
+    return alerta
+
+
+def _extrair_comando_bot(texto):
+    m = re.match(r"^\s*/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", str(texto or ""), flags=re.S)
+    if not m:
+        return None, ""
+    return m.group(1).lower(), (m.group(2) or "").strip()
+
+
+def executar_comando_bloquear(args):
+    bruto = re.sub(r"\s+", " ", str(args or "")).strip()
+    if not bruto:
+        return "❌ Uso: <code>/bloquear &lt;item&gt;</code> ou <code>/bloquear &lt;item&gt; até &lt;valor&gt;</code>"
+    m = re.match(r"(?is)^(.+?)\s+(?:at[eé])\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
+    if m:
+        item = m.group(1).strip(" -:;,")
+        valor = _parse_valor_monitorado(m.group(2))
+        if not item:
+            return "❌ Informe o nome do item antes do valor."
+        if valor is None:
+            return "❌ Valor inválido. Use, por exemplo: <code>/bloquear air fryer ate 100</code>"
+        _adicionar_bloqueio_dinamico(item, valor)
+        limite = _limite_liberacao_dinamica(valor)
+        return (
+            f"🚫 <b>Bloqueado:</b> {html.escape(item)}\n"
+            f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
+            f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
+        )
+    _adicionar_bloqueio_dinamico(bruto)
+    return (
+        f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(bruto)}\n"
+        "Exceto bug explícito."
+    )
+
+
+def executar_comando_desbloquear(args, liberar_override=False):
+    termo = re.sub(r"\s+", " ", str(args or "")).strip()
+    if not termo:
+        return "❌ Uso: <code>/desbloquear &lt;item&gt;</code>"
+    if liberar_override:
+        _adicionar_liberacao_override(termo)
+        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+    removeu = _remover_termo_dos_filtros(termo)
+    if removeu:
+        salvar_filtros_dinamicos()
+        return f"✅ <b>Filtro removido:</b> {html.escape(termo)}"
+    return f"ℹ️ Nenhum bloqueio encontrado para <b>{html.escape(termo)}</b>."
+
+
+def executar_comando_listar_filtros():
+    with FILTROS_LOCK:
+        total = list(FILTROS_DINAMICOS.get("bloqueados_total") or [])
+        ate = [dict(x) for x in (FILTROS_DINAMICOS.get("bloqueados_ate") or [])]
+        override = list(FILTROS_DINAMICOS.get("liberados_override") or [])
+        alertas = [dict(x) for x in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if x.get("ativo", True)]
+    linhas = ["📋 <b>Filtros dinâmicos</b>", ""]
+    linhas.append("🚫 <b>Bloqueados total:</b> " + (", ".join(html.escape(x) for x in total) if total else "nenhum"))
+    if ate:
+        linhas.append("⏳ <b>Bloqueados até atingir valor:</b>")
+        for item in ate:
+            termo = html.escape(str(item.get("termo") or ""))
+            valor = _limite_liberacao_dinamica(item.get("valor"))
+            linhas.append(f"• {termo} — liberar até {formatar_preco(valor)}")
+    else:
+        linhas.append("⏳ <b>Bloqueados até atingir valor:</b> nenhum")
+    linhas.append("✅ <b>Liberados override:</b> " + (", ".join(html.escape(x) for x in override) if override else "nenhum"))
+    linhas.append(f"🔔 <b>Monitoramentos ativos:</b> {len(alertas)}")
+    return "\n".join(linhas)[:4096]
+
+
+def executar_comando_monitorando():
+    with FILTROS_LOCK:
+        alertas = [dict(x) for x in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if x.get("ativo", True)]
+    if not alertas:
+        return "ℹ️ Nenhum monitoramento ativo. Use <code>/monitorar &lt;produto&gt;</code>."
+    linhas = ["🔔 <b>Monitoramentos ativos</b>", ""]
+    for alerta in alertas[:50]:
+        linhas.append(
+            f"• <code>{html.escape(str(alerta.get('id') or ''))}</code> — "
+            f"<b>{html.escape(str(alerta.get('termo') or ''))}</b> — "
+            f"alvo {formatar_preco(float(alerta.get('preco_alvo') or 0))}"
+        )
+    linhas.append("")
+    linhas.append("Para cancelar: <code>/cancelar &lt;id&gt;</code>")
+    return "\n".join(linhas)[:4096]
+
+
+def executar_comando_cancelar(args):
+    alerta_id = str(args or "").strip()
+    if not alerta_id:
+        return "❌ Uso: <code>/cancelar &lt;id&gt;</code>"
+    if _remover_alerta_monitorado(alerta_id):
+        return f"✅ Monitoramento <code>{html.escape(alerta_id)}</code> cancelado."
+    return f"ℹ️ Monitoramento <code>{html.escape(alerta_id)}</code> não encontrado."
+
+
+AJUDA_COMANDOS = (
+    "🤖 <b>Comandos do robô</b>\n\n"
+    "<code>/monitorar &lt;produto&gt;</code> — busca o menor preço e mostra botões de alerta\n"
+    "<code>/monitorar</code> — pergunta o produto (ForceReply)\n"
+    "<code>/bloquear &lt;item&gt;</code> — bloqueia em qualquer preço (exceto bug explícito)\n"
+    "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> — só libera quando chegar perto do valor\n"
+    "<code>/desbloquear &lt;item&gt;</code> — remove bloqueio\n"
+    "<code>/liberar &lt;item&gt;</code> — libera item explicitamente\n"
+    "<code>/lista</code> — mostra filtros e monitoramentos\n"
+    "<code>/monitorando</code> — lista monitoramentos ativos\n"
+    "<code>/cancelar &lt;id&gt;</code> — cancela um monitoramento"
+)
+
+
+def processar_comando_texto(chat_id, texto, message_id=None):
+    cmd, args = _extrair_comando_bot(texto)
+    if not cmd:
+        return None
+    resposta = ""
+    if cmd in ("start", "ajuda", "help"):
+        resposta = AJUDA_COMANDOS
+    elif cmd == "bloquear":
+        resposta = executar_comando_bloquear(args)
+    elif cmd == "desbloquear":
+        resposta = executar_comando_desbloquear(args, liberar_override=False)
+    elif cmd in ("liberar", "desbloquear_override"):
+        resposta = executar_comando_desbloquear(args, liberar_override=True)
+    elif cmd in ("lista", "filtros"):
+        resposta = executar_comando_listar_filtros()
+    elif cmd == "monitorando":
+        resposta = executar_comando_monitorando()
+    elif cmd == "cancelar":
+        resposta = executar_comando_cancelar(args)
+    elif cmd == "monitorar":
+        if not args:
+            _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
+            return ""
+        _iniciar_busca_monitoramento(chat_id, args, reply_to_message_id=message_id)
+        return ""
+    else:
+        resposta = "❓ Comando não reconhecido. Use <code>/ajuda</code>."
+    if resposta:
+        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+    return resposta
+
+
+def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
+    dados = _consumir_pending_resposta(chat_id, reply_to_id)
+    if not dados:
+        return False
+    msg_id = (message or {}).get("message_id")
+    if dados.get("acao") == "expirada":
+        _bot_enviar_mensagem(chat_id, "⚠️ Sessão expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
+        return True
+    if dados.get("acao") == "monitorar_busca":
+        _iniciar_busca_monitoramento(chat_id, texto, reply_to_message_id=msg_id)
+        return True
+    if dados.get("acao") == "monitorar_valor":
+        token = dados.get("token")
+        sessao = _obter_sessao_monitoramento(token)
+        if not sessao:
+            _bot_enviar_mensagem(chat_id, "⚠️ Sessão expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
+            return True
+        valor = _parse_valor_monitorado(texto)
+        if valor is None:
+            _bot_enviar_mensagem(chat_id, "❌ Valor inválido. Digite apenas o número, ex: <code>199,90</code>.", reply_to_message_id=msg_id)
+            _pedir_valor_exato(chat_id, token, reply_to_message_id=msg_id)
+            return True
+        alerta = _adicionar_alerta_de_sessao(sessao, "valor_exato", valor, chat_id=chat_id)
+        with MONITOR_SESSOES_LOCK:
+            MONITOR_SESSOES.pop(token, None)
+        _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
+        return True
+    return False
+
+
+def processar_callback_query(callback):
+    cb_id = callback.get("id")
+    data = str(callback.get("data") or "")
+    msg = callback.get("message") or {}
+    chat = msg.get("chat") or {}
+    from_user = callback.get("from") or {}
+    chat_id = str(chat.get("id") or from_user.get("id") or "")
+    message_id = msg.get("message_id")
+
+    def responder(texto=""):
+        if cb_id:
+            _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(texto)[:200]}, timeout=10)
+
+    if not data.startswith("mon:"):
+        responder("Ação desconhecida.")
+        return
+    partes = data.split(":")
+    if len(partes) < 3 or not chat_id:
+        responder("Ação inválida.")
+        return
+    acao, token = partes[1], partes[2]
+    sessao = _obter_sessao_monitoramento(token)
+    if acao == "cancelar":
+        with MONITOR_SESSOES_LOCK:
+            MONITOR_SESSOES.pop(token, None)
+        responder("Cancelado.")
+        if message_id:
+            _bot_api("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": {"inline_keyboard": []},
+            }, timeout=10)
+        return
+    if not sessao:
+        responder("Sessão expirada. Use /monitorar novamente.")
+        return
+    if acao == "exato":
+        res = _pedir_valor_exato(chat_id, token, reply_to_message_id=message_id)
+        responder("Digite o valor exato." if res else "Não foi possível abrir o campo de valor.")
+        return
+    mapa = {
+        "menor": ("menor_preco", float(sessao.get("preco_menor") or 0)),
+        "menos5": ("menos_5", round(float(sessao.get("preco_menor") or 0) * 0.95, 2)),
+        "menos10": ("menos_10", round(float(sessao.get("preco_menor") or 0) * 0.90, 2)),
+    }
+    if acao not in mapa:
+        responder("Ação inválida.")
+        return
+    tipo, alvo = mapa[acao]
+    alerta = _adicionar_alerta_de_sessao(sessao, tipo, alvo, chat_id=chat_id, usuario_id=from_user.get("id"))
+    with MONITOR_SESSOES_LOCK:
+        MONITOR_SESSOES.pop(token, None)
+    responder(f"✅ Monitoramento ativado: {formatar_preco(alvo)}")
+    if message_id:
+        _bot_api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id,
+            "reply_markup": {"inline_keyboard": []},
+        }, timeout=10)
+    _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta))
+
+
+def processar_update_telegram(update):
+    if not isinstance(update, dict):
+        return
+    if update.get("callback_query"):
+        processar_callback_query(update.get("callback_query") or {})
+        return
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return
+    chat = msg.get("chat") or {}
+    chat_id = str(chat.get("id") or "")
+    texto = str(msg.get("text") or msg.get("caption") or "").strip()
+    if not chat_id or not texto:
+        return
+    reply = msg.get("reply_to_message") or {}
+    reply_to_id = reply.get("message_id") if isinstance(reply, dict) else None
+    if not texto.startswith("/"):
+        processar_resposta_pendente(chat_id, reply_to_id, texto, msg)
+        return
+    processar_comando_texto(chat_id, texto, message_id=msg.get("message_id"))
+
+
+def verificar_alertas_monitorados():
+    with FILTROS_LOCK:
+        alertas = [dict(a) for a in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if a.get("ativo", True)]
+    enviados = 0
+    agora = time.time()
+    cooldown = 6 * 60 * 60
+    for alerta in alertas:
+        try:
+            termo = str(alerta.get("termo") or "").strip()
+            if not termo:
+                continue
+            alvo = float(alerta.get("preco_alvo"))
+            chat_destino = str(alerta.get("chat_id") or "").strip()
+            if not chat_destino:
+                continue
+            resultados = buscar_ofertas_monitoradas(termo)
+            melhor = melhor_resultado_monitoramento(resultados)
+            if not melhor:
+                continue
+            preco = float(melhor.get("preco") or 0)
+            if preco > round(alvo * 1.02, 2) + 1e-9:
+                continue
+            if alerta.get("tipo") == "menor_preco":
+                ref = alerta.get("preco_referencia")
+                if ref is not None and preco >= float(ref) - 0.005:
+                    continue
+            ultimo_ts = float(alerta.get("ultimo_alerta_ts") or 0)
+            ultimo_preco = alerta.get("ultimo_preco_alertado")
+            dentro_cooldown = (agora - ultimo_ts) < cooldown
+            if dentro_cooldown and (ultimo_preco is None or preco >= float(ultimo_preco) - 0.005):
+                continue
+            titulo = str(melhor.get("titulo") or alerta.get("titulo") or termo)
+            link = str(melhor.get("link") or "")
+            if not link or not _eh_link_produto_direto(link):
+                continue
+            ok, _, _, tipo = avaliar_oferta(titulo, preco=preco)
+            tipo_alerta = tipo if ok else None
+            origem = str(melhor.get("origem") or alerta.get("origem") or "Oferta")
+            alerta_msg = montar_alerta(
+                titulo, link, preco, origem, tipo=tipo_alerta,
+                canal=f"Fonte: {origem}", preco_antigo=alerta.get("preco_referencia"),
+            )
+            if enviar_telegram(caption=alerta_msg, origem="Monitoramento", foto=melhor.get("foto"), chat_id=chat_destino):
+                enviados += 1
+                _atualizar_alerta_monitorado(
+                    alerta.get("id"),
+                    ultimo_alerta_ts=agora,
+                    ultimo_preco_alertado=preco,
+                    preco_menor=preco,
+                    ultimo_titulo=titulo,
+                    ultimo_link=link,
+                )
+                log.info("Alerta de monitoramento enviado (%s) para chat %s a R$ %.2f", termo, chat_destino, preco)
+        except Exception as e:
+            log.debug("Erro verificando monitoramento %s: %s", alerta.get("id"), e)
+    return enviados
+
+
+def motor_alertas_monitorados():
+    log.info("Motor de alertas monitorados ATIVO (poll 60s).")
+    time.sleep(10)
+    while True:
+        try:
+            verificar_alertas_monitorados()
+        except Exception as e:
+            log.error("Erro no motor de alertas monitorados: %s", e)
+        time.sleep(60)
+
+
+def motor_comandos_telegram():
+    token = _token_bot_telegram()
+    if not token:
+        log.warning("Motor de comandos Telegram desativado: TELEGRAM_TOKEN vazio.")
+        return
+    if _filtros_precisam_restaurar():
+        try:
+            _restaurar_filtros_do_backup()
+        except Exception as e:
+            log.warning("Falha ao restaurar backup de filtros: %s", e)
+    _BACKUP_AUTOMATICO_ATIVO.set()
+    log.info("Motor de comandos Telegram ATIVO (Bot API getUpdates).")
+    offset = 0
+    while True:
+        try:
+            updates = _bot_api(
+                "getUpdates",
+                {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
+                timeout=35,
+            )
+            if isinstance(updates, list):
+                for update in updates:
+                    if not isinstance(update, dict):
+                        continue
+                    try:
+                        offset = max(offset, int(update.get("update_id") or 0) + 1)
+                    except (TypeError, ValueError):
+                        pass
+                    try:
+                        processar_update_telegram(update)
+                    except Exception as e:
+                        log.error("Erro processando update Telegram: %s", e)
+            else:
+                time.sleep(5)
+        except Exception as e:
+            log.error("Erro no motor de comandos Telegram: %s", e)
+            time.sleep(5)
+
+
 # --------------------- BOOT ---------------------
 
 def iniciar_motores():
@@ -3259,7 +4964,12 @@ def iniciar_motores():
 
     t2 = threading.Thread(target=run_tg, name="motor-telegram", daemon=True)
     t2.start()
-    log.info("Motores iniciados (ML HTML%s + TG MTProto)." % ("" if telethon_ativo else " + TG web"))
+    if os.getenv("TELEGRAM_TOKEN", "").strip():
+        t_bot = threading.Thread(target=motor_comandos_telegram, name="motor-comandos-bot", daemon=True)
+        t_bot.start()
+        t_alertas = threading.Thread(target=motor_alertas_monitorados, name="motor-alertas-monitorados", daemon=True)
+        t_alertas.start()
+    log.info("Motores iniciados (ML HTML%s + TG MTProto + painel)." % ("" if telethon_ativo else " + TG web"))
 
 
 if __name__ == "__main__":
