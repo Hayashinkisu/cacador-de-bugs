@@ -154,7 +154,7 @@ def carregar_config():
             "geladeira", "refrigerador", "lavadora", "maquina de lavar", "lava e seca",
             "ar condicionado", "ar-condicionado", "air fryer", "fritadeira eletrica",
             "micro-ondas", "microondas", "fogao", "cooktop", "aspirador robo",
-            "ventilador", "cafeteira",
+            "ventilador",
             # Casa & Moveis (apenas moveis grandes)
             "guarda-roupa", "guarda roupa", "roupeiro", "sofa", "cama box",
             "colchao", "mesa de jantar", "escrivaninha",
@@ -437,7 +437,7 @@ TERMOS_FORA_NICHO = [
     "brinquedo", "lego", "boneco", "boneca", "carrinho", "hot wheels", "pelucia",
     "quebra cabeca", "funko", "barbie", "nerf", "jogo de tabuleiro",
     "mochila", "bolsa", "mala de viagem",
-    "livro", "caneta", "caderno", "papelaria",
+    "livro", "livros", "hq", "manga", "edicao de", "capa dura", "caneta", "caderno", "papelaria",
     "furadeira", "parafusadeira", "ferramenta", "jardim", "racao", "coleira",
     "detergente", "desinfetante", "papel higienico", "produto de limpeza",
     "violao", "guitarra", "instrumento musical", "bicicleta", "patinete",
@@ -517,6 +517,31 @@ def item_de_jogo_bloqueado(texto):
     return True
 
 
+TERMOS_LIVRO_BLOQUEIO = [
+    "livro", "livros", "hq", "manga", "edicao de", "capa dura",
+]
+TERMOS_CAFETEIRA_BLOQUEIO = ["cafeteira"]
+TERMOS_CAFE_BLOQUEIO = [
+    "cafe", "capsula", "nespresso", "dolce gusto", "tres coracoes",
+]
+
+
+def categoria_produto_bloqueado(texto):
+    """Retorna 'livro', 'cafeteira' ou 'cafe' para itens bloqueados por padrao."""
+    if not texto:
+        return None
+    if _contem_termo(texto, TERMOS_CAFETEIRA_BLOQUEIO):
+        return "cafeteira"
+    if _contem_termo(texto, TERMOS_CAFE_BLOQUEIO):
+        return "cafe"
+    if _contem_termo(texto, TERMOS_LIVRO_BLOQUEIO):
+        return "livro"
+    if _contem_termo(texto, ["box"]):
+        if not _contem_termo(texto, ["tv box", "android box", "smart box", "set top box", "caixa de som"]):
+            return "livro"
+    return None
+
+
 def produto_em_nicho(texto):
     if _contem_termo(texto, TERMOS_NAO_PRODUTO):
         return False
@@ -531,8 +556,6 @@ def produto_em_nicho(texto):
     )
     t_sem_colisoes = re.sub(r"\bprato (?:giratorio|rotativo)\b", " ", t_sem_colisoes)
     t_sem_colisoes = re.sub(r"\bporta (?:copos?|pratos?|talheres?)\b", "porta", t_sem_colisoes)
-    if re.search(r"\bcafeteiras?\b", t_sem_colisoes):
-        t_sem_colisoes = re.sub(r"\bcafes?\b", " ", t_sem_colisoes)
     if _contem_termo(t_sem_colisoes, TERMOS_FORA_NICHO):
         return False
     if eh_console_valido(texto):
@@ -697,6 +720,11 @@ PADROES_CORTE_TITULO = [
     r"\bwhatsapp\b",
     r"\bcopiar\s+link\b",
     r"\bver\s+promo\b",
+    r"\bloja\s+na\s+amazon\b",
+    r"\bcompre\s+aqui\b",
+    r"\bcanal\s+exclusivo\b",
+    r"\blink\s+do\s+produto\b",
+    r"\bpre[cç]o\s+(?:at[eé]|ate)\b",
 ]
 
 
@@ -907,6 +935,15 @@ def mensagem_elegivel(texto):
     desconto_q = 0.0
     if preco_atual_q is not None and preco_antigo_q is not None and preco_antigo_q > 0:
         desconto_q = (preco_antigo_q - preco_atual_q) / preco_antigo_q
+
+    categoria_bloqueada = categoria_produto_bloqueado(nome_limpo) or categoria_produto_bloqueado(t)
+    if categoria_bloqueada:
+        if tem_sinal_bug_explicito(t) and preco is not None:
+            return True, preco, f"{categoria_bloqueada}_bug_explicito", "bug"
+        limite = 10.0 if categoria_bloqueada == "cafeteira" else 1.99
+        if preco is not None and 0 < preco <= limite:
+            return True, preco, f"{categoria_bloqueada}_bug_preco", "bug"
+        return False, preco, f"{categoria_bloqueada}_bloqueado", None
 
     if not produto_em_nicho(nome_limpo):
         if contem_proibida_bug_extremo(nome_limpo):
@@ -1410,13 +1447,31 @@ def _nome_canal(canal=None, origem=""):
 
 def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
+    vip_notebook = eh_notebook_vip(nome)
     link_produto = limpar_url_produto(link)
+    if vip_notebook:
+        link_produto = normalizar_link_produto(link_produto) or link_produto
     canal_nome = _nome_canal(canal, origem)
     rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
 
-    linhas = [html.escape(nome)]
+    linhas = []
+    if vip_notebook:
+        linhas.append("💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>")
+    linhas.append(html.escape(nome))
     linhas.append("")
-    if preco is not None and preco_anterior_produto is not None and preco_anterior_produto > preco:
+    if vip_notebook:
+        preco_ref = None
+        if preco is not None:
+            if preco_anterior_produto is not None and preco_anterior_produto > preco:
+                preco_ref = preco_anterior_produto
+            elif preco_antigo is not None and preco_antigo > preco:
+                preco_ref = preco_antigo
+        if preco is not None and preco_ref is not None and preco_ref > 0:
+            pct = (preco_ref - preco) / preco_ref * 100.0
+            linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_ref)} • -{pct:.0f}% OFF)")
+        else:
+            linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+    elif preco is not None and preco_anterior_produto is not None and preco_anterior_produto > preco:
         linhas.append(f"{formatar_preco(preco)} (baixou de {formatar_preco(preco_anterior_produto)})")
     elif preco is not None and preco_antigo is not None and preco_antigo > preco:
         linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_antigo)})")
@@ -2130,6 +2185,7 @@ def buscar_pelando(max_items=40):
     urls = [
         "https://www.pelando.com.br/recentes",
         "https://www.pelando.com.br/busca/lenovo%20loq",
+        "https://www.pelando.com.br/busca/ideapad%20slim%203",
     ]
     out = []
     for url in urls:
