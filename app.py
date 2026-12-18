@@ -5094,11 +5094,13 @@ def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_
 def _extrair_comando_bot(texto):
     if not texto:
         return None, ""
-    # normaliza: remove espacos, @nome_do_bot e garante barra inicial
+    # normaliza: remove espacos, @nome_do_bot e barra inicial
     primeiro = str(texto).strip().split()[0] if str(texto).strip() else ""
     cmd = "/" + primeiro.split("@")[0].lstrip("/").lower()
     resto = str(texto)[len(primeiro):].strip() if len(str(texto)) > len(primeiro) else ""
-    return cmd, resto
+    # remove barra inicial para aceitar tanto /comando quanto comandos
+    cmd_sem_barra = cmd.lstrip("/")
+    return cmd_sem_barra, resto
 
 
 def executar_comando_bloquear(args, chat_id=None):
@@ -5435,6 +5437,7 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
     cmd, args = _extrair_comando_bot(texto)
     if not cmd:
         return None
+    is_slash = bool(texto) and texto[0] == "/"
     resposta = ""
     escopo_chat = chat_id if _grupo_convidado_ativo(chat_id) else None
 
@@ -5456,44 +5459,47 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
             _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
         return resposta
 
-    if cmd == "/status":
+    if cmd == "status":
         return "🤖 Bot Online! Versão atualizada ativa."
-    elif cmd == "/comandos" or cmd == "/painel":
+    elif cmd == "comandos" or cmd == "painel":
         texto_painel, teclado, _ = _montar_painel_comandos(escopo_chat)
         _bot_enviar_mensagem(chat_id, texto_painel, reply_markup=teclado, reply_to_message_id=message_id)
         return texto_painel
-    elif cmd == "/filtros" or cmd == "/lista":
+    elif cmd == "filtros" or cmd == "lista":
         resposta = executar_comando_listar_filtros(chat_id=escopo_chat)
-    elif cmd == "/monitorando":
+    elif cmd == "monitorando":
         resposta = executar_comando_monitorando(chat_id=escopo_chat)
-    elif cmd == "/cancelar":
+    elif cmd == "cancelar":
         resposta = executar_comando_cancelar(args, chat_id=escopo_chat)
-    elif cmd == "/monitorar":
+    elif cmd == "monitorar":
         if not args:
             _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
             return ""
         _iniciar_busca_monitoramento(chat_id, args, reply_to_message_id=message_id)
         return ""
-    elif cmd == "/bloquear":
+    elif cmd == "bloquear":
         resposta = executar_comando_bloquear(args, chat_id=escopo_chat)
-    elif cmd == "/liberar":
+    elif cmd == "liberar":
         resposta = executar_comando_desbloquear(args, liberar_override=True, chat_id=escopo_chat)
-    elif cmd == "/desbloquear":
+    elif cmd == "desbloquear":
         resposta = executar_comando_desbloquear(args, liberar_override=False, chat_id=escopo_chat)
-    elif cmd == "/ativar_grupo":
+    elif cmd == "ativar_grupo":
         if not args:
             resposta = "❌ Uso: <code>/ativar_grupo &lt;chat_id&gt;</code>"
         else:
             resposta = ativar_grupo_telegram(args.split()[0])
-    elif cmd == "/desativar_grupo":
+    elif cmd == "desativar_grupo":
         if not args:
             resposta = "❌ Uso: <code>/desativar_grupo &lt;chat_id&gt;</code>"
         else:
             resposta = desativar_grupo_telegram(args.split()[0])
-    elif cmd in ("/start", "/ajuda", "/help"):
+    elif cmd in ("start", "ajuda", "help"):
         resposta = AJUDA_COMANDOS
     else:
-        resposta = "❓ Comando não reconhecido. Use /comandos ou /ajuda."
+        if is_slash:
+            resposta = "❓ Comando não reconhecido. Use /comandos ou /ajuda."
+        else:
+            resposta = None
     if resposta:
         _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
     return resposta
