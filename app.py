@@ -5495,8 +5495,28 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
             return ""
         _iniciar_busca_monitoramento(chat_id, args, reply_to_message_id=message_id)
         return ""
+    elif cmd == "status":
+        return "🤖 Bot Online! Versão atualizada ativa."
+    elif cmd == "alertas":
+        # show active alerts (same as monitorando) or could be separate
+        resposta = executar_comando_monitorando(chat_id=escopo_chat)
+    elif cmd == "bloquear":
+        # already handled above, but keep for clarity
+        resposta = executar_comando_bloquear(args, chat_id=escopo_chat)
+    elif cmd == "liberar":
+        resposta = executar_comando_desbloquear(args, liberar_override=True, chat_id=escopo_chat)
+    elif cmd == "ativar_grupo":
+        if not args:
+            resposta = "❌ Uso: <code>/ativar_grupo &lt;chat_id&gt;</code>"
+        else:
+            resposta = ativar_grupo_telegram(args.split()[0])
+    elif cmd == "desativar_grupo":
+        if not args:
+            resposta = "❌ Uso: <code>/desativar_grupo &lt;chat_id&gt;</code>"
+        else:
+            resposta = desativar_grupo_telegram(args.split()[0])
     else:
-        resposta = "❓ Comando não reconhecido. Use <code>/ajuda</code>."
+        resposta = "❓ Comando não reconhecido. Use /comandos ou /ajuda."
     if resposta:
         _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
     return resposta
