@@ -2,7 +2,7 @@ STATUS - cacador-de-bugs
 Atualizado: 2026-12-18
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 45da771 "Extrai link direto da loja e cupom copiavel nas ofertas do Pelando e Promobit" (pushed; Render HTTP 200 OK em 2026-12-17 20:42 GMT apos 90s).
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 8f49a43 "Adiciona painel interativo Telegram, filtros dinamicos e monitoramento de ofertas" (pushed; Render HTTP 200 OK em 2026-12-18 apos o push).
 - Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Auto-deploy GitHub ligado.
 - Motor 1 (Telegram/Telethon): descobre automaticamente TODOS os canais broadcast da conta via get_dialogs() + inclui obrigatoriamente grupo privado Foguetao das Promos e @alertashark_bot. Exclui TELEGRAM_CHAT_ID (destino), grupos comuns de conversa (nao-broadcast) e nomes bloqueados (Gran Noticias, PROMO TECH CHAT). Loga quantidade+nomes conectados. Fallback web t.me/s desativado quando Telethon ativo.
 - Motor 2 (paralelo): asyncio.create_task dentro do motor_telegram roda Pelando (recentes + busca lenovo loq) e Promobit (promocoes) a cada 30s com headers Chrome/pt-BR, try/except isolado, sem derrubar Telethon. Itens passam pelas mesmas funcoes de limpeza/filtragem/dedup/layout; origem exibida como (Fonte: Pelando)/(Fonte: Promobit).
@@ -37,4 +37,4 @@ PENDENTE
   - Regras novas: categorias brinquedos (<=R$1,50), ventoinha/fan/cooler (<=R$5; base refrigerada/suporte cooler notebook ate R$120), ventilador (<=R$25), headset (<=R$30; acessorio bloqueado), comida/lixo/limpeza (<=R$1,50), pecas automotivas (<=R$3), pneus (<=R$45), processador novo (<=R$80, usado bloqueado), monitor (<=R$150), teclado (<=R$25), cafe/livros/cafeteiras preservados e brinde Ubook em notebook nao bloqueia o notebook.
   - Urgencia: itens reais de alto valor (notebook, smart TV, celular, monitor, placa de video, ar-condicionado, geladeira, lavadora, sofa, air fryer, console etc.) entre R$0 e R$40 viram bug urgente com prioridade de envio nos lotes; /liberar e override. Topo de bug urgente e layout VIP preservados; link Amazon canonicalizado para /dp/ASIN e links de busca/portal/social/encurtador rejeitados.
   - Testes locais: py_compile OK e 133 verificacoes com mocks (90 + 43) com 0 falhas, cobrindo regras, links, layouts, persistencia, backup/restauracao, comandos, callbacks, busca e alertas monitorados.
-  - Publicacao: commit/push para main nesta rodada; conferir logs do Render pos-deploy (threads do bot, getUpdates, backup e fontes de monitoramento).
+  - Publicacao: commit 8f49a43 enviado para main; Render respondeu HTTP 200 ("Robo de Notebooks Ativo") apos o push. Conferir nos logs do Render as threads do bot (getUpdates), backup fixado e fontes de monitoramento.
