@@ -1857,6 +1857,10 @@ def limpar_url_produto(url):
     url = str(url).strip()
     # remove lixo comum final
     url = url.rstrip(".,;)")
+    # para links amazon.com.br/dp/ASIN, mantém apenas o ASIN (remove ? e /ref=...)
+    m = re.search(r"(amazon\.com\.br/dp/[A-Z0-9]+)([?/].*)?$", url, re.IGNORECASE)
+    if m:
+        url = m.group(1)
     return url
 
 
@@ -1873,6 +1877,24 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
     t = texto_limpo if texto_limpo else str(texto)
     nome_limpo = limpar_nome_produto(texto)
     t_norm = normalizar(t)
+    # ---- BLOQUEIO PRIORITARIO FIXO E DINAMICO ----
+    # 1. Headset: bloqueia se preco > 30, salvo override ou bug signal
+    if "headset" in t_norm:
+        preco_h = extrair_preco(t)
+        if preco_h is not None and preco_h > 30.0:
+            if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id):
+                return False, preco_h, "headset_bloqueado_alto", None
+    # 2. Livros, Aquabook, Activities: bloqueia se nao for notebook e preco > 1.99
+    if not eh_notebook_vip(texto) and not contem_palavra_chave_notebook(texto):
+        lower = t_norm.lower()
+        keywords = ["livro", "aquabook", "atividades", "colorir", "historia", "historias",
+                    "infantil", "box", "hq", "manga", "edicao de", "capa dura", "ubook"]
+        if any(pal in lower for pal in keywords):
+            preco_l = extrair_preco(t)
+            if preco_l is not None and preco_l > 1.99:
+                if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id):
+                    return False, preco_l, "livro_bloqueado_alto", None
+    # ------------------------------------------------
     preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
     if preco is None:
         preco = extrair_preco(t)
@@ -2501,6 +2523,11 @@ def _nome_canal(canal=None, origem=""):
 
 
 def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
+    # remove frases indesejadas do título
+    for substr in ["Compre aqui", "Loja na Amazon", "Canal exclusivo", "Link do produto", "Preço ate"]:
+        if substr in texto:
+            idx = texto.index(substr)
+            texto = texto[:idx].strip()
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
     vip_notebook = eh_notebook_vip(nome)
     link_produto = limpar_url_produto(link)
@@ -5065,10 +5092,13 @@ def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_
 
 
 def _extrair_comando_bot(texto):
-    m = re.match(r"^\s*/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", str(texto or ""), flags=re.S)
-    if not m:
+    if not texto:
         return None, ""
-    return m.group(1).lower(), (m.group(2) or "").strip()
+    # aceite /comando e /comando@nome_do_bot
+    first_word = str(texto).split()[0] if str(texto).strip() else ""
+    cmd = first_word.split("@")[0].lower()
+    args = str(texto)[len(first_word):].strip() if len(str(texto)) > len(first_word) else ""
+    return cmd, args
 
 
 def executar_comando_bloquear(args, chat_id=None):
@@ -5426,10 +5456,20 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
             _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
         return resposta
 
+    # Comando /status – responde imediatamente em qualquer grupo
+    if cmd == "status":
+        return "🤖 Bot Online! Versão atualizada ativa."
+    # Bloqueio de comandos para usuários não-admin em grupos não autorizados
     if cmd not in ("start", "ajuda", "help") and user_id is not None and not _chat_comandos_autorizado(chat_id):
-        resposta = "⛔ Este grupo não está autorizado a usar os comandos do robô."
-        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
-        return resposta
+        admin = _admin_user_id()
+        if user_id != admin:
+            # admin pode usar em qualquer grupo, segue para o próximo tratamento
+            pass
+        else:
+            # non-admin block
+            resposta = "⛔ Este grupo não está autorizado a usar os comandos do robô."
+            _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+            return resposta
 
     if cmd in ("start", "ajuda", "help"):
         resposta = AJUDA_COMANDOS
