@@ -1,8 +1,8 @@
 STATUS - cacador-de-bugs
-Atualizado: 2026-12-17
+Atualizado: 2026-12-18
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: e70427a "Deduplica por URL limpa, remove sufixo de minutos do Pelando e bloqueia 100% dos jogos" (pushed; Render HTTP 200 OK em 2026-12-17 20:18 GMT apos 90s).
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 45da771 "Extrai link direto da loja e cupom copiavel nas ofertas do Pelando e Promobit" (pushed; Render HTTP 200 OK em 2026-12-17 20:42 GMT apos 90s).
 - Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Auto-deploy GitHub ligado.
 - Motor 1 (Telegram/Telethon): descobre automaticamente TODOS os canais broadcast da conta via get_dialogs() + inclui obrigatoriamente grupo privado Foguetao das Promos e @alertashark_bot. Exclui TELEGRAM_CHAT_ID (destino), grupos comuns de conversa (nao-broadcast) e nomes bloqueados (Gran Noticias, PROMO TECH CHAT). Loga quantidade+nomes conectados. Fallback web t.me/s desativado quando Telethon ativo.
 - Motor 2 (paralelo): asyncio.create_task dentro do motor_telegram roda Pelando (recentes + busca lenovo loq) e Promobit (promocoes) a cada 30s com headers Chrome/pt-BR, try/except isolado, sem derrubar Telethon. Itens passam pelas mesmas funcoes de limpeza/filtragem/dedup/layout; origem exibida como (Fonte: Pelando)/(Fonte: Promobit).
@@ -17,8 +17,10 @@ FEITO
 - TESTE PRATICO 2026-12-17: portais ao vivo -> Pelando 40 + Promobit 40 = 80 itens; 1 aprovado real (Pelando: Cafeteira 15 Xicaras Elgin Coffee Break 220V R$ 48,60, bug_preco_baixo); bloqueios: 15 jogos, 44 duplicados, 14 fora dos nichos, 6 outros (2 sem_nome, 2 sem_regra, 2 superfluo). Telegram ao vivo -> 34 canais descobertos, lidas 30 mensagens reais (3 canais x 10): 0 aprovadas, 30 bloqueadas, 0 enviadas ao grupo. produtos_enviados.json nao alterado.
 - ATUALIZACAO 2026-12-17 (link direto da loja + cupom em portais): criado resolver_oferta_portal (requests, timeout 6s, preferencia IPv4) chamado apenas para ofertas aprovadas/ineditas em processar_e_enviar_portais. Extrai link direto via href de clickout/redirect e campos storeUrl/offerUrl/redirectUrl/url (inclui __NEXT_DATA__/JSON), segue redirects /ir/, /out/, /go/, /r/ (inclusive dpl.pelando.com.br com JWT) e limpa parametros de rastreio; fallback para URL original do Pelando/Promobit. Extrai cupom de campos coupon/couponCode/cupom e atributos HTML (4-20 alfanumericos, ignora genericos) e exibe "Cupom: <code>CODIGO</code>" abaixo do preco; dedup continua pela URL original do portal + assinatura. Teste real na URL da Cafeteira Elgin: link https://amazon.com.br/dp/B0DB2KSYPY em 2.15s, sem cupom na pagina, sem erros; py_compile OK.
 
+- ATUALIZACAO 2026-12-18 (grupo Notebooks VIP): descoberto chat_id -5394310388 do grupo "Notebooks VIP" via getUpdates; salvo no .env como TELEGRAM_CHAT_ID_NOTEBOOKS=-5394310388 e fallback TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO no app.py. Grupo excluido dos canais monitorados do Telethon (por ID e nome "notebooks vip") e do handler. Regra dedicada: Lenovo LOQ (83KHS00000/00200/00300/00600/83KH0006BR/83KH0012BR ou "lenovo loq") ate R$4.300 ou bug R$1-120; IdeaPad Slim 3 Ryzen 7/Radeon 680M (83MMS00000/00100/83MM0002BO/83MM0004BO ou "ideapad slim 3") ate R$4.000 ou bug R$1-120. Ofertas desses modelos aprovadas vao EXCLUSIVAMENTE para TELEGRAM_CHAT_ID_NOTEBOOKS via enviar_telegram(chat_id=destino) nos 4 pontos de envio (MTProto, Pelando/Promobit, ML, TG web), sem alterar o grupo principal nem o layout. gerar_assinatura_produto preserva Part Numbers 83khs/83kh/83mms/83mm para nao colidir versoes. Testes locais de regras/destino/assinatura + py_compile OK; commit e push feitos.
+
 PENDENTE
 - Confirmar logs do Render pos-deploy (quantidade de canais conectados + motor Pelando/Promobit sem erro) no painel.
-- Deploy automatico confirmado via HTTP em https://cacador-de-bugs.onrender.com (200 OK, "Robo de Notebooks Ativo") em 2026-12-17 apos 90s do push.
+- Deploy automatico confirmado via HTTP em https://cacador-de-bugs.onrender.com (200 OK, "Robo de Notebooks Ativo") em 2026-12-17 apos 90s do push do commit 45da771.
 - Revogar RENDER_API_KEY no painel da Render.
 - Monitorar falsos positivos/latencia em producao.

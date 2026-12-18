@@ -56,6 +56,35 @@ _PALAVRAS_GENERICAS_ASSINATURA = {
     "off", "top", "the", "and", "with",
 }
 _PRODUTOS_ASYNC_LOCK = None
+TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO = "-5394310388"
+
+
+def chat_id_notebooks_vip():
+    return os.getenv("TELEGRAM_CHAT_ID_NOTEBOOKS", "").strip() or TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO
+
+
+def ids_chats_destino_telegram():
+    ids = set()
+    for raw in (os.getenv("TELEGRAM_CHAT_ID", "").strip(), chat_id_notebooks_vip()):
+        if not raw:
+            continue
+        s = raw.lstrip("-")
+        if s.isdigit():
+            n = int(s)
+            ids.add(n)
+            ids.add(-n)
+    return ids
+
+
+def chat_id_esta_em_destinos(chat_id, ids=None):
+    if chat_id is None:
+        return False
+    ids = ids if ids is not None else ids_chats_destino_telegram()
+    try:
+        n = abs(int(str(chat_id).strip()))
+    except (TypeError, ValueError):
+        return False
+    return n in ids or -n in ids
 
 
 def _carregar_alertados():
@@ -512,14 +541,55 @@ def produto_em_nicho(texto):
         return False
     if _contem_termo(texto, TERMOS_PLATAFORMA_CONSOLE):
         return False
+    if eh_notebook_vip(texto):
+        return True
     return contem_palavra_chave_nicho(texto)
+
+
+CODIGOS_VIP_LOQ = {
+    "83khs00000", "83khs00200", "83khs00300", "83khs00600",
+    "83kh0006br", "83kh0012br",
+}
+CODIGOS_VIP_IDEAPAD = {
+    "83mms00000", "83mms00100", "83mm0002bo", "83mm0004bo",
+}
 
 
 def eh_lenovo_loq(texto):
     t = normalizar(texto)
+    tokens = set(_normalizar_para_termos(texto).split())
+    if tokens & CODIGOS_VIP_LOQ:
+        return True
     if "loq" not in t:
         return False
     return any(k in t for k in ["lenovo", "notebook", "rtx", "i5", "i7", "ryzen"])
+
+
+def categoria_notebook_vip(texto):
+    """Retorna 'loq' ou 'ideapad' para modelos exclusivos do grupo Notebooks VIP."""
+    t = _normalizar_para_termos(texto)
+    if not t:
+        return None
+    tokens = set(t.split())
+    if tokens & CODIGOS_VIP_LOQ:
+        return "loq"
+    if tokens & CODIGOS_VIP_IDEAPAD:
+        return "ideapad"
+    if "lenovo loq" in t or ("lenovo" in tokens and "loq" in tokens) or eh_lenovo_loq(texto):
+        return "loq"
+    if "ideapad slim 3" in t:
+        return "ideapad"
+    return None
+
+
+def eh_notebook_vip(texto):
+    return categoria_notebook_vip(texto) is not None
+
+
+def destino_telegram_para(texto):
+    if eh_notebook_vip(texto):
+        return chat_id_notebooks_vip()
+    return os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 
 def tem_sinal_bug_explicito(texto):
@@ -731,7 +801,7 @@ def nome_produto_valido(texto):
     letras = re.sub(r"[^a-z0-9]", "", t)
     # precisa ter nome real (>=8 chars uteis) com conteudo alfabetico suficiente
     # permite nomes curtos se contiverem token de produto conhecido
-    tem_produto = contem_palavra_chave_nicho(nome) or tem_item_caro_real(nome)
+    tem_produto = contem_palavra_chave_nicho(nome) or tem_item_caro_real(nome) or eh_notebook_vip(nome)
     if tem_produto:
         return len(re.sub(r"[^a-z0-9]", "", t)) >= 2
     return len(t) >= 8 and len(re.sub(r"[^a-z]", "", t)) >= 2
@@ -808,7 +878,7 @@ def mensagem_elegivel(texto):
     t_norm = normalizar(t)
     preco = extrair_preco(t)
     loq = eh_lenovo_loq(nome_limpo)
-    notebook_ctx = contem_palavra_chave_notebook(nome_limpo)
+    notebook_ctx = contem_palavra_chave_notebook(nome_limpo) or eh_notebook_vip(nome_limpo)
 
     # BLOQUEIO ABSOLUTO DE JOGOS (sem excecao de preco/desconto)
     if item_de_jogo_bloqueado(nome_limpo) or item_de_jogo_bloqueado(t):
@@ -856,6 +926,18 @@ def mensagem_elegivel(texto):
     # Nao pode ser acessorio/peca (capa, cabo, pelicula, suporte, controle, reparo etc.)
     if eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
         return False, preco, "acessorio_ou_peca", None
+
+    # REGRA EXCLUSIVA - MODELOS DE NOTEBOOK DO GRUPO NOTEBOOKS VIP
+    vip_categoria = categoria_notebook_vip(nome_limpo)
+    if vip_categoria:
+        if preco is not None:
+            if 1.0 <= preco <= 120.0:
+                return True, preco, "bug_vip", vip_categoria
+            maximo_vip = float(CONFIG.get("preco_maximo_loq", 4300)) if vip_categoria == "loq" else float(CONFIG.get("preco_maximo", 4000))
+            if preco <= maximo_vip:
+                return True, preco, "ok_vip", vip_categoria
+            return False, preco, "preco_fora", vip_categoria
+        return False, None, "sem_preco", vip_categoria
 
     # REGRA A - PRECO ABSURDO DENTRO DOS NICHOS: R$ 1,00 a R$ 150,00
     preco_min_bug = max(1.0, float(CONFIG.get("bug_extremo_preco_min", 1)))
@@ -1020,14 +1102,23 @@ def gerar_assinatura_produto(titulo):
     t = re.sub(r"r\$\s*[0-9.,]+", " ", t)
     t = re.sub(r"\b\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]+", " ", t)
     t = re.sub(r"[^a-z0-9]+", " ", t)
-    chaves = []
-    for token in t.split():
+    tokens = t.split()
+    codigos = []
+    for token in tokens:
+        if re.fullmatch(r"83(?:khs?|mms?)[a-z0-9]{3,}", token) and token not in codigos:
+            codigos.append(token)
+    chaves = list(codigos)
+    tecnicos = 0
+    for token in tokens:
+        if token in codigos:
+            continue
         if token in _PALAVRAS_GENERICAS_ASSINATURA:
             continue
         if re.fullmatch(r"\d{1,2}x|x", token):
             continue
         chaves.append(token)
-        if len(chaves) >= 5:
+        tecnicos += 1
+        if tecnicos >= 5:
             break
     return " ".join(chaves)
 
@@ -1205,9 +1296,10 @@ def chave_msg(origem, identificador, texto):
     return hashlib.sha1(base).hexdigest()
 
 
-def enviar_telegram(texto=None, origem="", foto=None, caption=None):
+def enviar_telegram(texto=None, origem="", foto=None, caption=None, chat_id=None):
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    chat_id = str(chat_id).strip() if chat_id else ""
+    chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         log.warning("TELEGRAM_TOKEN/TELEGRAM_CHAT_ID vazio; alerta nao enviado (%s)", origem)
         return False
@@ -1361,17 +1453,10 @@ async def descobrir_canais_telegram(client):
     """Descobre automaticamente TODOS os canais de broadcast da conta + alvos explicitos.
     Exclui destino, grupos comuns de conversa e chats de noticias/conversa bloqueados.
     """
-    destino_raw = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
-    destino_ids = set()
-    if destino_raw.lstrip("-").isdigit():
-        try:
-            destino_ids.add(int(destino_raw))
-            destino_ids.add(abs(int(destino_raw)))
-        except Exception:
-            pass
+    destino_ids = ids_chats_destino_telegram()
 
     bloqueados_nomes = {
-        "gran noticias", "gran notícias", "promo tech chat",
+        "gran noticias", "gran notícias", "promo tech chat", "notebooks vip",
     }
     obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"]
     selecionados = {}
@@ -1394,12 +1479,9 @@ async def descobrir_canais_telegram(client):
             is_megagroup = bool(getattr(ent, "megagroup", False))
             is_group = bool(getattr(ent, "megagroup", False) or getattr(ent, "gigagroup", False) or (hasattr(ent, "participants_count") and not is_broadcast and not getattr(ent, "bot", False) and not isinstance(ent, type)))
 
-            # excluir destino (nunca ler o proprio grupo/canal)
-            if destino_raw:
-                if str(eid) == destino_raw.lstrip("-") or str(eid) == str(destino_raw):
-                    continue
-                if eid is not None and destino_ids and (eid in destino_ids or (str(eid).lstrip("-").isdigit() and abs(int(eid)) in destino_ids)):
-                    continue
+            # excluir destinos (nunca ler os proprios grupos/canais de envio)
+            if chat_id_esta_em_destinos(eid, destino_ids):
+                continue
 
             # excluir chats bloqueados por nome
             if titulo_norm in {normalizar(x) for x in bloqueados_nomes}:
@@ -1417,10 +1499,8 @@ async def descobrir_canais_telegram(client):
     for ent in extras:
         try:
             eid = getattr(ent, "id", id(ent))
-            # nao incluir destino
-            if destino_raw and (str(eid) == destino_raw.lstrip("-") or str(eid) == str(destino_raw)):
-                continue
-            if eid is not None and destino_ids and (eid in destino_ids or (str(eid).lstrip("-").isdigit() and abs(int(eid)) in destino_ids)):
+            # nao incluir destinos
+            if chat_id_esta_em_destinos(eid, destino_ids):
                 continue
             titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
             if normalizar(titulo) in {normalizar(x) for x in bloqueados_nomes}:
@@ -1520,14 +1600,7 @@ async def motor_telegram():
             else:
                 log.info("Monitoramento ao vivo ativo em %d canal(is)/grupo(s) descobertos.", len(entidades))
 
-            destino_chat = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
-            destino_ids = set()
-            if destino_chat.lstrip("-").isdigit():
-                try:
-                    destino_ids.add(int(destino_chat))
-                    destino_ids.add(abs(int(destino_chat)))
-                except Exception:
-                    pass
+            destino_ids = ids_chats_destino_telegram()
 
             # MOTOR 2 paralelo (Pelando/Promobit) enquanto Telethon estiver conectado
             task_portais = asyncio.create_task(motor_pelando_promobit(), name="motor-pelando-promobit")
@@ -1548,11 +1621,8 @@ async def motor_telegram():
                     # excluir destino (evita loop lendo o proprio grupo/canal)
                     chat_id_ev = getattr(chat, "id", None)
                     try:
-                        if chat_id_ev is not None and destino_chat:
-                            if str(chat_id_ev) == destino_chat.lstrip("-") or str(chat_id_ev) == str(destino_chat):
-                                return
-                            if destino_ids and (chat_id_ev in destino_ids or abs(int(chat_id_ev)) in destino_ids):
-                                return
+                        if chat_id_esta_em_destinos(chat_id_ev, destino_ids):
+                            return
                     except Exception:
                         pass
                     username = getattr(chat, "username", None)
@@ -1598,7 +1668,8 @@ async def motor_telegram():
                     except Exception as e:
                         log.debug("Sem foto no Telegram MTProto: %s", e)
                         foto = None
-                    if not enviar_telegram(caption=alerta, origem=origem, foto=foto):
+                    destino = destino_telegram_para(texto)
+                    if not enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
                         desfazer_reserva_produto(assinatura_prod, reserva_prod)
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
@@ -2166,7 +2237,8 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
             )
             foto = item.get("foto")
-            if enviar_telegram(caption=alerta, origem=origem, foto=foto):
+            destino = destino_telegram_para(texto)
+            if enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
                 novos += 1
                 enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "link_loja": link_destino or link_prod, "cupom": cupom, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
@@ -2510,7 +2582,8 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
                     preco_antigo_ml = None
             alerta = formatar_alerta_telegram(titulo, permalink, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml, preco_anterior_produto=preco_anterior_prod)
             foto = item.get("image")
-            if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto):
+            destino = destino_telegram_para(titulo)
+            if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto, chat_id=destino):
                 novos += 1
                 enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": permalink})
                 if limite_envio is not None and novos >= limite_envio:
@@ -2640,7 +2713,8 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
                 cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
                 preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
             )
-            if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto")):
+            destino = destino_telegram_para(texto)
+            if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto"), chat_id=destino):
                 novos += 1
                 enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link, "trecho": limpar_nome_produto(texto)[:140]})
                 if limite_envio is not None and novos >= limite_envio:
