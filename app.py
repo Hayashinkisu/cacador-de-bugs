@@ -76,16 +76,80 @@ def chat_id_notebooks_vip():
     return os.getenv("TELEGRAM_CHAT_ID_NOTEBOOKS", "").strip() or TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO
 
 
-def ids_chats_destino_telegram():
+def _normalizar_chat_id(chat_id):
+    if chat_id is None:
+        return ""
+    s = str(chat_id).strip()
+    if not s or not re.fullmatch(r"-?\d+", s):
+        return ""
+    try:
+        n = int(s)
+    except (TypeError, ValueError):
+        return ""
+    if n == 0:
+        return ""
+    return str(n)
+
+
+def _ids_principais_telegram():
     ids = set()
     for raw in (os.getenv("TELEGRAM_CHAT_ID", "").strip(), chat_id_notebooks_vip()):
+        cid = _normalizar_chat_id(raw)
+        if cid:
+            ids.add(cid)
+    return ids
+
+
+def _eh_id_principal_telegram(chat_id):
+    cid = _normalizar_chat_id(chat_id)
+    if not cid:
+        return False
+    try:
+        n = abs(int(cid))
+    except (TypeError, ValueError):
+        return False
+    for principal in _ids_principais_telegram():
+        try:
+            if abs(int(principal)) == n:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _grupos_ativos_telegram():
+    estado = globals().get("FILTROS_DINAMICOS")
+    if not isinstance(estado, dict):
+        return []
+    lock = globals().get("FILTROS_LOCK")
+    if lock is not None:
+        with lock:
+            brutos = list(estado.get("grupos_ativos") or [])
+    else:
+        brutos = list(estado.get("grupos_ativos") or [])
+    saida = []
+    for bruto in brutos:
+        cid = _normalizar_chat_id(bruto)
+        if cid and not _eh_id_principal_telegram(cid) and cid not in saida:
+            saida.append(cid)
+    return saida
+
+
+def ids_chats_destino_telegram():
+    ids = set()
+    for raw in (
+        os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        chat_id_notebooks_vip(),
+        *_grupos_ativos_telegram(),
+    ):
         if not raw:
             continue
-        s = raw.lstrip("-")
-        if s.isdigit():
-            n = int(s)
-            ids.add(n)
-            ids.add(-n)
+        cid = _normalizar_chat_id(raw)
+        if not cid:
+            continue
+        n = abs(int(cid))
+        ids.add(n)
+        ids.add(-n)
     return ids
 
 
@@ -258,7 +322,7 @@ _BACKUP_AUTOMATICO_ATIVO = threading.Event()
 _BACKUP_MSG_ID = None
 
 
-def _filtros_dinamicos_vazios():
+def _filtros_escopo_vazios():
     return {
         "bloqueados_total": [],
         "bloqueados_ate": [],
@@ -267,6 +331,13 @@ def _filtros_dinamicos_vazios():
         "liberados_override": [],
         "alertas_monitorados": [],
     }
+
+
+def _filtros_dinamicos_vazios():
+    base = _filtros_escopo_vazios()
+    base["grupos_ativos"] = []
+    base["grupos"] = {}
+    return base
 
 
 def _normalizar_lista_termos(valor):
@@ -354,8 +425,8 @@ def _normalizar_desativados(valor):
     return saida
 
 
-def _normalizar_filtros_dinamicos(dados):
-    base = _filtros_dinamicos_vazios()
+def _normalizar_filtros_escopo(dados):
+    base = _filtros_escopo_vazios()
     if not isinstance(dados, dict):
         return base
     base["bloqueados_total"] = _normalizar_lista_termos(dados.get("bloqueados_total"))
@@ -371,6 +442,84 @@ def _normalizar_filtros_dinamicos(dados):
     return base
 
 
+def _normalizar_grupos_ativos_telegram(valor):
+    itens = []
+    if isinstance(valor, dict):
+        itens = list(valor.keys())
+    elif isinstance(valor, (list, tuple, set)):
+        itens = list(valor)
+    elif isinstance(valor, (str, int)):
+        itens = [valor]
+    saida = []
+    for item in itens:
+        if isinstance(item, dict):
+            item = item.get("chat_id") or item.get("id") or ""
+        cid = _normalizar_chat_id(item)
+        if not cid or cid in saida or _eh_id_principal_telegram(cid):
+            continue
+        try:
+            if int(cid) >= 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        saida.append(cid)
+    return saida
+
+
+def _normalizar_mapa_grupos(dados, ativos):
+    saida = {}
+    mapa = None
+    for chave in ("grupos", "grupos_config", "configuracoes_grupos", "filtros_grupos"):
+        valor = dados.get(chave)
+        if isinstance(valor, dict):
+            mapa = valor
+            break
+    if mapa is None:
+        mapa = {}
+    for chave, config in mapa.items():
+        cid = _normalizar_chat_id(chave)
+        if not cid or not isinstance(config, dict):
+            continue
+        if _eh_id_principal_telegram(cid) or int(cid) >= 0:
+            continue
+        saida[cid] = _normalizar_filtros_escopo(config)
+    for cid in ativos:
+        saida.setdefault(cid, _filtros_escopo_vazios())
+    return saida
+
+
+def _normalizar_filtros_dinamicos(dados):
+    base = _filtros_escopo_vazios()
+    if not isinstance(dados, dict):
+        base["grupos_ativos"] = []
+        base["grupos"] = {}
+        return base
+    base = _normalizar_filtros_escopo(dados)
+    lista_bruta = None
+    for chave in ("grupos_ativos", "grupos_ativados", "chats_grupos", "grupos_convite"):
+        if chave in dados:
+            lista_bruta = dados.get(chave)
+            break
+    mapa_tem_dados = any(
+        isinstance(dados.get(chave), dict) and dados.get(chave)
+        for chave in ("grupos", "grupos_config", "configuracoes_grupos", "filtros_grupos")
+    )
+    grupos_bruto = dados.get("grupos")
+    if lista_bruta is None and isinstance(grupos_bruto, (list, tuple, set)):
+        lista_bruta = list(grupos_bruto)
+    if lista_bruta is None and mapa_tem_dados:
+        lista_bruta = []
+        for chave in ("grupos", "grupos_config", "configuracoes_grupos", "filtros_grupos"):
+            valor = dados.get(chave)
+            if isinstance(valor, dict) and valor:
+                lista_bruta = list(valor.keys())
+                break
+    ativos = _normalizar_grupos_ativos_telegram(lista_bruta or [])
+    base["grupos_ativos"] = ativos
+    base["grupos"] = _normalizar_mapa_grupos(dados, ativos)
+    return base
+
+
 def _carregar_filtros_dinamicos():
     try:
         if FILTROS_DINAMICOS_PATH.exists():
@@ -383,10 +532,170 @@ def _carregar_filtros_dinamicos():
 
 FILTROS_DINAMICOS = _carregar_filtros_dinamicos()
 
+CATEGORIAS_LIBERAVEIS_TERMOS = {
+    "perfume": [
+        "perfume", "perfumes", "cosmetico", "cosmeticos", "perfumaria", "maquiagem",
+        "batom", "creme", "shampoo", "condicionador", "sabonete", "desodorante",
+        "hidratante", "esmalte", "beleza", "colonia", "colonia",
+    ],
+    "roupa": [
+        "roupa", "roupas", "camiseta", "camisa", "calca", "vestido", "blusa", "blusinha",
+        "jaqueta", "moletom", "bermuda", "shorts", "pijama", "cueca", "sutia", "moda fitness",
+    ],
+    "casa": [
+        "casa", "cozinha", "prato", "pratos", "copo", "copos", "talher", "talheres",
+        "panela", "panelas", "frigideira", "frigideiras", "toalha", "toalhas",
+        "jogo de cama", "roupa de cama", "travesseiro", "travesseiros", "cobertor", "manta",
+        "tapete", "tapetes", "cortina", "cortinas", "organizador", "pote", "potes",
+        "garrafa", "garrafas", "utensilio", "utensilios", "decoracao",
+    ],
+    "comida_lixo_limpeza": [
+        "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
+        "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja",
+        "refrigerante", "saco de lixo", "detergente", "sabao", "amaciante",
+        "papel higienico", "lixo", "limpeza",
+    ],
+    "brinquedo": [
+        "brinquedo", "brinquedos", "lego", "boneco", "boneca", "carrinho", "hot wheels",
+        "pelucia", "quebra cabeca", "funko", "barbie", "nerf", "jogo de tabuleiro",
+    ],
+    "livro": [
+        "livro", "livros", "hq", "manga", "edicao de", "capa dura",
+    ],
+    "ventoinha_fan": [
+        "ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers",
+    ],
+    "ventilador": ["ventilador", "ventiladores"],
+    "cafeteira": ["cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"],
+    "headset": ["headset", "headsets"],
+    "monitor": ["monitor", "monitores"],
+    "teclado": ["teclado", "teclados"],
+    "processador": ["processador", "processadores", "cpu"],
+    "pneu": ["pneu", "pneus"],
+    "pecas_automotivas": [
+        "pasta termica", "pisca", "chicote", "seta", "retrovisor", "manete", "lampada",
+        "vela", "filtro de oleo", "pastilha de freio", "peca automotiva", "pecas automotivas",
+    ],
+}
+
+_ALIASES_CATEGORIAS_OVERRIDE = {
+    "perfume": "perfume", "perfumes": "perfume", "cosmetico": "perfume",
+    "cosmeticos": "perfume", "beleza": "perfume", "maquiagem": "perfume",
+    "roupa": "roupa", "roupas": "roupa", "vestuario": "roupa", "moda": "roupa",
+    "casa": "casa", "cozinha": "casa", "decoracao": "casa",
+    "comida": "comida_lixo_limpeza", "comidas": "comida_lixo_limpeza",
+    "alimento": "comida_lixo_limpeza", "alimentos": "comida_lixo_limpeza",
+    "comida lixo limpeza": "comida_lixo_limpeza", "limpeza": "comida_lixo_limpeza",
+    "lixo": "comida_lixo_limpeza",
+    "brinquedo": "brinquedo", "brinquedos": "brinquedo",
+    "livro": "livro", "livros": "livro",
+    "ventoinha": "ventoinha_fan", "ventoinhas": "ventoinha_fan",
+    "ventoinha fan": "ventoinha_fan", "fan": "ventoinha_fan", "fans": "ventoinha_fan",
+    "cooler": "ventoinha_fan", "coolers": "ventoinha_fan",
+    "ventilador": "ventilador", "ventiladores": "ventilador",
+    "cafeteira": "cafeteira", "cafeteiras": "cafeteira", "cafe": "cafeteira",
+    "headset": "headset", "headsets": "headset",
+    "monitor": "monitor", "monitores": "monitor",
+    "teclado": "teclado", "teclados": "teclado",
+    "processador": "processador", "processadores": "processador",
+    "pneu": "pneu", "pneus": "pneu",
+    "pecas automotivas": "pecas_automotivas", "peca automotiva": "pecas_automotivas",
+    "automotivo": "pecas_automotivas", "pecas": "pecas_automotivas",
+}
+
+CATEGORIAS_FIXAS_PAINEL = [
+    ("cafeteira", "cafeteira"),
+    ("livro", "livro"),
+    ("brinquedo", "brinquedo"),
+    ("ventoinha_fan", "ventoinha"),
+    ("ventilador", "ventilador"),
+    ("headset", "headset"),
+    ("comida_lixo_limpeza", "comida/lixo/limpeza"),
+    ("pecas_automotivas", "peças automotivas"),
+    ("pneu", "pneu"),
+    ("processador", "processador"),
+    ("monitor", "monitor"),
+    ("teclado", "teclado"),
+]
+
+
+def _normalizar_categoria_override(termo):
+    tn = _normalizar_para_termos(termo)
+    if not tn:
+        return None
+    if tn in _ALIASES_CATEGORIAS_OVERRIDE:
+        return _ALIASES_CATEGORIAS_OVERRIDE[tn]
+    return None
+
+
+def _obter_escopo_filtros_locked(chat_id=None):
+    if chat_id is None or str(chat_id).strip() == "":
+        return FILTROS_DINAMICOS
+    cid = _normalizar_chat_id(chat_id)
+    if not cid:
+        return None
+    if _eh_id_principal_telegram(cid):
+        return FILTROS_DINAMICOS
+    ativos = FILTROS_DINAMICOS.get("grupos_ativos") or []
+    grupos = FILTROS_DINAMICOS.get("grupos")
+    if not isinstance(grupos, dict):
+        grupos = {}
+        FILTROS_DINAMICOS["grupos"] = grupos
+    if cid in ativos:
+        cfg = grupos.get(cid)
+        if not isinstance(cfg, dict):
+            cfg = _filtros_escopo_vazios()
+            grupos[cid] = cfg
+        return cfg
+    return None
+
+
+def _obter_escopo_filtros(chat_id=None, criar=False):
+    with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None and criar and chat_id is not None:
+            return None
+        return escopo
+
+
+def _ler_escopo_filtros(chat_id=None):
+    with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return _filtros_escopo_vazios()
+        return {
+            "bloqueados_total": list(escopo.get("bloqueados_total") or []),
+            "bloqueados_ate": [dict(x) if isinstance(x, dict) else x for x in (escopo.get("bloqueados_ate") or [])],
+            "bloqueados_acima": [dict(x) if isinstance(x, dict) else x for x in (escopo.get("bloqueados_acima") or [])],
+            "desativados_temporarios": dict(escopo.get("desativados_temporarios") or {}),
+            "liberados_override": list(escopo.get("liberados_override") or []),
+            "alertas_monitorados": [dict(x) for x in (escopo.get("alertas_monitorados") or []) if isinstance(x, dict)],
+        }
+
+
+def _grupo_convidado_ativo(chat_id):
+    cid = _normalizar_chat_id(chat_id)
+    if not cid or _eh_id_principal_telegram(cid):
+        return False
+    with FILTROS_LOCK:
+        return cid in list(FILTROS_DINAMICOS.get("grupos_ativos") or [])
+
+
+def _chats_grupos_ativos():
+    with FILTROS_LOCK:
+        return [
+            cid for cid in (_normalizar_chat_id(x) for x in (FILTROS_DINAMICOS.get("grupos_ativos") or []))
+            if cid and not _eh_id_principal_telegram(cid)
+        ]
+
 
 def carregar_filtros_dinamicos():
     with FILTROS_LOCK:
         return json.loads(json.dumps(FILTROS_DINAMICOS, ensure_ascii=False))
+
+
+def carregar_filtros_grupo(chat_id):
+    return _ler_escopo_filtros(chat_id)
 
 
 def _gravar_filtros_dinamicos_arquivo():
@@ -425,25 +734,36 @@ def _limite_liberacao_dinamica(valor):
     return v + _margem_liberacao_dinamica(v)
 
 
-def _filtro_em_override(texto):
-    with FILTROS_LOCK:
-        overrides = list(FILTROS_DINAMICOS.get("liberados_override") or [])
-    for termo in overrides:
+def _override_em_texto(texto, overrides):
+    if not texto:
+        return False
+    for termo in overrides or []:
         if _contem_termo(texto, [termo]):
             return True
+        cat = _normalizar_categoria_override(termo)
+        if cat:
+            termos_cat = CATEGORIAS_LIBERAVEIS_TERMOS.get(cat) or []
+            if termos_cat and _contem_termo(texto, termos_cat):
+                return True
     return False
 
 
-def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None):
+def _filtro_em_override(texto, chat_id=None):
+    escopo = _ler_escopo_filtros(chat_id)
+    overrides = list(escopo.get("liberados_override") or [])
+    return _override_em_texto(texto, overrides)
+
+
+def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None, chat_id=None):
     if not texto:
         return False, None
-    with FILTROS_LOCK:
-        total = list(FILTROS_DINAMICOS.get("bloqueados_total") or [])
-        ate = list(FILTROS_DINAMICOS.get("bloqueados_ate") or [])
-        acima = list(FILTROS_DINAMICOS.get("bloqueados_acima") or [])
-        desativados = dict(FILTROS_DINAMICOS.get("desativados_temporarios") or {})
-        overrides = list(FILTROS_DINAMICOS.get("liberados_override") or [])
-    if any(_contem_termo(texto, [termo]) for termo in overrides):
+    escopo = _ler_escopo_filtros(chat_id)
+    total = list(escopo.get("bloqueados_total") or [])
+    ate = list(escopo.get("bloqueados_ate") or [])
+    acima = list(escopo.get("bloqueados_acima") or [])
+    desativados = dict(escopo.get("desativados_temporarios") or {})
+    overrides = list(escopo.get("liberados_override") or [])
+    if _override_em_texto(texto, overrides):
         return False, None
     if tem_sinal_bug_explicito(texto):
         return False, None
@@ -467,70 +787,101 @@ def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None):
     return False, None
 
 
-def _remover_termo_dos_filtros(termo):
+def _remover_termo_dos_filtros(termo, chat_id=None):
     alvo = _normalizar_para_termos(termo)
     if not alvo:
         return False
     removeu = False
     with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return False
+
         def mesmo(valor):
             return _normalizar_para_termos(valor) == alvo
 
-        total = FILTROS_DINAMICOS.get("bloqueados_total") or []
+        total = escopo.get("bloqueados_total") or []
         nova = [t for t in total if not mesmo(t)]
         if len(nova) != len(total):
-            FILTROS_DINAMICOS["bloqueados_total"] = nova
+            escopo["bloqueados_total"] = nova
             removeu = True
         for chave in ("bloqueados_ate", "bloqueados_acima"):
-            lista = FILTROS_DINAMICOS.get(chave) or []
+            lista = escopo.get(chave) or []
             nova = [e for e in lista if not (isinstance(e, dict) and mesmo(e.get("termo")))]
             if len(nova) != len(lista):
-                FILTROS_DINAMICOS[chave] = nova
+                escopo[chave] = nova
                 removeu = True
-        desativados = FILTROS_DINAMICOS.get("desativados_temporarios") or {}
+        desativados = escopo.get("desativados_temporarios") or {}
         for t in list(desativados.keys()):
             if mesmo(t):
                 desativados.pop(t, None)
                 removeu = True
-        overrides = FILTROS_DINAMICOS.get("liberados_override") or []
+        overrides = escopo.get("liberados_override") or []
         nova_override = [t for t in overrides if not mesmo(t)]
         if len(nova_override) != len(overrides):
-            FILTROS_DINAMICOS["liberados_override"] = nova_override
+            escopo["liberados_override"] = nova_override
             removeu = True
     return removeu
 
 
-def _adicionar_bloqueio_dinamico(termo, valor=None):
+def _adicionar_bloqueio_dinamico(termo, valor=None, chat_id=None):
     termo = str(termo or "").strip()
     if not termo:
         return False
-    _remover_termo_dos_filtros(termo)
+    if _obter_escopo_filtros(chat_id) is None:
+        return False
+    _remover_termo_dos_filtros(termo, chat_id=chat_id)
     with FILTROS_LOCK:
-        override = FILTROS_DINAMICOS.get("liberados_override") or []
-        FILTROS_DINAMICOS["liberados_override"] = [t for t in override if _normalizar_para_termos(t) != _normalizar_para_termos(termo)]
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return False
+        override = escopo.get("liberados_override") or []
+        escopo["liberados_override"] = [t for t in override if _normalizar_para_termos(t) != _normalizar_para_termos(termo)]
         if valor is None:
-            FILTROS_DINAMICOS.setdefault("bloqueados_total", []).append(termo)
+            escopo.setdefault("bloqueados_total", []).append(termo)
         else:
             valor = round(float(valor), 2)
             entrada = {"termo": termo, "valor": valor}
-            FILTROS_DINAMICOS.setdefault("bloqueados_ate", []).append(dict(entrada))
-            FILTROS_DINAMICOS.setdefault("bloqueados_acima", []).append(dict(entrada))
+            escopo.setdefault("bloqueados_ate", []).append(dict(entrada))
+            escopo.setdefault("bloqueados_acima", []).append(dict(entrada))
     salvar_filtros_dinamicos()
     return True
 
 
-def _adicionar_liberacao_override(termo):
+def _adicionar_liberacao_override(termo, chat_id=None, remover_bloqueios=True):
     termo = str(termo or "").strip()
     if not termo:
         return False
-    _remover_termo_dos_filtros(termo)
+    if _obter_escopo_filtros(chat_id) is None:
+        return False
+    if remover_bloqueios:
+        _remover_termo_dos_filtros(termo, chat_id=chat_id)
     with FILTROS_LOCK:
-        override = FILTROS_DINAMICOS.get("liberados_override") or []
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return False
+        override = escopo.get("liberados_override") or []
         if not any(_normalizar_para_termos(t) == _normalizar_para_termos(termo) for t in override):
             override.append(termo)
-        FILTROS_DINAMICOS["liberados_override"] = override
+        escopo["liberados_override"] = override
     salvar_filtros_dinamicos()
     return True
+
+
+def _remover_override_especifico(termo, chat_id=None):
+    alvo = _normalizar_para_termos(termo)
+    if not alvo:
+        return False
+    with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return False
+        overrides = escopo.get("liberados_override") or []
+        nova = [t for t in overrides if _normalizar_para_termos(t) != alvo]
+        removeu = len(nova) != len(overrides)
+        if removeu:
+            escopo["liberados_override"] = nova
+    return removeu
 
 
 def _adicionar_alerta_monitorado(alerta):
@@ -542,27 +893,43 @@ def _adicionar_alerta_monitorado(alerta):
     item.setdefault("ativo", True)
     item.setdefault("ultimo_alerta_ts", 0.0)
     item.setdefault("ultimo_preco_alertado", None)
+    chat_id = item.get("chat_id")
+    cid = _normalizar_chat_id(chat_id)
     with FILTROS_LOCK:
-        alertas = FILTROS_DINAMICOS.setdefault("alertas_monitorados", [])
+        escopo = None
+        if cid and not _eh_id_principal_telegram(cid):
+            ativos = FILTROS_DINAMICOS.get("grupos_ativos") or []
+            if cid in ativos:
+                escopo = _obter_escopo_filtros_locked(cid)
+        if escopo is None:
+            escopo = FILTROS_DINAMICOS
+        alertas = escopo.setdefault("alertas_monitorados", [])
         alertas.append(item)
     salvar_filtros_dinamicos()
     return item
 
 
-def _remover_alerta_monitorado(alerta_id):
+def _remover_alerta_monitorado(alerta_id, chat_id=None):
     with FILTROS_LOCK:
-        alertas = FILTROS_DINAMICOS.get("alertas_monitorados") or []
+        escopo = _obter_escopo_filtros_locked(chat_id) if chat_id is not None else FILTROS_DINAMICOS
+        if escopo is None:
+            escopo = FILTROS_DINAMICOS
+        alertas = escopo.get("alertas_monitorados") or []
         nova = [a for a in alertas if str(a.get("id")) != str(alerta_id)]
         removeu = len(nova) != len(alertas)
-        FILTROS_DINAMICOS["alertas_monitorados"] = nova
+        if removeu:
+            escopo["alertas_monitorados"] = nova
     if removeu:
         salvar_filtros_dinamicos()
     return removeu
 
 
-def _atualizar_alerta_monitorado(alerta_id, **campos):
+def _atualizar_alerta_monitorado(alerta_id, chat_id=None, **campos):
     with FILTROS_LOCK:
-        for alerta in FILTROS_DINAMICOS.get("alertas_monitorados") or []:
+        escopo = _obter_escopo_filtros_locked(chat_id) if chat_id is not None else FILTROS_DINAMICOS
+        if escopo is None:
+            escopo = FILTROS_DINAMICOS
+        for alerta in escopo.get("alertas_monitorados") or []:
             if str(alerta.get("id")) == str(alerta_id):
                 alerta.update(campos)
                 break
@@ -1088,7 +1455,8 @@ CODIGOS_VIP_LOQ = {
     "83kh0006br", "83kh0012br",
 }
 CODIGOS_VIP_IDEAPAD = {
-    "83mms00000", "83mms00100", "83mm0002bo", "83mm0004bo",
+    "83mms00000", "83mms00100", "83mms00300",
+    "83mm0002bo", "83mm0003bo", "83mm0004bo", "83mm0005bo", "83mm0008bo",
 }
 
 
@@ -1116,6 +1484,13 @@ def categoria_notebook_vip(texto):
         return "loq"
     if "ideapad slim 3" in t:
         return "ideapad"
+    if "ideapad" in t and any(
+        modelo in t for modelo in (
+            "ryzen 5 7535hs", "ryzen 7 7735hs", "radeon 660m", "radeon 680m",
+            "7535hs", "7735hs",
+        )
+    ):
+        return "ideapad"
     return None
 
 
@@ -1127,6 +1502,55 @@ def destino_telegram_para(texto):
     if eh_notebook_vip(texto):
         return chat_id_notebooks_vip()
     return os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+
+def _resultados_oferta_por_destino(texto, preco=None, preco_antigo=None):
+    """Avalia uma oferta para o grupo principal e para cada grupo convidado ativo.
+
+    Ofertas dos modelos Lenovo da tabela VIP sao exclusivas do grupo Notebooks VIP.
+    Cada grupo convidado usa a propria copia de filtros/overrides, sem afetar o principal.
+    """
+    if eh_notebook_vip(texto):
+        ok, preco_aval, motivo, tipo = avaliar_oferta(texto, preco=preco, preco_antigo=preco_antigo)
+        if not ok:
+            return []
+        return [{
+            "chat_id": chat_id_notebooks_vip(),
+            "escopo": None,
+            "preco": preco_aval,
+            "tipo": tipo,
+            "vip": True,
+        }]
+
+    resultados = []
+    principal = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if principal:
+        ok, preco_aval, motivo, tipo = avaliar_oferta(texto, preco=preco, preco_antigo=preco_antigo, chat_id=None)
+        if ok:
+            resultados.append({
+                "chat_id": principal,
+                "escopo": None,
+                "preco": preco_aval,
+                "tipo": tipo,
+                "vip": False,
+            })
+    for gid in _chats_grupos_ativos():
+        ok, preco_aval, motivo, tipo = avaliar_oferta(texto, preco=preco, preco_antigo=preco_antigo, chat_id=gid)
+        if ok:
+            resultados.append({
+                "chat_id": gid,
+                "escopo": gid,
+                "preco": preco_aval,
+                "tipo": tipo,
+                "vip": False,
+            })
+    return resultados
+
+
+def _prioridade_resultados_oferta(texto, resultados):
+    if not resultados:
+        return 9
+    return min(prioridade_envio_oferta(texto, r.get("tipo"), r.get("preco")) for r in resultados)
 
 
 BUG_SINAIS_EXPLICITOS = ["erro de preco", "preco errado", "bugou", "de graca"]
@@ -1436,7 +1860,7 @@ def limpar_url_produto(url):
     return url
 
 
-def avaliar_oferta(texto, preco=None, preco_antigo=None):
+def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
     """Avaliacao unica usada pelo Telegram e pelo Mercado Livre.
 
     Retorna (ok, preco, motivo, tipo), com tipo em {bug, queda, loq, ideapad,
@@ -1486,14 +1910,14 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None):
     if _contem_termo(nome_limpo, TERMOS_NAO_PRODUTO):
         return False, preco, "nao_produto", None
 
-    override_ativo = _filtro_em_override(nome_limpo) or _filtro_em_override(t)
+    override_ativo = _filtro_em_override(nome_limpo, chat_id=chat_id) or _filtro_em_override(t, chat_id=chat_id)
     if override_ativo:
         tipo_override = "bug" if tem_sinal_bug_explicito(t) or eh_bug_urgente_alto_valor(nome_limpo, preco) else None
         return True, preco, "liberado_override", tipo_override
 
-    bloqueado_din, motivo_din = aplicar_filtros_dinamicos(nome_limpo, preco, preco_antigo)
+    bloqueado_din, motivo_din = aplicar_filtros_dinamicos(nome_limpo, preco, preco_antigo, chat_id=chat_id)
     if not bloqueado_din and nome_limpo != t:
-        bloqueado_din, motivo_din = aplicar_filtros_dinamicos(t, preco, preco_antigo)
+        bloqueado_din, motivo_din = aplicar_filtros_dinamicos(t, preco, preco_antigo, chat_id=chat_id)
     if bloqueado_din:
         return False, preco, motivo_din or "bloqueado_dinamico", None
 
@@ -1581,8 +2005,8 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None):
     return False, preco, "sem_regra", None
 
 
-def mensagem_elegivel(texto):
-    return avaliar_oferta(texto)
+def mensagem_elegivel(texto, chat_id=None):
+    return avaliar_oferta(texto, chat_id=chat_id)
 
 
 def _carregar_alertados():
@@ -1809,21 +2233,31 @@ def _get_produtos_async_lock():
     return _PRODUTOS_ASYNC_LOCK
 
 
-def reservar_envio_produto(texto, preco, link=""):
+def _namespace_produto_chat(chave, chat_id=None):
+    if not chave:
+        return chave
+    cid = _normalizar_chat_id(chat_id)
+    if cid and not _eh_id_principal_telegram(cid) and _grupo_convidado_ativo(cid):
+        return f"chat:{cid}|{chave}"
+    return chave
+
+
+def reservar_envio_produto(texto, preco, link="", chat_id=None):
     """Decide e reserva o envio de forma atomica (trava dupla: URL limpa + assinatura).
 
     Retorna (deve_enviar, preco_anterior, assinatura, snapshot).
     - URL limpa OU assinatura ja enviada nas ultimas 12h sem queda real >= R$ 5: bloqueia
     - produto/link novo ou queda real >= R$ 5: envia e reserva
+    - chat_id de grupo convidado ativo isola a deduplicacao por grupo
     """
     try:
         preco_num = float(preco) if preco is not None else None
     except (TypeError, ValueError):
         preco_num = None
 
-    assinatura = gerar_assinatura_produto(texto)
+    assinatura = _namespace_produto_chat(gerar_assinatura_produto(texto), chat_id)
     url_limpa = url_limpa_dedup(link)
-    chave_url = f"url|{url_limpa}" if url_limpa else ""
+    chave_url = _namespace_produto_chat(f"url|{url_limpa}" if url_limpa else "", chat_id)
     if not assinatura and not chave_url:
         return True, None, "", None
     if preco_num is None:
@@ -2301,7 +2735,7 @@ async def motor_telegram():
                     chat = await event.get_chat()
                     chat_id_ev = getattr(chat, "id", None)
                     try:
-                        if chat_id_esta_em_destinos(chat_id_ev, destino_ids):
+                        if chat_id_esta_em_destinos(chat_id_ev, ids_chats_destino_telegram()):
                             return
                     except Exception:
                         pass
@@ -3163,47 +3597,57 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             texto = (item.get("texto") or "").strip()
             if not texto:
                 continue
-            ok, preco, motivo, tipo = mensagem_elegivel(texto)
-            if not ok:
+            resultados = _resultados_oferta_por_destino(texto)
+            if not resultados:
                 continue
-            prioridade = prioridade_envio_oferta(texto, tipo, preco)
-            avaliados.append((prioridade, ordem, item, texto, preco, tipo))
+            prioridade = _prioridade_resultados_oferta(texto, resultados)
+            avaliados.append((prioridade, ordem, item, texto, resultados))
         except Exception as e:
             log.debug("Erro avaliando portal: %s", e)
     avaliados.sort(key=lambda x: (x[0], x[1]))
-    for _, _, item, texto, preco, tipo in avaliados:
+    for _, _, item, texto, resultados in avaliados:
         try:
             link_prod = item.get("link") or extrair_primeiro_link(texto)
             chave = chave_dedup(texto, link_prod or "")
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco, link_prod or "")
-            if not deve_enviar:
-                continue
-            if not assinatura_prod and ja_enviado(chave):
-                continue
+            nao_resolvido = object()
+            resolvido = nao_resolvido
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             origem = item.get("origem") or "Portal"
             canal = item.get("canal") or f"Fonte: {origem}"
-            link_destino, cupom_pagina = resolver_oferta_portal(link_prod or "", origem=origem)
-            link_destino = _limpar_link_para_envio(link_destino, origem=origem)
-            if not link_destino or not _eh_link_produto_direto(link_destino):
-                log.info("Oferta de portal descartada sem URL direta de loja (%s): %s", origem, link_prod)
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
-                continue
-            cupom = cupom_pagina or item.get("cupom") or ""
-            alerta = formatar_alerta_telegram(
-                texto, link_destino, preco, origem, tipo=tipo,
-                cupom=cupom or None, link_cupom=item.get("link_cupom"), canal=canal,
-                preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
-            )
-            foto = item.get("foto")
-            destino = destino_telegram_para(texto)
-            if enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
-                novos += 1
-                enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "link_loja": link_destino, "cupom": cupom, "trecho": limpar_nome_produto(texto)[:140]})
-                if limite_envio is not None and novos >= limite_envio:
-                    break
-            else:
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            for resultado in resultados:
+                destino = resultado.get("chat_id")
+                escopo = resultado.get("escopo")
+                preco = resultado.get("preco")
+                tipo = resultado.get("tipo")
+                deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
+                    texto, preco, link_prod or "", chat_id=escopo
+                )
+                if not deve_enviar:
+                    continue
+                if not assinatura_prod and ja_enviado(_namespace_produto_chat(chave, escopo)):
+                    continue
+                if resolvido is nao_resolvido:
+                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem)
+                link_destino, cupom_pagina = resolvido
+                link_destino = _limpar_link_para_envio(link_destino, origem=origem)
+                if not link_destino or not _eh_link_produto_direto(link_destino):
+                    log.info("Oferta de portal descartada sem URL direta de loja (%s): %s", origem, link_prod)
+                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                    continue
+                cupom = cupom_pagina or item.get("cupom") or ""
+                alerta = formatar_alerta_telegram(
+                    texto, link_destino, preco, origem, tipo=tipo,
+                    cupom=cupom or None, link_cupom=item.get("link_cupom"), canal=canal,
+                    preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
+                )
+                foto = item.get("foto")
+                if enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
+                    novos += 1
+                    enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "link_loja": link_destino, "cupom": cupom, "trecho": limpar_nome_produto(texto)[:140], "chat_id": destino})
+                    if limite_envio is not None and novos >= limite_envio:
+                        return novos, enviados
+                else:
+                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando portal: %s", e)
     return novos, enviados
@@ -3381,7 +3825,7 @@ def extrair_itens_ml_html(html, origem_url=""):
     return itens
 
 
-def item_elegivel_ml(item, origem_tipo="notebook"):
+def item_elegivel_ml(item, origem_tipo="notebook", chat_id=None):
     try:
         preco = item.get("price")
         if preco is None:
@@ -3395,7 +3839,7 @@ def item_elegivel_ml(item, origem_tipo="notebook"):
             original = float(original) if original is not None else None
         except Exception:
             original = None
-        ok, preco_avaliado, motivo, tipo = avaliar_oferta(titulo, preco=preco, preco_antigo=original)
+        ok, preco_avaliado, motivo, tipo = avaliar_oferta(titulo, preco=preco, preco_antigo=original, chat_id=chat_id)
         if not ok:
             return False, preco, None
         return True, preco_avaliado, tipo
@@ -3477,17 +3921,25 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
     avaliados = []
     for ordem, item in enumerate(itens):
         try:
-            ok, preco, tipo = item_elegivel_ml(item, item.get("fonte_tipo", "notebook"))
-            if not ok:
+            titulo = str(item.get("title") or "").strip()
+            if not titulo or item.get("price") is None:
                 continue
-            prioridade = prioridade_envio_oferta(str(item.get("title") or ""), tipo, preco)
-            avaliados.append((prioridade, ordem, item, preco, tipo))
+            preco = float(item.get("price"))
+            original = item.get("original_price")
+            try:
+                original = float(original) if original is not None else None
+            except Exception:
+                original = None
+            resultados = _resultados_oferta_por_destino(titulo, preco=preco, preco_antigo=original)
+            if not resultados:
+                continue
+            prioridade = _prioridade_resultados_oferta(titulo, resultados)
+            avaliados.append((prioridade, ordem, item, titulo, resultados, original))
         except Exception as e:
             log.debug("Erro avaliando item ML: %s", e)
     avaliados.sort(key=lambda x: (x[0], x[1]))
-    for _, _, item, preco, tipo in avaliados:
+    for _, _, item, titulo, resultados, original in avaliados:
         try:
-            titulo = str(item.get("title") or "").strip()
             item_id = str(item.get("id") or "")
             permalink = str(item.get("permalink") or "")
             if not permalink and item_id:
@@ -3497,31 +3949,35 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
                 log.info("Oferta ML descartada sem URL direta de produto: %s", permalink)
                 continue
             chave = chave_dedup(titulo, link_envio)
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(titulo, preco, link_envio)
-            if not deve_enviar:
-                continue
-            if not assinatura_prod and ja_enviado(chave):
-                continue
-
             canal = "Mercado Livre"
-            preco_antigo_ml = None
-            if tipo == "queda":
-                try:
-                    orig = float(item.get("original_price"))
-                    if orig > float(preco):
-                        preco_antigo_ml = orig
-                except Exception:
-                    preco_antigo_ml = None
-            alerta = formatar_alerta_telegram(titulo, link_envio, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml, preco_anterior_produto=preco_anterior_prod)
-            foto = item.get("image")
-            destino = destino_telegram_para(titulo)
-            if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto, chat_id=destino):
-                novos += 1
-                enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": link_envio})
-                if limite_envio is not None and novos >= limite_envio:
-                    break
-            else:
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            for resultado in resultados:
+                destino = resultado.get("chat_id")
+                escopo = resultado.get("escopo")
+                preco = resultado.get("preco")
+                tipo = resultado.get("tipo")
+                deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
+                    titulo, preco, link_envio, chat_id=escopo
+                )
+                if not deve_enviar:
+                    continue
+                if not assinatura_prod and ja_enviado(_namespace_produto_chat(chave, escopo)):
+                    continue
+                preco_antigo_ml = None
+                if tipo == "queda":
+                    try:
+                        if original is not None and original > float(preco):
+                            preco_antigo_ml = original
+                    except Exception:
+                        preco_antigo_ml = None
+                alerta = formatar_alerta_telegram(titulo, link_envio, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml, preco_anterior_produto=preco_anterior_prod)
+                foto = item.get("image")
+                if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto, chat_id=destino):
+                    novos += 1
+                    enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": link_envio, "chat_id": destino})
+                    if limite_envio is not None and novos >= limite_envio:
+                        return novos, enviados
+                else:
+                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando item ML HTML: %s", e)
     return novos, enviados
@@ -3628,44 +4084,49 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
     for ordem, item in enumerate(itens):
         try:
             texto = item.get("texto") or ""
-            ok, preco, motivo, tipo = mensagem_elegivel(texto)
-            if not ok:
+            resultados = _resultados_oferta_por_destino(texto)
+            if not resultados:
                 continue
-            prioridade = prioridade_envio_oferta(texto, tipo, preco)
-            avaliados.append((prioridade, ordem, item, texto, preco, tipo))
+            prioridade = _prioridade_resultados_oferta(texto, resultados)
+            avaliados.append((prioridade, ordem, item, texto, resultados))
         except Exception as e:
             log.debug("Erro avaliando TG web: %s", e)
     avaliados.sort(key=lambda x: (x[0], x[1]))
-    for _, _, item, texto, preco, tipo in avaliados:
+    for _, _, item, texto, resultados in avaliados:
         try:
             canal = item.get("canal", "telegram")
             link = item.get("link") or ""
-            chave = chave_dedup(texto, item.get("link") or "")
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(texto, preco, link)
-            if not deve_enviar:
-                continue
-            if not assinatura_prod and ja_enviado(chave):
-                continue
+            chave = chave_dedup(texto, link)
             origem = f"Telegram web @{canal}"
+            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             link_envio = _limpar_link_para_envio(link, origem=origem)
             if not link_envio:
                 log.info("Oferta TG web descartada sem link valido de loja (%s): %s", origem, link)
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
                 continue
-            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
-            alerta = formatar_alerta_telegram(
-                texto, link_envio, preco, origem, tipo=tipo,
-                cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
-                preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
-            )
-            destino = destino_telegram_para(texto)
-            if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto"), chat_id=destino):
-                novos += 1
-                enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link_envio, "trecho": limpar_nome_produto(texto)[:140]})
-                if limite_envio is not None and novos >= limite_envio:
-                    break
-            else:
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            for resultado in resultados:
+                destino = resultado.get("chat_id")
+                escopo = resultado.get("escopo")
+                preco = resultado.get("preco")
+                tipo = resultado.get("tipo")
+                deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
+                    texto, preco, link, chat_id=escopo
+                )
+                if not deve_enviar:
+                    continue
+                if not assinatura_prod and ja_enviado(_namespace_produto_chat(chave, escopo)):
+                    continue
+                alerta = formatar_alerta_telegram(
+                    texto, link_envio, preco, origem, tipo=tipo,
+                    cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
+                    preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
+                )
+                if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto"), chat_id=destino):
+                    novos += 1
+                    enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link_envio, "trecho": limpar_nome_produto(texto)[:140], "chat_id": destino})
+                    if limite_envio is not None and novos >= limite_envio:
+                        return novos, enviados
+                else:
+                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
         except Exception as e:
             log.debug("Erro processando TG web: %s", e)
     return novos, enviados
@@ -3901,6 +4362,7 @@ def _restaurar_filtros_do_backup():
     chaves_validas = {
         "bloqueados_total", "bloqueados_ate", "bloqueados_acima",
         "desativados_temporarios", "liberados_override", "alertas_monitorados",
+        "grupos_ativos", "grupos", "grupos_config", "configuracoes_grupos", "filtros_grupos",
     }
     if not isinstance(dados, dict) or not (set(dados.keys()) & chaves_validas):
         return False
@@ -4370,7 +4832,8 @@ def _teclado_monitoramento(token, preco):
     p10 = round(preco * 0.90, 2)
     return {
         "inline_keyboard": [
-            [{"text": f"🔔 Alertar no menor preço ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"}],
+            [{"text": f"🔔 Alertar no menor preço ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"},
+             {"text": "⚡ Apenas se for BUG", "callback_data": f"mon:bug:{token}"}],
             [{"text": f"📉 -5% ({formatar_preco(p5)})", "callback_data": f"mon:menos5:{token}"},
              {"text": f"📉 -10% ({formatar_preco(p10)})", "callback_data": f"mon:menos10:{token}"}],
             [{"text": "🎯 Digitar valor exato", "callback_data": f"mon:exato:{token}"}],
@@ -4542,8 +5005,26 @@ def _pedir_valor_exato(chat_id, token, reply_to_message_id=None):
     return res
 
 
+def _alerta_apenas_bug(alerta):
+    if not isinstance(alerta, dict):
+        return False
+    if alerta.get("apenas_bug") or alerta.get("tipo") == "apenas_bug":
+        return True
+    for campo in ("alvo", "preco_alvo"):
+        if str(alerta.get(campo) or "").strip().upper() == "BUG":
+            return True
+    return False
+
+
 def _texto_confirmacao_monitoramento(alerta):
     termo = html.escape(str(alerta.get("termo") or ""))
+    if _alerta_apenas_bug(alerta):
+        return (
+            f"✅ <b>Monitoramento ativado!</b>\n\n"
+            f"Produto: <b>{termo}</b>\n"
+            "Modo: <b>⚡ Apenas se for BUG</b>\n"
+            "Avisarei somente quando aparecer bug extremo ou sinal explícito de bug."
+        )
     alvo = float(alerta.get("preco_alvo") or 0)
     limite = round(alvo * 1.02, 2) if alvo >= 0 else alvo
     return (
@@ -4555,12 +5036,12 @@ def _texto_confirmacao_monitoramento(alerta):
 
 
 def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_id=None):
-    alerta = _adicionar_alerta_monitorado({
+    apenas_bug = tipo == "apenas_bug" or str(preco_alvo).strip().upper() == "BUG"
+    base = {
         "chat_id": str(chat_id or sessao.get("chat_id") or ""),
         "termo": sessao.get("termo"),
         "titulo": sessao.get("titulo"),
         "tipo": tipo,
-        "preco_alvo": round(float(preco_alvo), 2),
         "preco_referencia": float(sessao.get("preco_menor") or 0),
         "link": sessao.get("link"),
         "foto": sessao.get("foto"),
@@ -4569,7 +5050,17 @@ def _adicionar_alerta_de_sessao(sessao, tipo, preco_alvo, chat_id=None, usuario_
         "ativo": True,
         "ultimo_alerta_ts": 0.0,
         "ultimo_preco_alertado": None,
-    })
+    }
+    if apenas_bug:
+        base.update({
+            "tipo": "apenas_bug",
+            "preco_alvo": "BUG",
+            "alvo": "BUG",
+            "apenas_bug": True,
+        })
+    else:
+        base["preco_alvo"] = round(float(preco_alvo), 2)
+    alerta = _adicionar_alerta_monitorado(base)
     return alerta
 
 
@@ -4580,7 +5071,7 @@ def _extrair_comando_bot(texto):
     return m.group(1).lower(), (m.group(2) or "").strip()
 
 
-def executar_comando_bloquear(args):
+def executar_comando_bloquear(args, chat_id=None):
     bruto = re.sub(r"\s+", " ", str(args or "")).strip()
     if not bruto:
         return "❌ Uso: <code>/bloquear &lt;item&gt;</code> ou <code>/bloquear &lt;item&gt; até &lt;valor&gt;</code>"
@@ -4592,40 +5083,43 @@ def executar_comando_bloquear(args):
             return "❌ Informe o nome do item antes do valor."
         if valor is None:
             return "❌ Valor inválido. Use, por exemplo: <code>/bloquear air fryer ate 100</code>"
-        _adicionar_bloqueio_dinamico(item, valor)
+        if not _adicionar_bloqueio_dinamico(item, valor, chat_id=chat_id):
+            return "❌ Não foi possível aplicar o bloqueio neste chat."
         limite = _limite_liberacao_dinamica(valor)
         return (
             f"🚫 <b>Bloqueado:</b> {html.escape(item)}\n"
             f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
             f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
         )
-    _adicionar_bloqueio_dinamico(bruto)
+    if not _adicionar_bloqueio_dinamico(bruto, chat_id=chat_id):
+        return "❌ Não foi possível aplicar o bloqueio neste chat."
     return (
         f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(bruto)}\n"
         "Exceto bug explícito."
     )
 
 
-def executar_comando_desbloquear(args, liberar_override=False):
+def executar_comando_desbloquear(args, liberar_override=False, chat_id=None):
     termo = re.sub(r"\s+", " ", str(args or "")).strip()
     if not termo:
         return "❌ Uso: <code>/desbloquear &lt;item&gt;</code>"
     if liberar_override:
-        _adicionar_liberacao_override(termo)
+        if not _adicionar_liberacao_override(termo, chat_id=chat_id):
+            return "❌ Não foi possível liberar neste chat."
         return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
-    removeu = _remover_termo_dos_filtros(termo)
+    removeu = _remover_termo_dos_filtros(termo, chat_id=chat_id)
     if removeu:
         salvar_filtros_dinamicos()
         return f"✅ <b>Filtro removido:</b> {html.escape(termo)}"
     return f"ℹ️ Nenhum bloqueio encontrado para <b>{html.escape(termo)}</b>."
 
 
-def executar_comando_listar_filtros():
-    with FILTROS_LOCK:
-        total = list(FILTROS_DINAMICOS.get("bloqueados_total") or [])
-        ate = [dict(x) for x in (FILTROS_DINAMICOS.get("bloqueados_ate") or [])]
-        override = list(FILTROS_DINAMICOS.get("liberados_override") or [])
-        alertas = [dict(x) for x in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if x.get("ativo", True)]
+def executar_comando_listar_filtros(chat_id=None):
+    dados = _ler_escopo_filtros(chat_id)
+    total = list(dados.get("bloqueados_total") or [])
+    ate = [dict(x) for x in (dados.get("bloqueados_ate") or [])]
+    override = list(dados.get("liberados_override") or [])
+    alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if x.get("ativo", True)]
     linhas = ["📋 <b>Filtros dinâmicos</b>", ""]
     linhas.append("🚫 <b>Bloqueados total:</b> " + (", ".join(html.escape(x) for x in total) if total else "nenhum"))
     if ate:
@@ -4641,28 +5135,29 @@ def executar_comando_listar_filtros():
     return "\n".join(linhas)[:4096]
 
 
-def executar_comando_monitorando():
-    with FILTROS_LOCK:
-        alertas = [dict(x) for x in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if x.get("ativo", True)]
+def executar_comando_monitorando(chat_id=None):
+    dados = _ler_escopo_filtros(chat_id)
+    alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if x.get("ativo", True)]
     if not alertas:
         return "ℹ️ Nenhum monitoramento ativo. Use <code>/monitorar &lt;produto&gt;</code>."
     linhas = ["🔔 <b>Monitoramentos ativos</b>", ""]
     for alerta in alertas[:50]:
+        alvo_txt = "apenas BUG" if _alerta_apenas_bug(alerta) else formatar_preco(float(alerta.get("preco_alvo") or 0))
         linhas.append(
             f"• <code>{html.escape(str(alerta.get('id') or ''))}</code> — "
             f"<b>{html.escape(str(alerta.get('termo') or ''))}</b> — "
-            f"alvo {formatar_preco(float(alerta.get('preco_alvo') or 0))}"
+            f"alvo {alvo_txt}"
         )
     linhas.append("")
     linhas.append("Para cancelar: <code>/cancelar &lt;id&gt;</code>")
     return "\n".join(linhas)[:4096]
 
 
-def executar_comando_cancelar(args):
+def executar_comando_cancelar(args, chat_id=None):
     alerta_id = str(args or "").strip()
     if not alerta_id:
         return "❌ Uso: <code>/cancelar &lt;id&gt;</code>"
-    if _remover_alerta_monitorado(alerta_id):
+    if _remover_alerta_monitorado(alerta_id, chat_id=chat_id):
         return f"✅ Monitoramento <code>{html.escape(alerta_id)}</code> cancelado."
     return f"ℹ️ Monitoramento <code>{html.escape(alerta_id)}</code> não encontrado."
 
@@ -4674,32 +5169,286 @@ AJUDA_COMANDOS = (
     "<code>/bloquear &lt;item&gt;</code> — bloqueia em qualquer preço (exceto bug explícito)\n"
     "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> — só libera quando chegar perto do valor\n"
     "<code>/desbloquear &lt;item&gt;</code> — remove bloqueio\n"
-    "<code>/liberar &lt;item&gt;</code> — libera item explicitamente\n"
+    "<code>/liberar &lt;item&gt;</code> — libera item ou categoria explicitamente\n"
+    "<code>/comandos</code> — painel com bloqueios, liberações, alertas e botões\n"
     "<code>/lista</code> — mostra filtros e monitoramentos\n"
     "<code>/monitorando</code> — lista monitoramentos ativos\n"
     "<code>/cancelar &lt;id&gt;</code> — cancela um monitoramento"
 )
 
 
-def processar_comando_texto(chat_id, texto, message_id=None):
+_CATEGORIA_PARA_TERMO_PAINEL = {
+    "ventoinha_fan": "ventoinha",
+    "comida_lixo_limpeza": "comida",
+    "pecas_automotivas": "peças automotivas",
+}
+
+
+def _admin_user_id():
+    return str(os.getenv("ADMIN_USER_ID", "") or "").strip()
+
+
+def _usuario_eh_admin(user_id):
+    admin = _admin_user_id()
+    if not admin or user_id is None:
+        return False
+    return str(user_id).strip() == admin
+
+
+def _chat_comandos_autorizado(chat_id):
+    return _eh_id_principal_telegram(chat_id) or _grupo_convidado_ativo(chat_id)
+
+
+def ativar_grupo_telegram(chat_id):
+    cid = _normalizar_chat_id(chat_id)
+    if not cid:
+        return "❌ chat_id inválido. Use <code>/ativar_grupo -1001234567890</code>."
+    try:
+        if int(cid) >= 0:
+            return "❌ chat_id inválido: informe o ID negativo do grupo."
+    except (TypeError, ValueError):
+        return "❌ chat_id inválido."
+    if _eh_id_principal_telegram(cid):
+        return "ℹ️ Este chat já é um grupo principal e continua funcionando normalmente."
+    with FILTROS_LOCK:
+        ativos = FILTROS_DINAMICOS.setdefault("grupos_ativos", [])
+        grupos = FILTROS_DINAMICOS.setdefault("grupos", {})
+        if cid in ativos:
+            grupos.setdefault(cid, _filtros_escopo_vazios())
+            salvar = False
+            resposta = f"ℹ️ <b>Grupo já está ativo:</b> <code>{html.escape(cid)}</code>"
+        else:
+            ativos.append(cid)
+            grupos.setdefault(cid, _filtros_escopo_vazios())
+            salvar = True
+            resposta = (
+                f"✅ <b>Grupo ativado:</b> <code>{html.escape(cid)}</code>\n"
+                "Este grupo agora tem filtros, liberações e monitoramentos independentes."
+            )
+    if salvar:
+        salvar_filtros_dinamicos()
+    return resposta
+
+
+def desativar_grupo_telegram(chat_id):
+    cid = _normalizar_chat_id(chat_id)
+    if not cid:
+        return "❌ chat_id inválido. Use <code>/desativar_grupo -1001234567890</code>."
+    with FILTROS_LOCK:
+        ativos = FILTROS_DINAMICOS.setdefault("grupos_ativos", [])
+        if cid not in ativos:
+            return f"ℹ️ O grupo <code>{html.escape(cid)}</code> não está ativo."
+        FILTROS_DINAMICOS["grupos_ativos"] = [x for x in ativos if _normalizar_chat_id(x) != cid]
+    salvar_filtros_dinamicos()
+    return f"✅ <b>Grupo desativado:</b> <code>{html.escape(cid)}</code>\nO grupo saiu da lista de envios e comandos."
+
+
+def _categoria_coberta_por_overrides(categoria, overrides):
+    for termo in overrides or []:
+        if _normalizar_categoria_override(termo) == categoria:
+            return True
+    return False
+
+
+def _montar_painel_comandos(chat_id=None):
+    dados = _ler_escopo_filtros(chat_id)
+    total = list(dados.get("bloqueados_total") or [])
+    ate_bruto = [dict(x) for x in (dados.get("bloqueados_ate") or []) if isinstance(x, dict)]
+    overrides = list(dados.get("liberados_override") or [])
+    alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if isinstance(x, dict)]
+
+    descritores = []
+    linhas_bloqueados = []
+    linhas_liberados = []
+    linhas_alertas = []
+    vistos_bloqueados = set()
+
+    for termo in total:
+        termo = str(termo or "").strip()
+        chave = _normalizar_para_termos(termo)
+        if not termo or not chave or chave in vistos_bloqueados:
+            continue
+        vistos_bloqueados.add(chave)
+        if _override_em_texto(termo, overrides):
+            continue
+        linhas_bloqueados.append(f"🚫 {html.escape(termo)} (bloqueado em qualquer preço)")
+        descritores.append({"tipo": "bloqueado_total", "termo": termo})
+
+    for entrada in ate_bruto:
+        termo = str(entrada.get("termo") or "").strip()
+        chave = _normalizar_para_termos(termo)
+        if not termo or not chave or chave in vistos_bloqueados:
+            continue
+        vistos_bloqueados.add(chave)
+        if _override_em_texto(termo, overrides):
+            continue
+        valor = entrada.get("valor")
+        limite = _limite_liberacao_dinamica(valor)
+        try:
+            alvo_txt = formatar_preco(float(valor))
+        except (TypeError, ValueError):
+            alvo_txt = str(valor)
+        linhas_bloqueados.append(f"🚫 {html.escape(termo)} até {alvo_txt} (libera até {formatar_preco(limite)})")
+        descritores.append({"tipo": "bloqueado_ate", "termo": termo})
+
+    for categoria, rotulo in CATEGORIAS_FIXAS_PAINEL:
+        if _categoria_coberta_por_overrides(categoria, overrides):
+            continue
+        linhas_bloqueados.append(f"🚫 {html.escape(rotulo)} (só bug)")
+        descritores.append({
+            "tipo": "categoria",
+            "categoria": categoria,
+            "termo_override": _CATEGORIA_PARA_TERMO_PAINEL.get(categoria, rotulo),
+            "label": rotulo,
+            "locked": True,
+        })
+
+    vistos_override = set()
+    for termo in overrides:
+        termo = str(termo or "").strip()
+        chave = _normalizar_para_termos(termo)
+        if not termo or not chave or chave in vistos_override:
+            continue
+        vistos_override.add(chave)
+        linhas_liberados.append(f"✅ {html.escape(termo)} (liberado)")
+        descritores.append({"tipo": "override", "termo": termo})
+
+    for alerta in alertas:
+        termo = str(alerta.get("termo") or "").strip()
+        alerta_id = str(alerta.get("id") or "").strip()
+        if not termo or not alerta_id:
+            continue
+        ativo = bool(alerta.get("ativo", True))
+        alvo_txt = "apenas BUG" if _alerta_apenas_bug(alerta) else formatar_preco(float(alerta.get("preco_alvo") or 0))
+        if ativo:
+            linhas_alertas.append(f"✅ {html.escape(termo)} (monitorando — alvo {alvo_txt})")
+        else:
+            linhas_alertas.append(f"🚫 {html.escape(termo)} (monitoramento pausado — alvo {alvo_txt})")
+        descritores.append({"tipo": "alerta", "id": alerta_id, "termo": termo, "ativo": ativo})
+
+    linhas = ["📋 <b>Comandos e filtros deste grupo</b>", ""]
+    linhas.append("🚫 <b>Bloqueados</b>")
+    linhas.extend(linhas_bloqueados or ["Nenhum bloqueio ativo."])
+    linhas.append("")
+    linhas.append("✅ <b>Liberados</b>")
+    linhas.extend(linhas_liberados or ["Nenhum item liberado."])
+    linhas.append("")
+    linhas.append("🔔 <b>Monitoramentos</b>")
+    linhas.extend(linhas_alertas or ["Nenhum monitoramento ativo."])
+    texto = "\n".join(linhas)
+
+    teclado = []
+    for indice, desc in enumerate(descritores):
+        tipo = desc.get("tipo")
+        if tipo == "override":
+            rotulo = desc.get("termo") or ""
+            alternar = "✅"
+        elif tipo == "alerta":
+            rotulo = desc.get("termo") or ""
+            alternar = "✅" if desc.get("ativo") else "🚫"
+        else:
+            rotulo = desc.get("label") or desc.get("termo") or ""
+            alternar = "🚫"
+        curto = str(rotulo).strip()
+        if len(curto) > 28:
+            curto = curto[:27].rstrip() + "…"
+        teclado.append([
+            {"text": f"{alternar} {curto}", "callback_data": f"cmd:toggle:{indice}"},
+            {"text": f"🗑️ {curto}", "callback_data": f"cmd:remove:{indice}"},
+        ])
+    return texto[:4096], {"inline_keyboard": teclado}, descritores
+
+
+def _aplicar_acao_painel(chat_id, escopo_chat, desc, acao):
+    tipo = desc.get("tipo")
+    if tipo == "alerta":
+        alerta_id = desc.get("id")
+        if acao == "remove":
+            return _remover_alerta_monitorado(alerta_id, chat_id=escopo_chat)
+        _atualizar_alerta_monitorado(alerta_id, chat_id=escopo_chat, ativo=not bool(desc.get("ativo")))
+        return True
+    if tipo == "override":
+        termo = desc.get("termo")
+        if acao == "remove":
+            removeu = _remover_termo_dos_filtros(termo, chat_id=escopo_chat)
+            if not removeu:
+                removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
+            if removeu:
+                salvar_filtros_dinamicos()
+            return removeu
+        removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
+        if removeu:
+            salvar_filtros_dinamicos()
+        return removeu
+    if tipo == "categoria":
+        termo = desc.get("termo_override") or desc.get("label")
+        if acao == "remove":
+            return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
+        if desc.get("locked"):
+            return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
+        removeu = _remover_override_especifico(termo, chat_id=escopo_chat)
+        if removeu:
+            salvar_filtros_dinamicos()
+        return removeu
+    if tipo in ("bloqueado_total", "bloqueado_ate"):
+        termo = desc.get("termo")
+        if acao == "remove":
+            removeu = _remover_termo_dos_filtros(termo, chat_id=escopo_chat)
+            if removeu:
+                salvar_filtros_dinamicos()
+            return removeu
+        return _adicionar_liberacao_override(termo, chat_id=escopo_chat, remover_bloqueios=False)
+    return False
+
+
+def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
     cmd, args = _extrair_comando_bot(texto)
     if not cmd:
         return None
     resposta = ""
+    escopo_chat = chat_id if _grupo_convidado_ativo(chat_id) else None
+
+    if cmd in ("ativar_grupo", "desativar_grupo"):
+        if not _usuario_eh_admin(user_id):
+            resposta = "⛔ Apenas o administrador pode usar este comando."
+        elif cmd == "ativar_grupo":
+            if not args:
+                resposta = "❌ Uso: <code>/ativar_grupo &lt;chat_id&gt;</code>"
+            else:
+                resposta = ativar_grupo_telegram(args.split()[0])
+        else:
+            alvo = args.split()[0] if args else (escopo_chat or "")
+            if not alvo:
+                resposta = "❌ Uso: <code>/desativar_grupo &lt;chat_id&gt;</code>"
+            else:
+                resposta = desativar_grupo_telegram(alvo)
+        if resposta:
+            _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+        return resposta
+
+    if cmd not in ("start", "ajuda", "help") and user_id is not None and not _chat_comandos_autorizado(chat_id):
+        resposta = "⛔ Este grupo não está autorizado a usar os comandos do robô."
+        _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
+        return resposta
+
     if cmd in ("start", "ajuda", "help"):
         resposta = AJUDA_COMANDOS
     elif cmd == "bloquear":
-        resposta = executar_comando_bloquear(args)
+        resposta = executar_comando_bloquear(args, chat_id=escopo_chat)
     elif cmd == "desbloquear":
-        resposta = executar_comando_desbloquear(args, liberar_override=False)
+        resposta = executar_comando_desbloquear(args, liberar_override=False, chat_id=escopo_chat)
     elif cmd in ("liberar", "desbloquear_override"):
-        resposta = executar_comando_desbloquear(args, liberar_override=True)
+        resposta = executar_comando_desbloquear(args, liberar_override=True, chat_id=escopo_chat)
+    elif cmd in ("comandos", "painel"):
+        texto_painel, teclado, _ = _montar_painel_comandos(escopo_chat)
+        _bot_enviar_mensagem(chat_id, texto_painel, reply_markup=teclado, reply_to_message_id=message_id)
+        return texto_painel
     elif cmd in ("lista", "filtros"):
-        resposta = executar_comando_listar_filtros()
+        resposta = executar_comando_listar_filtros(chat_id=escopo_chat)
     elif cmd == "monitorando":
-        resposta = executar_comando_monitorando()
+        resposta = executar_comando_monitorando(chat_id=escopo_chat)
     elif cmd == "cancelar":
-        resposta = executar_comando_cancelar(args)
+        resposta = executar_comando_cancelar(args, chat_id=escopo_chat)
     elif cmd == "monitorar":
         if not args:
             _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
@@ -4756,6 +5505,47 @@ def processar_callback_query(callback):
         if cb_id:
             _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(texto)[:200]}, timeout=10)
 
+    escopo_chat = chat_id if _grupo_convidado_ativo(chat_id) else None
+
+    if data.startswith("cmd:"):
+        if from_user and not _chat_comandos_autorizado(chat_id):
+            responder("Este grupo não está autorizado.")
+            return
+        partes = data.split(":")
+        if len(partes) != 3 or not chat_id:
+            responder("Ação inválida.")
+            return
+        acao = partes[1]
+        if acao not in ("toggle", "remove"):
+            responder("Ação inválida.")
+            return
+        try:
+            indice = int(partes[2])
+        except (TypeError, ValueError):
+            responder("Ação inválida.")
+            return
+        _, _, descritores = _montar_painel_comandos(escopo_chat)
+        if indice < 0 or indice >= len(descritores):
+            responder("Painel desatualizado. Use /comandos novamente.")
+            return
+        aplicou = _aplicar_acao_painel(chat_id, escopo_chat, descritores[indice], acao)
+        novo_texto, novo_teclado, _ = _montar_painel_comandos(escopo_chat)
+        editado = False
+        if message_id:
+            res = _bot_api("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": novo_texto,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": novo_teclado,
+            }, timeout=15)
+            editado = bool(res)
+        if not editado:
+            _bot_enviar_mensagem(chat_id, novo_texto, reply_markup=novo_teclado)
+        responder("Atualizado." if aplicou else "Nada mudou.")
+        return
+
     if not data.startswith("mon:"):
         responder("Ação desconhecida.")
         return
@@ -4765,6 +5555,10 @@ def processar_callback_query(callback):
         return
     acao, token = partes[1], partes[2]
     sessao = _obter_sessao_monitoramento(token)
+    sessao_chat = _normalizar_chat_id((sessao or {}).get("chat_id"))
+    if sessao_chat and _normalizar_chat_id(chat_id) != sessao_chat:
+        responder("Esta sessão pertence a outro chat.")
+        return
     if acao == "cancelar":
         with MONITOR_SESSOES_LOCK:
             MONITOR_SESSOES.pop(token, None)
@@ -4782,6 +5576,19 @@ def processar_callback_query(callback):
         res = _pedir_valor_exato(chat_id, token, reply_to_message_id=message_id)
         responder("Digite o valor exato." if res else "Não foi possível abrir o campo de valor.")
         return
+    usuario_msg = from_user.get("id")
+    if acao == "bug":
+        alerta = _adicionar_alerta_de_sessao(sessao, "apenas_bug", "BUG", chat_id=chat_id, usuario_id=usuario_msg)
+        with MONITOR_SESSOES_LOCK:
+            MONITOR_SESSOES.pop(token, None)
+        responder("✅ Monitoramento apenas BUG ativado.")
+        if message_id:
+            _bot_api("editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": {"inline_keyboard": []},
+            }, timeout=10)
+        _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta))
+        return
     mapa = {
         "menor": ("menor_preco", float(sessao.get("preco_menor") or 0)),
         "menos5": ("menos_5", round(float(sessao.get("preco_menor") or 0) * 0.95, 2)),
@@ -4791,7 +5598,7 @@ def processar_callback_query(callback):
         responder("Ação inválida.")
         return
     tipo, alvo = mapa[acao]
-    alerta = _adicionar_alerta_de_sessao(sessao, tipo, alvo, chat_id=chat_id, usuario_id=from_user.get("id"))
+    alerta = _adicionar_alerta_de_sessao(sessao, tipo, alvo, chat_id=chat_id, usuario_id=usuario_msg)
     with MONITOR_SESSOES_LOCK:
         MONITOR_SESSOES.pop(token, None)
     responder(f"✅ Monitoramento ativado: {formatar_preco(alvo)}")
@@ -4822,64 +5629,116 @@ def processar_update_telegram(update):
     if not texto.startswith("/"):
         processar_resposta_pendente(chat_id, reply_to_id, texto, msg)
         return
-    processar_comando_texto(chat_id, texto, message_id=msg.get("message_id"))
+    from_user = msg.get("from") or {}
+    user_id = from_user.get("id") if isinstance(from_user, dict) else None
+    processar_comando_texto(chat_id, texto, message_id=msg.get("message_id"), user_id=user_id)
+
+
+def _alertas_para_verificacao():
+    with FILTROS_LOCK:
+        escopos = [(None, [dict(a) for a in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if isinstance(a, dict) and a.get("ativo", True)])]
+        grupos = FILTROS_DINAMICOS.get("grupos") if isinstance(FILTROS_DINAMICOS.get("grupos"), dict) else {}
+        for gid in _chats_grupos_ativos():
+            cfg = grupos.get(gid)
+            if not isinstance(cfg, dict):
+                continue
+            alertas_grupo = [dict(a) for a in (cfg.get("alertas_monitorados") or []) if isinstance(a, dict) and a.get("ativo", True)]
+            if alertas_grupo:
+                escopos.append((gid, alertas_grupo))
+    return escopos
+
+
+def _candidato_alerta_para_destino(termo, alerta, escopo_chat, chat_destino, apenas_bug, alvo, agora, cooldown):
+    resultados = buscar_ofertas_monitoradas(termo)
+    ordenados = sorted(
+        (dict(r) for r in (resultados or []) if isinstance(r, dict)),
+        key=lambda x: (float(x.get("preco") or 0), str(x.get("titulo") or "")),
+    )
+    vouchers = _normalizar_chat_id(chat_id_notebooks_vip())
+    destino_norm = _normalizar_chat_id(chat_destino)
+    ref = alerta.get("preco_referencia")
+    ultimo_ts = float(alerta.get("ultimo_alerta_ts") or 0)
+    ultimo_preco = alerta.get("ultimo_preco_alertado")
+    dentro_cooldown = (agora - ultimo_ts) < cooldown
+
+    for item in ordenados:
+        preco = float(item.get("preco") or 0)
+        if not apenas_bug and preco > round(alvo * 1.02, 2) + 1e-9:
+            break
+        titulo = str(item.get("titulo") or alerta.get("titulo") or termo)
+        link = str(item.get("link") or "").strip()
+        if not link:
+            continue
+        link_envio = _limpar_link_para_envio(link, origem=f"Monitoramento {item.get('origem') or ''}".strip())
+        if not link_envio or not _eh_link_produto_direto(link_envio):
+            continue
+        if eh_notebook_vip(titulo) and destino_norm != vouchers:
+            continue
+        if alerta.get("tipo") == "menor_preco":
+            if ref is not None and preco >= float(ref) - 0.005:
+                continue
+        if dentro_cooldown and (ultimo_preco is None or preco >= float(ultimo_preco) - 0.005):
+            continue
+        escopo_avaliacao = None if eh_notebook_vip(titulo) else escopo_chat
+        ok, _, _, tipo = avaliar_oferta(titulo, preco=preco, chat_id=escopo_avaliacao)
+        if apenas_bug and (not ok or tipo != "bug"):
+            continue
+        candidato = dict(item)
+        candidato["titulo"] = titulo
+        candidato["link"] = link_envio
+        candidato["preco"] = preco
+        candidato["tipo_alerta"] = "bug" if apenas_bug else (tipo if ok else None)
+        return candidato
+    return None
 
 
 def verificar_alertas_monitorados():
-    with FILTROS_LOCK:
-        alertas = [dict(a) for a in (FILTROS_DINAMICOS.get("alertas_monitorados") or []) if a.get("ativo", True)]
     enviados = 0
     agora = time.time()
     cooldown = 6 * 60 * 60
-    for alerta in alertas:
-        try:
-            termo = str(alerta.get("termo") or "").strip()
-            if not termo:
-                continue
-            alvo = float(alerta.get("preco_alvo"))
-            chat_destino = str(alerta.get("chat_id") or "").strip()
-            if not chat_destino:
-                continue
-            resultados = buscar_ofertas_monitoradas(termo)
-            melhor = melhor_resultado_monitoramento(resultados)
-            if not melhor:
-                continue
-            preco = float(melhor.get("preco") or 0)
-            if preco > round(alvo * 1.02, 2) + 1e-9:
-                continue
-            if alerta.get("tipo") == "menor_preco":
-                ref = alerta.get("preco_referencia")
-                if ref is not None and preco >= float(ref) - 0.005:
+    for escopo_chat, alertas in _alertas_para_verificacao():
+        for alerta in alertas:
+            try:
+                termo = str(alerta.get("termo") or "").strip()
+                if not termo:
                     continue
-            ultimo_ts = float(alerta.get("ultimo_alerta_ts") or 0)
-            ultimo_preco = alerta.get("ultimo_preco_alertado")
-            dentro_cooldown = (agora - ultimo_ts) < cooldown
-            if dentro_cooldown and (ultimo_preco is None or preco >= float(ultimo_preco) - 0.005):
-                continue
-            titulo = str(melhor.get("titulo") or alerta.get("titulo") or termo)
-            link = str(melhor.get("link") or "")
-            if not link or not _eh_link_produto_direto(link):
-                continue
-            ok, _, _, tipo = avaliar_oferta(titulo, preco=preco)
-            tipo_alerta = tipo if ok else None
-            origem = str(melhor.get("origem") or alerta.get("origem") or "Oferta")
-            alerta_msg = montar_alerta(
-                titulo, link, preco, origem, tipo=tipo_alerta,
-                canal=f"Fonte: {origem}", preco_antigo=alerta.get("preco_referencia"),
-            )
-            if enviar_telegram(caption=alerta_msg, origem="Monitoramento", foto=melhor.get("foto"), chat_id=chat_destino):
-                enviados += 1
-                _atualizar_alerta_monitorado(
-                    alerta.get("id"),
-                    ultimo_alerta_ts=agora,
-                    ultimo_preco_alertado=preco,
-                    preco_menor=preco,
-                    ultimo_titulo=titulo,
-                    ultimo_link=link,
+                chat_destino = str(alerta.get("chat_id") or "").strip()
+                if not chat_destino:
+                    continue
+                if escopo_chat and _normalizar_chat_id(chat_destino) != escopo_chat:
+                    continue
+                apenas_bug = _alerta_apenas_bug(alerta)
+                if apenas_bug:
+                    alvo = 0.0
+                else:
+                    alvo = float(alerta.get("preco_alvo"))
+                melhor = _candidato_alerta_para_destino(
+                    termo, alerta, escopo_chat, chat_destino, apenas_bug, alvo, agora, cooldown,
                 )
-                log.info("Alerta de monitoramento enviado (%s) para chat %s a R$ %.2f", termo, chat_destino, preco)
-        except Exception as e:
-            log.debug("Erro verificando monitoramento %s: %s", alerta.get("id"), e)
+                if not melhor:
+                    continue
+                preco = float(melhor.get("preco") or 0)
+                titulo = str(melhor.get("titulo") or alerta.get("titulo") or termo)
+                link = str(melhor.get("link") or "")
+                origem = str(melhor.get("origem") or alerta.get("origem") or "Oferta")
+                alerta_msg = montar_alerta(
+                    titulo, link, preco, origem, tipo=melhor.get("tipo_alerta"),
+                    canal=f"Fonte: {origem}", preco_antigo=alerta.get("preco_referencia"),
+                )
+                if enviar_telegram(caption=alerta_msg, origem="Monitoramento", foto=melhor.get("foto"), chat_id=chat_destino):
+                    enviados += 1
+                    _atualizar_alerta_monitorado(
+                        alerta.get("id"),
+                        chat_id=escopo_chat,
+                        ultimo_alerta_ts=agora,
+                        ultimo_preco_alertado=preco,
+                        preco_menor=preco,
+                        ultimo_titulo=titulo,
+                        ultimo_link=link,
+                    )
+                    log.info("Alerta de monitoramento enviado (%s) para chat %s a R$ %.2f", termo, chat_destino, preco)
+            except Exception as e:
+                log.debug("Erro verificando monitoramento %s: %s", alerta.get("id"), e)
     return enviados
 
 
