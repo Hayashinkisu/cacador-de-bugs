@@ -2,7 +2,7 @@
   "preco_maximo": 4000,
   "preco_minimo": 1,
   "preco_maximo_loq": 4300,
-  "bug_extremo_preco_min": 0.5,
+  "bug_extremo_preco_min": 0.0,
   "bug_extremo_preco_max": 150,
   "bug_extremo_ml_preco_max": 120,
   "bug_extremo_ml_desconto_min": 85,
