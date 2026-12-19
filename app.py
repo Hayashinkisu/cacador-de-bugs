@@ -198,7 +198,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v7.2-TURBO Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v8.0 Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -405,7 +405,7 @@ def health():
 
 @app.get("/health")
 def health_check():
-    return {"ok": True, "status": "ok", "versao": "v7.2-TURBO"}, 200
+    return {"ok": True, "status": "ok", "versao": BOT_VERSION}, 200
 
 
 def motor_keepalive_render():
@@ -4053,9 +4053,19 @@ async def motor_telegram():
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
+            async def _loop_varredor_telethon_60s():
+                while True:
+                    try:
+                        await asyncio.sleep(60)
+                        await _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e_scan:
+                        log.warning("Erro no polling 60s Telethon (isolado): %s", e_scan)
+
             task_scanner = asyncio.create_task(
-                asyncio.sleep(0),
-                name="varredor-canais-telethon-desativado-v7.2",
+                _loop_varredor_telethon_60s(),
+                name="varredor-canais-telethon-60s",
             )
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
@@ -5745,7 +5755,7 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
-    log.info("Ciclo continuo v7.2-TURBO ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).")
+    log.info("Ciclo continuo %s ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).", BOT_VERSION)
     while True:
         try:
             novos, total = executar_ciclo_rapido_uma_vez()
@@ -6873,6 +6883,7 @@ def _backup_filtros_fixado():
                 },
                 timeout=15,
             )
+            return True
         if not res:
             anterior = _BACKUP_MSG_ID
             res = _bot_api(
@@ -8028,7 +8039,9 @@ def _montar_itens_alertas_painel(chat_id=None):
         if not aid or not termo:
             continue
         if _alerta_apenas_bug(alerta):
-            alvo_txt = "⚡ Só BUG"
+            alvo_txt = "🚨 Só BUG"
+        elif alerta.get("preco_alvo") is None or str(alerta.get("tipo") or "") == "qualquer":
+            alvo_txt = "Qualquer valor"
         else:
             try:
                 alvo_txt = formatar_preco(float(alerta.get("preco_alvo") or 0))
@@ -8063,16 +8076,16 @@ def _montar_painel_comandos(chat_id=None):
         linhas_alertas = "• Nenhum alerta ativo."
 
     texto = (
-        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v7.2]</code>\n\n"
-        "<b>Filtros Dinâmicos:</b>\n"
-        f"{linhas_filtros}\n\n"
+        f"⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[{BOT_VERSION}]</code>\n\n"
         "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
         "• 🚫 cafeteira, livro, brinquedo, comida/limpeza (só bug)\n"
         "• 🚫 ventoinha, ventilador, headset, teclado (só bug)\n"
         "• 🚫 pneu, processador, monitor, peças auto (só bug)\n\n"
         "<b>Alertas Ativos:</b>\n"
         f"{linhas_alertas}\n\n"
-        "Toque no filtro para alternar, em ✏️ para editar preço/faixa ou em 🗑️ para remover:"
+        "<b>Filtros Dinâmicos:</b>\n"
+        f"{linhas_filtros}\n\n"
+        "Toque em ✏️ para editar ou em 🗑️ para remover:"
     )
 
     teclado = []
@@ -8091,17 +8104,18 @@ def _montar_painel_comandos(chat_id=None):
     teclado.append([
         {"text": "🗑 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
+    for alerta in alertas:
+        icone_alerta = "🚨" if alerta.get("apenas_bug") else "🔔"
+        teclado.append([
+            {"text": f"{icone_alerta} {alerta['termo']} ({alerta['alvo']})", "callback_data": f"info_alerta:{alerta['aid']}"},
+            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
+            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
+        ])
     for item in filtros:
         teclado.append([
             {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
             {"text": "✏️", "callback_data": f"edit_dyn:{item['fid']}"},
             {"text": "🗑️", "callback_data": f"del_dyn:{item['fid']}"},
-        ])
-    for alerta in alertas:
-        teclado.append([
-            {"text": f"🔔 {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
-            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
-            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
         ])
 
     return texto, {"inline_keyboard": teclado}, {"filtros": filtros, "alertas": alertas}
@@ -9002,7 +9016,7 @@ def iniciar_motores():
         t_bot.start()
         t_alertas = threading.Thread(target=motor_alertas_monitorados, name="motor-alertas-monitorados", daemon=True)
         t_alertas.start()
-    log.info("Motores v7.2-TURBO iniciados (ciclo 8s + keepalive + TG MTProto + painel).")
+    log.info("Motores %s iniciados (ciclo 8s + keepalive + TG MTProto + painel).", BOT_VERSION)
 
 
 if __name__ == "__main__":

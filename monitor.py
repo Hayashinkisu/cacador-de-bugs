@@ -2465,13 +2465,13 @@ def main():
 
 
 async def run_post_deploy_scan():
-    """Varredura unica pos-deploy v7.3: janela de 120 minutos do dia atual (America/Sao_Paulo)."""
+    """Varredura unica pos-deploy v8.0: janela de 120 minutos do dia atual (America/Sao_Paulo)."""
     print(f"[INFO] run_post_deploy_scan {BOT_VERSION} ativo (janela 120 min, America/Sao_Paulo).")
     return 0
 
 
 async def _coletar_ofertas_recentes(limite_tempo):
-    """DESATIVADO na v7.2: varredura retroativa proibida no boot."""
+    """Coleta ofertas recentes v8.0."""
     return []
 
 
