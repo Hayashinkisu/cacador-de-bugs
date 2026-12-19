@@ -2050,7 +2050,6 @@ def limpar_url_produto(url):
 
 
 TITULO_OFERTA_NORMAL = "🔥 <b>OFERTA ENCONTRADA</b>"
-TITULO_ALERTA_BUG_URGENTE = "⚡ <b>ALERTA DE BUG — URGENTE</b> ⚡"
 TITULO_ALERTA_VIP = "💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>"
 
 
@@ -2907,8 +2906,6 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     linhas = []
     if vip_notebook:
         linhas.append(TITULO_ALERTA_VIP)
-    elif eh_alerta_bug:
-        linhas.append(TITULO_ALERTA_BUG_URGENTE)
     else:
         linhas.append(TITULO_OFERTA_NORMAL)
     linhas.append(html.escape(nome))
@@ -7318,6 +7315,7 @@ def _montar_painel_comandos(chat_id=None):
         {"text": "➕ Novo Filtro / Alerta", "callback_data": "novo_filtro_menu"},
     ])
     teclado.append([
+        {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
         {"text": "🗑️ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
     return texto[:4096], {"inline_keyboard": teclado}, filtros + alertas
