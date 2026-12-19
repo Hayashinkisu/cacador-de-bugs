@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.6"
+BOT_VERSION = "v8.7"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -996,10 +996,11 @@ def _filtro_em_override(texto, chat_id=None):
 
 _TERMOS_JOGO_PLATAFORMAS_DYN = [
     "jogo", "jogos", "game", "games", "jogos de pc", "midia fisica",
+    "playstation", "ps4", "ps5", "xbox", "nintendo", "switch",
     "steam", "nuuvem", "epic games", "epic", "gog", "ubisoft", "ea app",
-    "playstation", "playstation store", "ps4", "ps5", "xbox", "xbox live",
-    "xbox one", "xbox series", "nintendo", "nintendo switch", "switch",
-    "game pass", "eshop", "dlc", "gift card",
+    "xbox live", "xbox one", "xbox series", "playstation store",
+    "nintendo switch", "game pass", "eshop", "dlc", "gift card",
+    "helldivers", "ea fc", "fifa", "gta", "resident evil",
 ]
 
 
@@ -1009,10 +1010,15 @@ def _termo_dyn_e_jogo(termo):
 
 
 def _termo_dyn_combina(termo, texto):
-    """v8.6: travas compostas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas."""
+    """v8.7: travas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas/titulos."""
     if _contem_termo(texto, [termo]):
         return True
     if _termo_dyn_e_jogo(termo) and _contem_termo(texto, _TERMOS_JOGO_PLATAFORMAS_DYN):
+        try:
+            if eh_console_valido(texto):
+                return False
+        except Exception:
+            pass
         return True
     return False
 
@@ -1454,10 +1460,10 @@ TERMOS_FORA_NICHO = [
 
 TERMOS_JOGOS_TITULOS = [
     "god of war", "ragnarok", "spider man", "the last of us", "horizon",
-    "gran turismo", "ea sports fc", "fifa", "hogwarts", "resident evil",
+    "gran turismo", "ea sports fc", "ea fc", "fifa", "hogwarts", "resident evil",
     "mortal kombat", "final fantasy", "cyberpunk", "gta", "zelda", "mario",
     "pokemon", "wukong", "call of duty", "assassin s creed", "assassins creed",
-    "elden ring",
+    "elden ring", "helldivers",
 ]
 
 TERMOS_JOGO_BLOQUEIO_ABSOLUTO = TERMOS_JOGOS_TITULOS + [
@@ -1474,6 +1480,14 @@ TERMOS_JOGOS = TERMOS_JOGO_BLOQUEIO_ABSOLUTO + [
 
 TERMOS_PLATAFORMA_CONSOLE = [
     "ps5", "ps 5", "playstation 5", "playstation5", "xbox series", "nintendo switch",
+]
+
+# v8.7: termos de jogos/plataformas usados no matching case-insensitive e sem acentos
+TERMOS_JOGOS_V87 = TERMOS_JOGO_BLOQUEIO_ABSOLUTO + [
+    "jogo", "jogos", "game", "games", "playstation", "ps4", "ps5",
+    "xbox", "nintendo", "switch", "steam", "nuuvem", "epic games",
+    "gog", "game pass", "midia fisica", "helldivers", "ea fc",
+    "fifa", "gta", "resident evil",
 ]
 
 TERMOS_NAO_PRODUTO = [
@@ -1514,12 +1528,11 @@ def eh_console_valido(texto):
 
 
 def item_de_jogo_bloqueado(texto):
-    """Bloqueio absoluto de jogos e lojas de games.
+    """v8.7: bloqueio de jogos/lojas/plataformas (case-insensitive, sem acentos).
 
-    Excecoes: console fisico (console/bundle + plataforma) sem termos de jogo/steam
-    e ofertas que sejam bug explicito, gratis (R$ 0,00) ou desconto >= 65%.
+    Unica excecao de hardware: console fisico (console/bundle + plataforma).
     """
-    if not _contem_termo(texto, TERMOS_JOGO_BLOQUEIO_ABSOLUTO):
+    if not _contem_termo(texto, TERMOS_JOGOS_V87):
         return False
     if eh_console_valido(texto):
         return False
@@ -1527,23 +1540,20 @@ def item_de_jogo_bloqueado(texto):
 
 
 def _jogo_pode_passar(texto, preco, preco_antigo=None):
-    """v8.6: jogos so passam se forem bug/grátis ou com desconto >= 65%."""
+    """v8.7: jogo so passa se for R$ 0,00 / GRATIS / 100% OFF (nunca pago)."""
     try:
-        if tem_sinal_bug_explicito(texto):
+        if float(preco) <= 0.01:
             return True
-    except Exception:
+    except (TypeError, ValueError):
         pass
-    try:
-        p = float(preco)
-    except (TypeError, ValueError):
-        return False
-    if p <= 0.01:
+    tn = _normalizar_para_termos(texto)
+    if "de graca" in tn:
         return True
-    try:
-        pa = float(preco_antigo)
-    except (TypeError, ValueError):
-        return False
-    if pa > 0 and (pa - p) / pa >= 0.65:
+    if re.search(r"(?<!frete )\bgratis\b", tn):
+        return True
+    if re.search(r"\b100\s*(?:%|porcento)?\s*off\b", tn):
+        return True
+    if re.search(r"\br\s*0\s*0{1,2}\b", tn):
         return True
     return False
 
@@ -3453,6 +3463,21 @@ def enviar_telegram(
         preco_num = None
     link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
 
+    # v8.7: trava de saida global - jogos bloqueados (so gratis) + filtros dinamicos obrigatorios
+    if not eh_teste_manual:
+        _txt_trava_saida = f"{titulo_eff} {conteudo_msg}".strip()
+        if (
+            item_de_jogo_bloqueado(_txt_trava_saida)
+            and not _filtro_em_override("jogos / midia fisica", chat_id=None)
+            and not _jogo_pode_passar(_txt_trava_saida, preco_num)
+        ):
+            log.info("TRAVA JOGOS (saida): bloqueado '%s' preco=%s origem=%s", titulo_eff, preco_num, origem)
+            return False
+        _bloq_saida, _motivo_saida = aplicar_filtros_dinamicos(_txt_trava_saida, preco_num, None, chat_id=None)
+        if _bloq_saida:
+            log.info("TRAVA DINAMICA (saida): bloqueado '%s' (%s) origem=%s", titulo_eff, _motivo_saida, origem)
+            return False
+
     # TRAVA OBRIGATORIA 3: Validacao online antes de disparar bug ou preco muito baixo
     if not eh_teste_manual and link_eff and _host_url(link_eff):
         host_loja = _host_url(link_eff).lower()
@@ -3944,6 +3969,14 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 desfazer_reserva_produto(assinatura_prod, reserva_prod)
                 return False
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+            # v8.7: trava obrigatoria - filtros dinamicos antes de qualquer envio Telethon
+            _bloq_dyn_tg, _motivo_dyn_tg = aplicar_filtros_dinamicos(
+                texto, preco, preco_antigo_q, chat_id=None
+            )
+            if _bloq_dyn_tg:
+                log.info("TRAVA DINAMICA (Telethon): bloqueado (%s) origem=%s", _motivo_dyn_tg, origem)
+                desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                return False
             alerta = formatar_alerta_telegram(
                 texto, link_envio, preco, origem, tipo=tipo, cupom=cupom,
                 link_cupom=link_cupom if link_cupom != link_envio else None, canal=canal,
