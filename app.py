@@ -1,4 +1,4 @@
-﻿# =====================================================================
+# =====================================================================
 # REGRA ABSOLUTA E INVIOLÁVEL DE DESIGN:
 # O design, o texto, os emojis, a estrutura e os 7 botões do painel /comandos
 # estão aprovados e NUNCA devem ser alterados por iniciativa própria.
@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v7.3"
+BOT_VERSION = "v8.0"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -3473,8 +3473,16 @@ def enviar_telegram(
     try:
         r = requests.post(url, json=payload, timeout=15)
         if r.status_code != 200:
-            log.error("Falha Telegram HTTP %s: %s", r.status_code, r.text[:300])
-            return False
+            log.warning("Falha Telegram HTTP %s (%s): %s -> tentando fallback texto puro", r.status_code, origem, r.text[:200])
+            payload_puro = {
+                "chat_id": chat_id,
+                "text": html.unescape(re.sub(r"<[^>]+>", "", (texto or caption or "")))[:4000],
+                "disable_web_page_preview": False,
+            }
+            r = requests.post(url, json=payload_puro, timeout=15)
+            if r.status_code != 200:
+                log.error("Falha Telegram HTTP %s (fallback puro): %s", r.status_code, r.text[:300])
+                return False
         data = r.json()
         if not data.get("ok"):
             log.error("Falha Telegram: %s", data)
@@ -7551,7 +7559,7 @@ def _consumir_pending_resposta(chat_id, reply_to_id):
 def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🔎 <b>Qual produto você quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "text": "🔔 Qual produto você quer monitorar? Envie o nome (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -7565,7 +7573,6 @@ def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     res = _bot_api("sendMessage", payload, timeout=15)
     if isinstance(res, dict) and res.get("message_id"):
         _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_busca"})
-    _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=reply_to_message_id)
     return res
 
 
@@ -8056,12 +8063,12 @@ def _montar_painel_comandos(chat_id=None):
         {"text": "🚨 Só Quando For Bug", "callback_data": "novo_filtro_so_bug"},
     ])
     teclado.append([
-        {"text": "🚫 Bloquear Até Valor", "callback_data": "novo_filtro_bloqueio"},
+        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_bugs_agora"},
         {"text": "⛔ Bloquear Total", "callback_data": "novo_filtro_bloqueio_total"},
     ])
     teclado.append([
         {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
-        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_bugs_agora"},
+        {"text": "🚫 Bloquear Até Valor", "callback_data": "novo_filtro_bloqueio"},
     ])
     teclado.append([
         {"text": "🗑 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
@@ -8265,7 +8272,8 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
 
     def _trabalho():
         try:
-            return _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo_chat)
+            somente_bugs = (callback_data == "pesquisar_bugs_agora")
+            return _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo_chat, somente_bugs=somente_bugs)
         except Exception as e:
             log.error("Erro na pesquisa de bugs em thread: %s", e)
             return None
@@ -8290,11 +8298,12 @@ def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=N
     return t
 
 
-def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None):
+def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None, somente_bugs=True):
     return _executar_varredura_multifonte(
         chat_id=chat_id,
         manual=True,
         escopo_chat=escopo_chat,
+        somente_bugs=somente_bugs,
     )
 
 
@@ -8345,7 +8354,7 @@ def _iniciar_novo_filtro_bloqueio_total(chat_id, reply_to_message_id=None):
 def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
-        "⚡ <b>Pesquisar Só Bugs</b>\nQual produto você quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "🚨 <b>Só Quando For Bug</b>\nQual produto você quer monitorar exclusivamente em modo BUG? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "Nome do produto",
         {"acao": "novo_alerta_so_bug"},
         reply_to_message_id=reply_to_message_id,
