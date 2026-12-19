@@ -58,3 +58,12 @@ PENDENTE
   - Validacao: py_compile OK e test_v5_final.py PASS (12 travas, variacoes, overrides, painel, botao, fluxo ForceReply/so_bug, cooldown 4s, threads nao bloqueantes); temporario removido.
   - Publicacao: commit "Zero delay com threads/cooldown, restaura 12 travas padrao e adiciona Pesquisar Somente Bug" enviado para main.
   - PENDENTE: conferir no Render pos-deploy o comportamento real do /status, painel, varredura em thread e cooldown.
+
+- ATUALIZACAO 2026-12-18 (v6.0-TURBO):
+  - Ciclo continuo proprio em thread daemon a cada 8s com ThreadPoolExecutor(max_workers=8), requisicoes timeout=5s e isolamento de falhas por fonte; fontes Pelando/Promobit modernizadas e fallback por loja (Shopee, Mercado Livre, Amazon e Magalu).
+  - Telethon com reconexao automatica infinita (sleep 3s), varredor ativo das ultimas 25 mensagens por canal monitorado, exclusao do grupo Notebooks VIP (-5394310388) e deduplicacao por msg/canal/hash de texto; telemetria de status e keep-alive Render (/health a cada 180s).
+  - Comando /varredura e sinonimo sem barra: resposta imediata padronizada, execucao em thread daemon com cooldown de 10s, cinco frentes em paralelo, funil oficial de filtros, links diretos de loja, limite de 10 envios com intervalo de 0.8s e resumo final com contagem.
+  - /status exibido em v6.0-TURBO com ciclo 8s, tempo desde ultima execucao, estado do Telethon (Conectado/Reconectando), ultima oferta analisada e ultima oferta postada.
+  - Corrigida resolucao de links diretos Amazon/ML sem esquema (limpar_url_produto) e normalizacao de tracking; painel /comandos v5 preservado.
+  - Validacao: py_compile OK e test_v6_turbo.py com 51 PASS / 0 FAIL (tempo real de varredura 5.02s, 21 analisadas, 20 bloqueadas, 1 aprovada e 1 enviada com link direto); teste temporario removido.
+  - Publicacao: commit v6.0-TURBO enviado para main. PENDENTE: conferir logs do Render pos-deploy e confirmar /status e /varredura no grupo de producao.
