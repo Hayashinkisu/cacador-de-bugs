@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.3"
+BOT_VERSION = "v8.4"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -198,7 +198,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v8.3 Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v8.4 Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -2353,8 +2353,8 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     loq = eh_lenovo_loq(nome_limpo)
     notebook_ctx = contem_palavra_chave_notebook(nome_limpo) or eh_notebook_vip(nome_limpo)
 
-    # BLOQUEIO ABSOLUTO DE JOGOS (sem excecao de preco/desconto)
-    if item_de_jogo_bloqueado(nome_limpo) or item_de_jogo_bloqueado(t):
+    # BLOQUEIO DE JOGOS (respeita liberacao na aba Travas & Bloqueios)
+    if (item_de_jogo_bloqueado(nome_limpo) or item_de_jogo_bloqueado(t)) and not _filtro_em_override("jogos / midia fisica", chat_id=chat_id):
         return False, preco, "jogo_bloqueado", None
 
     # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
@@ -2376,8 +2376,8 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     if _contem_termo(nome_limpo, TERMOS_NAO_PRODUTO):
         return False, preco, "nao_produto", None
 
-    # Trava absoluta: acessorios baratos de SSD/hardware nunca viram bug.
-    if _eh_acessorio_hardware_proibido(nome_limpo) or _eh_acessorio_hardware_proibido(t):
+    # Trava de acessorios baratos de SSD/hardware (respeita liberacao na aba Travas & Bloqueios).
+    if (_eh_acessorio_hardware_proibido(nome_limpo) or _eh_acessorio_hardware_proibido(t)) and not _filtro_em_override("acessorio / peca", chat_id=chat_id):
         return False, preco, "acessorio_hardware_proibido", None
 
     override_ativo = _filtro_em_override(nome_limpo, chat_id=chat_id) or _filtro_em_override(t, chat_id=chat_id)
@@ -2431,12 +2431,12 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
             return True, preco, "promocao_geral", None
         return False, preco, "sem_preco", None
 
-    # Superfluos baratos (nunca enviar)
-    if eh_superfluo(nome_limpo):
+    # Superfluos baratos (respeita liberacao na aba Travas & Bloqueios)
+    if eh_superfluo(nome_limpo) and not _filtro_em_override("superfluo", chat_id=chat_id):
         return False, preco, "superfluo", None
 
-    # Nao pode ser acessorio/peca (capa, cabo, pelicula, suporte, controle, reparo etc.)
-    if eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
+    # Acessorios/pecas (respeita liberacao na aba Travas & Bloqueios)
+    if (eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo)) and not _filtro_em_override("acessorio / peca", chat_id=chat_id):
         return False, preco, "acessorio_ou_peca", None
 
     # REGRA EXCLUSIVA - MODELOS DE NOTEBOOK DO GRUPO NOTEBOOKS VIP
@@ -3787,6 +3787,35 @@ def _limpar_runtime_telethon(client=None):
         _TELETHON_RUNTIME["entidades"] = []
 
 
+def _extrair_urls_mensagem_telethon(msg, texto=""):
+    urls = []
+    vistos = set()
+    def _add(u):
+        s = str(u or "").strip().rstrip(".,;)")
+        if s.startswith(("http://", "https://")) and s not in vistos:
+            vistos.add(s)
+            urls.append(s)
+    for u in re.findall(r"https?://[^\s)>\"]+", str(texto or "")):
+        _add(u)
+    try:
+        for ent in (getattr(msg, "entities", None) or []):
+            u = getattr(ent, "url", None)
+            if u:
+                _add(u)
+    except Exception:
+        pass
+    try:
+        rm = getattr(msg, "reply_markup", None)
+        for row in (getattr(rm, "rows", None) or []):
+            for btn in (getattr(row, "buttons", None) or []):
+                u = getattr(btn, "url", None)
+                if u:
+                    _add(u)
+    except Exception:
+        pass
+    return urls
+
+
 async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_bytes=None):
     try:
         chat_id_ev = getattr(chat, "id", None)
@@ -3834,11 +3863,12 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             link = ""
             origem = f"Telegram {titulo}"
             canal = f"@{titulo}" if titulo else origem
-        link_ext = extrair_primeiro_link(texto)
+        urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
+        link_ext = urls_msg[0] if urls_msg else extrair_primeiro_link(texto)
         link_cupom = extrair_link_cupom(texto)
         link_final = link_cupom if (link_cupom and "cupom" in normalizar(texto[:50]).lower()) else (link_ext or link)
         if link_cupom and link_cupom == link_final:
-            outros = [u.rstrip(".,;)") for u in re.findall(r"https?://[^\s)>\"]+", texto) if u.rstrip(".,;)") != link_cupom]
+            outros = [u for u in urls_msg if u != link_cupom]
             link_prod = outros[0] if outros else link
         else:
             link_prod = link_ext or link
@@ -3852,7 +3882,8 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 return False
             if not assinatura_prod and ja_enviado(chave):
                 return False
-            link_envio = _limpar_link_para_envio(link_prod or link_ext or link, origem=origem)
+            link_bruto_envio = link_prod or link_ext or link
+            link_envio = _limpar_link_para_envio(link_bruto_envio, origem=origem) or limpar_url_produto(link_bruto_envio) or link_bruto_envio
             if not link_envio:
                 log.info("Oferta Telegram descartada sem link valido de loja (%s): %s", origem, link_prod)
                 desfazer_reserva_produto(assinatura_prod, reserva_prod)
@@ -3926,7 +3957,8 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 else:
                     ts_msg = time.time()
                 link_msg = f"https://t.me/{username}/{getattr(msg, 'id', '')}" if username else ""
-                link = extrair_primeiro_link(texto) or link_msg
+                urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
+                link = (urls_msg[0] if urls_msg else "") or extrair_primeiro_link(texto) or link_msg
                 out.append({
                     "texto": texto,
                     "link": link,
@@ -4065,19 +4097,19 @@ async def motor_telegram():
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
-            async def _loop_varredor_telethon_45s():
+            async def _loop_varredor_telethon_30s():
                 while True:
                     try:
-                        await asyncio.sleep(45)
+                        await asyncio.sleep(30)
                         await _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e_scan:
-                        log.warning("Erro no polling 45s Telethon (isolado): %s", e_scan)
+                        log.warning("Erro no polling 30s Telethon (isolado): %s", e_scan)
 
             task_scanner = asyncio.create_task(
-                _loop_varredor_telethon_45s(),
-                name="varredor-canais-telethon-45s",
+                _loop_varredor_telethon_30s(),
+                name="varredor-canais-telethon-30s",
             )
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
@@ -6206,9 +6238,9 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
     destino_resumo = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if destino_resumo:
         try:
-            if somente_bugs and ofertas_postadas == 0:
+            if somente_bugs and ofertas_postadas == 0 and total_enviadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "SEM BUGS NO MOMENTO")
-            elif manual and ofertas_postadas == 0:
+            elif manual and not somente_bugs and ofertas_postadas == 0 and total_enviadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "Nenhuma promoção nova encontrada nas últimas 2h.")
             elif not manual:
                 _bot_enviar_mensagem(destino_resumo, _montar_resumo_varredura(resultado))
@@ -8080,6 +8112,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     "cafeteira", "livro", "brinquedo", "comida/limpeza",
     "ventoinha", "ventilador", "headset", "teclado",
     "pneu", "processador", "monitor", "peças auto",
+    "jogos / mídia física", "acessório / peça", "supérfluo",
 ]
 
 
@@ -8394,11 +8427,30 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
         log.warning("Pesquisa de bugs: falha enviando aviso imediato: %s", e)
 
     def _trabalho():
+        somente_bugs = (callback_data == "pesquisar_bugs_agora")
         try:
-            somente_bugs = (callback_data == "pesquisar_bugs_agora")
-            return _executar_pesquisa_bugs_agora(chat_id, escopo_chat=escopo_chat, somente_bugs=somente_bugs)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(_executar_pesquisa_bugs_agora, chat_id, escopo_chat, somente_bugs)
+                return fut.result(timeout=45)
+        except concurrent.futures.TimeoutError:
+            log.warning("Pesquisa (%s) atingiu timeout de 45s.", callback_data)
+            try:
+                _bot_enviar_mensagem(
+                    chat_id,
+                    "SEM BUGS NO MOMENTO" if somente_bugs else "Nenhuma promoção nova encontrada nas últimas 2h.",
+                )
+            except Exception:
+                pass
+            return None
         except Exception as e:
-            log.error("Erro na pesquisa de bugs em thread: %s", e)
+            log.error("Erro na pesquisa (%s) em thread: %s", callback_data, e)
+            try:
+                _bot_enviar_mensagem(
+                    chat_id,
+                    "SEM BUGS NO MOMENTO" if somente_bugs else "Nenhuma promoção nova encontrada nas últimas 2h.",
+                )
+            except Exception:
+                pass
             return None
         finally:
             _liberar_varredura_cooldown(chat_id)
