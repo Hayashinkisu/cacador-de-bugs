@@ -28,6 +28,8 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
+BOT_VERSION = "v7.0"
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -93,10 +95,10 @@ _TELEMETRIA_V6_LOCK = threading.Lock()
 _TELEMETRIA_V6 = {
     "ultimo_ciclo_ts": 0.0,
     "telethon_status": "reconectando",
-    "ultima_oferta_analisada_titulo": "—",
-    "ultima_oferta_analisada_hora": "—",
-    "ultima_oferta_postada_titulo": "—",
-    "ultima_oferta_postada_hora": "—",
+    "ultima_oferta_analisada_titulo": "â€”",
+    "ultima_oferta_analisada_hora": "â€”",
+    "ultima_oferta_postada_titulo": "â€”",
+    "ultima_oferta_postada_hora": "â€”",
 }
 _VARREDURA_COOLDOWN = {}
 _VARREDURA_COOLDOWN_LOCK = threading.Lock()
@@ -116,10 +118,10 @@ def _limpar_texto_telemetria(texto, limite=95):
     linhas = [ln for ln in linhas if ln]
     candidatas = [
         ln for ln in linhas
-        if not ln.startswith(("⚡", "🚨", "💻", "🔔", "📉", "✅", "❌", "⚠️", "🤖", "⏱️", "📡", "🔎", "📤", "•"))
+        if not ln.startswith(("âš¡", "ðŸš¨", "ðŸ’»", "ðŸ””", "ðŸ“‰", "âœ…", "âŒ", "âš ï¸", "ðŸ¤–", "â±ï¸", "ðŸ“¡", "ðŸ”Ž", "ðŸ“¤", "â€¢"))
     ]
     titulo = candidatas[0] if candidatas else (linhas[0] if linhas else "")
-    return (titulo or "—")[:limite]
+    return (titulo or "â€”")[:limite]
 
 
 def _registrar_oferta_analisada_telemetria(titulo):
@@ -148,18 +150,18 @@ def montar_status_v6():
         dados = dict(_TELEMETRIA_V6)
     ts_ciclo = float(dados.get("ultimo_ciclo_ts") or 0)
     segundos = max(0, int(time.time() - ts_ciclo)) if ts_ciclo else 0
-    status_tg = "🟢 Conectado" if dados.get("telethon_status") == "conectado" else "🟡 Reconectando"
-    titulo_analisada = html.escape(str(dados.get("ultima_oferta_analisada_titulo") or "—"))
-    hora_analisada = html.escape(str(dados.get("ultima_oferta_analisada_hora") or "—"))
-    titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
-    hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
+    status_tg = "ðŸŸ¢ Conectado" if dados.get("telethon_status") == "conectado" else "ðŸŸ¡ Reconectando"
+    titulo_analisada = html.escape(str(dados.get("ultima_oferta_analisada_titulo") or "â€”"))
+    hora_analisada = html.escape(str(dados.get("ultima_oferta_analisada_hora") or "â€”"))
+    titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "â€”"))
+    hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "â€”"))
     return (
-        "🤖 <b>Bot Online — Versão v6.0-TURBO Ativa!</b>\n"
-        f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
-        f"(última execução há {segundos}s)\n"
-        f"📡 Listener Canais (Telethon): {status_tg}\n"
-        f"🔎 Última oferta analisada: {titulo_analisada} ({hora_analisada})\n"
-        f"📤 Última oferta postada: {titulo_postada} ({hora_postada})"
+        "ðŸ¤– <b>Bot Online â€” VersÃ£o v6.0-TURBO Ativa!</b>\n"
+        f"â±ï¸ Ciclo automÃ¡tico: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
+        f"(Ãºltima execuÃ§Ã£o hÃ¡ {segundos}s)\n"
+        f"ðŸ“¡ Listener Canais (Telethon): {status_tg}\n"
+        f"ðŸ”Ž Ãšltima oferta analisada: {titulo_analisada} ({hora_analisada})\n"
+        f"ðŸ“¤ Ãšltima oferta postada: {titulo_postada} ({hora_postada})"
     )
 
 
@@ -278,7 +280,7 @@ def _salvar_alertados():
 
 
 def _carregar_historico_enviados():
-    """Carrega histórico de enviados normalizados com validade de 24h."""
+    """Carrega histÃ³rico de enviados normalizados com validade de 24h."""
     global _HISTORICO_DATA_INVALIDA
     try:
         if not HISTORICO_ENVIADOS_PATH.exists():
@@ -311,8 +313,8 @@ def _salvar_historico_enviados(data):
 
 
 def _gerar_chave_canonica(titulo, preco):
-    """Gera chave canônica para deduplicação blindada.
-    Formato: titulo_sem_acentos_minusculas_stopwords|preço_inteiro
+    """Gera chave canÃ´nica para deduplicaÃ§Ã£o blindada.
+    Formato: titulo_sem_acentos_minusculas_stopwords|preÃ§o_inteiro
     Ex: light_bar_led_monitor|20
     """
     stop_words = {
@@ -323,7 +325,7 @@ def _gerar_chave_canonica(titulo, preco):
     significativas = [t for t in tokens if t not in stop_words and len(t) >= 3]
     # Pega as 4 primeiras palavras significativas
     sig = significativas[:4]
-    # Extrai preço inteiro
+    # Extrai preÃ§o inteiro
     preco_str = str(int(round(para_numero(preco) or 0)))
     return f"{'_'.join(sig)}|{preco_str}"
 
@@ -362,7 +364,7 @@ def motor_keepalive_render():
 
 @app.get("/teste")
 def teste():
-    msg = "✅ TESTE CONCLUÍDO: Robô de Ofertas dos Nichos (Informática, Celulares, Eletrônicos, Eletrodomésticos e Móveis) online 24h no Render!"
+    msg = "âœ… TESTE CONCLUÃDO: RobÃ´ de Ofertas dos Nichos (InformÃ¡tica, Celulares, EletrÃ´nicos, EletrodomÃ©sticos e MÃ³veis) online 24h no Render!"
     ok = enviar_telegram(msg, origem="teste-manual")
     status = 200 if ok else 500
     return {"ok": bool(ok), "mensagem": msg}, status
@@ -412,26 +414,26 @@ def carregar_config():
             "galaxy book", "inspiron", "thinkpad", "aspire", "zenbook",
         ],
         "palavras_bug_explicito": [
-            "erro de preço", "erro de preco", "preço errado", "preco errado",
-            "bugou", "bug de preço", "bug de preco",
+            "erro de preÃ§o", "erro de preco", "preÃ§o errado", "preco errado",
+            "bugou", "bug de preÃ§o", "bug de preco",
         ],
         "palavras_alto_valor": [
             "guarda-roupa", "guarda roupa", "roupeiro", "monitor", "notebook", "macbook",
-            "tv", "smart tv", "iphone", "smartphone", "celular", "geladeira", "fogão", "fogao",
-            "lavadora", "máquina de lavar", "maquina de lavar", "ar condicionado", "sofa", "sofá",
-            "cama", "colchão", "colchao", "mesa", "cadeira gamer", "ps5", "xbox", "nintendo",
-            "air fryer", "micro-ondas", "microondas", "placa de vídeo", "placa de video",
+            "tv", "smart tv", "iphone", "smartphone", "celular", "geladeira", "fogÃ£o", "fogao",
+            "lavadora", "mÃ¡quina de lavar", "maquina de lavar", "ar condicionado", "sofa", "sofÃ¡",
+            "cama", "colchÃ£o", "colchao", "mesa", "cadeira gamer", "ps5", "xbox", "nintendo",
+            "air fryer", "micro-ondas", "microondas", "placa de vÃ­deo", "placa de video",
             "processador", "ssd 1tb", "ssd 2tb", "tablet", "ipad", "console", "rtx",
         ],
         "palavras_proibidas": [
-            "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
+            "capa", "capinha", "pelÃ­cula", "pelicula", "adesivo", "cabo", "suporte de parede",
             "controle remoto", "parafuso", "mochila", "fonte", "carregador", "suporte", "teclado",
-            "mouse", "memória", "memoria", "ssd", "bateria", "tela", "defeito", "usado", "cooler",
-            "puxador", "dobradiça", "dobradica", "rodízio", "rodizio", "borracha", "filtro", "peça", "peca",
+            "mouse", "memÃ³ria", "memoria", "ssd", "bateria", "tela", "defeito", "usado", "cooler",
+            "puxador", "dobradiÃ§a", "dobradica", "rodÃ­zio", "rodizio", "borracha", "filtro", "peÃ§a", "peca",
         ],
         "palavras_proibidas_bug_extremo": [
-            "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
-            "controle remoto", "parafuso", "puxador", "dobradiça", "dobradica", "rodízio", "rodizio",
+            "capa", "capinha", "pelÃ­cula", "pelicula", "adesivo", "cabo", "suporte de parede",
+            "controle remoto", "parafuso", "puxador", "dobradiÃ§a", "dobradica", "rodÃ­zio", "rodizio",
             "borracha", "filtro",
         ],
         "canais_telegram": [
@@ -455,7 +457,7 @@ CONFIG = carregar_config()
 def normalizar(texto):
     t = str(texto or "").lower()
     # remove acentos simples para matching robusto
-    rep = str.maketrans("áàâãéêíóôõúüç", "aaaaeeiooouuc")
+    rep = str.maketrans("Ã¡Ã Ã¢Ã£Ã©ÃªÃ­Ã³Ã´ÃµÃºÃ¼Ã§", "aaaaeeiooouuc")
     return t.translate(rep)
 
 
@@ -780,7 +782,7 @@ CATEGORIAS_FIXAS_PAINEL = [
     ("ventilador", "ventilador"),
     ("headset", "headset"),
     ("comida_lixo_limpeza", "comida/lixo/limpeza"),
-    ("pecas_automotivas", "peças automotivas"),
+    ("pecas_automotivas", "peÃ§as automotivas"),
     ("pneu", "pneu"),
     ("processador", "processador"),
     ("monitor", "monitor"),
@@ -1033,7 +1035,7 @@ def _criar_filtro_por_modo(modo, termo, valor=None, chat_id=None):
         return False
     if modo in ("liberar", "liberado", "override"):
         return _adicionar_liberacao_override(termo, chat_id=chat_id, remover_bloqueios=True)
-    if modo in ("ate", "até", "faixa"):
+    if modo in ("ate", "atÃ©", "faixa"):
         if valor is None:
             return False
         return _adicionar_bloqueio_dinamico(termo, valor, chat_id=chat_id, modo="ate")
@@ -1152,13 +1154,13 @@ def _remover_ruido_preco(texto):
     num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:[.,][0-9]{1,2})?"
     # parcelas: "12x de R$ 99,90", "em ate 10x sem juros de R$ 9,90", "12x R$ 9,90"
     t = re.sub(
-        rf"(?i)\b(?:em\s+)?(?:at[eé]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aã]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
+        rf"(?i)\b(?:em\s+)?(?:at[eÃ©]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aÃ£]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
         " ",
         t,
     )
     # "frete R$ 9,90", "frete de R$ 9,90", "entrega: R$ 9,90"
     t = re.sub(
-        rf"(?i)\b(?:frete|entrega)\b(?:\s+(?:gr[aá]tis))?(?:\s*(?:de|por|a partir de|:))?\s*r\$\s*(?:{num})",
+        rf"(?i)\b(?:frete|entrega)\b(?:\s+(?:gr[aÃ¡]tis))?(?:\s*(?:de|por|a partir de|:))?\s*r\$\s*(?:{num})",
         " ",
         t,
     )
@@ -1199,11 +1201,11 @@ def _extrair_todos_precos(texto):
 def extrair_preco_atual_e_antigo(texto):
     """Retorna (atual, antigo) apenas quando houver comparacao explicita de preco."""
     t = _remover_ruido_preco(texto)
-    tem_comparacao = bool(re.search(r"(?i)(\bde\s*:?\s*r\$|\bera\s*:?\s*r\$|\bantes\b|\bagora\b|\bpor\s+(?:apenas\s+)?r?\$|->|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
+    tem_comparacao = bool(re.search(r"(?i)(\bde\s*:?\s*r\$|\bera\s*:?\s*r\$|\bantes\b|\bagora\b|\bpor\s+(?:apenas\s+)?r?\$|->|â†’|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
     if not tem_comparacao:
         return (None, None)
 
-    m = re.search(r"(?i)\bde\s*:?\s*r\$\s*([0-9\.,]+)\s*(?:por(?:\s+apenas)?|sai por|fica por|agora|caiu para|->|→)\s*:?\s*r\$\s*([0-9\.,]+)", t)
+    m = re.search(r"(?i)\bde\s*:?\s*r\$\s*([0-9\.,]+)\s*(?:por(?:\s+apenas)?|sai por|fica por|agora|caiu para|->|â†’)\s*:?\s*r\$\s*([0-9\.,]+)", t)
     if m:
         antigo = _parse_brl(m.group(1))
         atual = _parse_brl(m.group(2))
@@ -1215,7 +1217,7 @@ def extrair_preco_atual_e_antigo(texto):
         atual = _parse_brl(m2.group(2))
         if antigo is not None and atual is not None and antigo > atual:
             return atual, antigo
-    m3 = re.search(r"(?i)r\$\s*([0-9\.,]+)\s*(?:->|→)\s*r\$\s*([0-9\.,]+)", t)
+    m3 = re.search(r"(?i)r\$\s*([0-9\.,]+)\s*(?:->|â†’)\s*r\$\s*([0-9\.,]+)", t)
     if m3:
         a = _parse_brl(m3.group(1))
         b = _parse_brl(m3.group(2))
@@ -1328,7 +1330,7 @@ def contem_proibida_bug_extremo(texto):
 
 SUPERFLUOS = [
     "ventoinha", "cooler", "fan", "mouse", "mousepad", "cabo", "adaptador",
-    "capinha", "capa", "pelicula", "película", "adesivo", "parafuso", "suporte", "chaveiro",
+    "capinha", "capa", "pelicula", "pelÃ­cula", "adesivo", "parafuso", "suporte", "chaveiro",
 ]
 
 TERMOS_FORA_NICHO = [
@@ -1813,7 +1815,7 @@ def _tem_console_caro(texto):
     tem_console = any(x in t for x in ["console ps5", "playstation 5", "ps5 console", "xbox series", "nintendo switch"])
     if not tem_console:
         return False
-    bloqueios = ["jogo", "game", "edicao", "edição", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mídia física"]
+    bloqueios = ["jogo", "game", "edicao", "ediÃ§Ã£o", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mÃ­dia fÃ­sica"]
     return not any(b in t for b in bloqueios)
 
 
@@ -1840,17 +1842,17 @@ def tem_item_caro_real(texto):
     t = normalizar(texto)
     # consoles especificos
     if any(x in t for x in ["console ps5", "playstation 5", "ps5 console", "xbox series", "nintendo switch"]):
-        if not any(b in t for b in ["jogo", "game", "edicao", "edição", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mídia física"]):
+        if not any(b in t for b in ["jogo", "game", "edicao", "ediÃ§Ã£o", "edition", "controle", "dualshock", "dualsense", "gift card", "assinatura", "midia fisica", "mÃ­dia fÃ­sica"]):
             return True
     # tv/celulares especificos
     if _tem_tv_celular_valido(texto):
         return True
     itens = [
         "notebook", "macbook", "monitor", "guarda-roupa", "guarda roupa", "roupeiro",
-        "geladeira", "refrigerador", "lavadora", "maquina de lavar", "máquina de lavar",
+        "geladeira", "refrigerador", "lavadora", "maquina de lavar", "mÃ¡quina de lavar",
         "ar condicionado", "ar-condicionado", "cadeira gamer", "air fryer", "fritadeira eletrica",
-        "micro-ondas", "microondas", "placa de video", "placa de vídeo", "processador",
-        "tablet", "ipad", "sofa", "sofá", "smart tv", "televisao", "televisão", "televisor",
+        "micro-ondas", "microondas", "placa de video", "placa de vÃ­deo", "processador",
+        "tablet", "ipad", "sofa", "sofÃ¡", "smart tv", "televisao", "televisÃ£o", "televisor",
         "celular", "smartphone",
     ]
     return any(x in t for x in itens)
@@ -1883,8 +1885,8 @@ def eh_superfluo(texto):
 
 def eh_acessorio_barato(texto):
     acessorios = [
-        "capa", "capinha", "película", "pelicula", "adesivo", "cabo", "suporte de parede",
-        "controle remoto", "parafuso", "puxador", "dobradiça", "dobradica", "rodízio", "rodizio",
+        "capa", "capinha", "pelÃ­cula", "pelicula", "adesivo", "cabo", "suporte de parede",
+        "controle remoto", "parafuso", "puxador", "dobradiÃ§a", "dobradica", "rodÃ­zio", "rodizio",
         "borracha", "filtro", "suporte", "case", "bumper",
     ]
     return _contem_termo(texto, acessorios)
@@ -1903,7 +1905,7 @@ def limpar_texto_para_analise(texto):
         r"(?im)^\s*geral\s*:.*$",
         r"(?im)^\s*tech\s*:.*$",
         r"(?i)\bby\s+setup\s+perfeito\b",
-        r"(?im)^\s*#?an[uú]ncio\s*$",
+        r"(?im)^\s*#?an[uÃº]ncio\s*$",
         r"(?i)\bresgate\s+todos\s+os\s+cupons\b.*$",
         r"(?i)\bcupons?\s+mercado\s+livre\b.*$",
         r"(?i)\bcupons?\s+shopee\b.*$",
@@ -1927,17 +1929,17 @@ PADROES_CORTE_TITULO = [
     r"\bcompre\s+aqui\b",
     r"\bcanal\s+exclusivo\b",
     r"\blink\s+do\s+produto\b",
-    r"\bpre[cç]o\s+(?:at[eé]|ate)\b",
-    r"\b(?:algodao|algodão|doce)\b",
+    r"\bpre[cÃ§]o\s+(?:at[eÃ©]|ate)\b",
+    r"\b(?:algodao|algodÃ£o|doce)\b",
     r"\bfermento\b",
     r"\b(coca-cola|coca cola|refrigerante)\b",
     r"\b(chocolate|biscoito|salgadinho)\b",
-    r"\b(?:cafe|café)\b",
-    r"\b(?:arroz|feijão|leite|azeite)\b",
-    r"\b(?:cerveja|bala|chiclete|sabão|detergente)\b",
+    r"\b(?:cafe|cafÃ©)\b",
+    r"\b(?:arroz|feijÃ£o|leite|azeite)\b",
+    r"\b(?:cerveja|bala|chiclete|sabÃ£o|detergente)\b",
     r"\blight\s+bar\b",
     r"\blightbar\b",
-    r"\blumin[áa]ria\s+de\s+monitor\b",
+    r"\blumin[Ã¡a]ria\s+de\s+monitor\b",
 ]
 PADROES_BLOQUEADAS = []
 
@@ -1952,7 +1954,7 @@ def cortar_titulo_sujo(texto):
         m = re.search(pat, t, flags=re.IGNORECASE)
         if m and (idx is None or m.start() < idx):
             idx = m.start()
-    corrompido = t.find("Ã")
+    corrompido = t.find("Ãƒ")
     if corrompido != -1 and (idx is None or corrompido < idx):
         idx = corrompido
     if idx is not None:
@@ -1986,8 +1988,8 @@ def limpar_nome_produto(texto):
         r"\bclique\s+aqui\b.*$",
         r"\baproveite\b.*$",
         r"\blink\s+do\s+produto\b.*$",
-        r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
-        r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
+        r"\bpre[cÃ§]o\s+(?:at[eÃ©]|ate)\s+dura\s+estoqu\w*\b.*$",
+        r"\bem\s+at[eÃ©]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
         r"\b\d{1,2}\s*x\s*de\s*r\$\s*[0-9.,]+(?:\s*sem\s+juros)?",
         r"\b(?:de|era|antes)\s*:?\s*r\$\s*[0-9.,]+",
         r"\b(?:por|sai\s+por|fica\s+por|a\s+partir\s+de|agora|caiu\s+para)\s*:?\s*r\$\s*[0-9.,]+",
@@ -1996,20 +1998,20 @@ def limpar_nome_produto(texto):
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
         r"\(\s*\+?\s*por\s*-?\s*\)",
-        r"-?\s*(?:an)?[uú?�]ncio\b",
-        r"\ban[uú?�]ncio\b",
+        r"-?\s*(?:an)?[uÃº?ï¿½]ncio\b",
+        r"\ban[uÃº?ï¿½]ncio\b",
         r"\bagora\b",
         r"\bpromo\b$",
     ]
-    # Padrões para cortar título antes de instruções de app/moedas
+    # PadrÃµes para cortar tÃ­tulo antes de instruÃ§Ãµes de app/moedas
     padroes_cortar_titulo = [
         r"(?i)selecione",
-        r"(?i)preço\s*[-–]",
-        r"(?i)preco\s*[-–]",
-        r"(?i)preço-",
+        r"(?i)preÃ§o\s*[-â€“]",
+        r"(?i)preco\s*[-â€“]",
+        r"(?i)preÃ§o-",
         r"(?i)preco-",
         r"(?i)valor usando",
-        r"(?i)após abrir",
+        r"(?i)apÃ³s abrir",
         r"(?i)apos abrir",
         r"(?i)use mais moedas",
         r"(?i)na aba moedas",
@@ -2088,7 +2090,7 @@ def extrair_cupom(texto):
         return ""
     t = str(texto)
     # "Cupom: CODIGO" / "cupom CODIGO" / "Use o cupom: CODIGO"
-    m = re.search(r"(?i)(?:cupom|use o cupom|c[oó]digo)\s*(?:de desconto)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9_-]{2,30})", t)
+    m = re.search(r"(?i)(?:cupom|use o cupom|c[oÃ³]digo)\s*(?:de desconto)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9_-]{2,30})", t)
     if m:
         cand = m.group(1).strip().upper()
         bloqueio = {"DE", "DO", "DA", "NO", "NA", "PARA", "COM", "SEM", "R", "RS"}
@@ -2131,15 +2133,15 @@ def limpar_url_produto(url):
     url = str(url).strip()
     # remove lixo comum final
     url = url.rstrip(".,;)")
-    # para links amazon.com.br/dp/ASIN, mantém apenas o ASIN (remove ? e /ref=...)
+    # para links amazon.com.br/dp/ASIN, mantÃ©m apenas o ASIN (remove ? e /ref=...)
     m = re.search(r"(amazon\.com\.br/dp/[A-Z0-9]+)([?/].*)?$", url, re.IGNORECASE)
     if m:
         url = m.group(1)
     return url
 
 
-TITULO_OFERTA_NORMAL = "🔥 <b>OFERTA ENCONTRADA</b>"
-TITULO_ALERTA_VIP = "💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>"
+TITULO_OFERTA_NORMAL = "ðŸ”¥ <b>OFERTA ENCONTRADA</b>"
+TITULO_ALERTA_VIP = "ðŸ’» <b>ALERTA PRIORITÃRIO â€” NOTEBOOK</b>"
 
 
 def _preco_simbolico_bug_valido(texto, preco):
@@ -2733,7 +2735,7 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         if chave_url:
             PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_num, "ts": agora}
         _salvar_produtos_enviados_locked()
-        # Salvar histórico de dedup blindado (24h)
+        # Salvar histÃ³rico de dedup blindado (24h)
         try:
             historico_atual = _carregar_historico_enviados()
             historico_atual[chave_canonica] = agora
@@ -2817,13 +2819,13 @@ def ja_enviado(chave):
     with ENVIADOS_LOCK:
         if chave in ENVIADOS:
             return True
-        # Verifica dedup blindado por produto normalizado + preço (24h)
+        # Verifica dedup blindado por produto normalizado + preÃ§o (24h)
         try:
-            # extrair titulo e preço da chave (formato: origem|identificador|texto)
+            # extrair titulo e preÃ§o da chave (formato: origem|identificador|texto)
             partes = chave.split("|", 2)
             if len(partes) >= 3:
                 titulo_texto = partes[2]
-                # tenta extrair preço do texto
+                # tenta extrair preÃ§o do texto
                 preco_match = re.search(r"r\$\s*([0-9.,]+)", titulo_texto)
                 preco = preco_match.group(1) if preco_match else "0"
                 chave_canonica = _gerar_chave_canonica(titulo_texto, preco)
@@ -2999,8 +3001,8 @@ def _nome_canal(canal=None, origem=""):
 
 def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
     texto_original = str(texto or "")
-    # remove frases indesejadas do título
-    for substr in ["Compre aqui", "Loja na Amazon", "Canal exclusivo", "Link do produto", "Preço ate"]:
+    # remove frases indesejadas do tÃ­tulo
+    for substr in ["Compre aqui", "Loja na Amazon", "Canal exclusivo", "Link do produto", "PreÃ§o ate"]:
         if substr in texto:
             idx = texto.index(substr)
             texto = texto[:idx].strip()
@@ -3031,20 +3033,20 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
                 preco_ref = preco_antigo
         if preco is not None and preco_ref is not None and preco_ref > 0:
             pct = (preco_ref - preco) / preco_ref * 100.0
-            linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_ref)} • -{pct:.0f}% OFF)")
+            linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_ref)} â€¢ -{pct:.0f}% OFF)")
         else:
-            linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+            linhas.append(formatar_preco(preco) if preco is not None else "PreÃ§o no link")
     elif eh_alerta_bug:
         if preco is not None and preco <= 0:
-            linhas.append("DE GRAÇA (R$ 0,00)")
+            linhas.append("DE GRAÃ‡A (R$ 0,00)")
         else:
-            linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+            linhas.append(formatar_preco(preco) if preco is not None else "PreÃ§o no link")
     elif preco is not None and preco_anterior_produto is not None and preco_anterior_produto > preco:
         linhas.append(f"{formatar_preco(preco)} (baixou de {formatar_preco(preco_anterior_produto)})")
     elif preco is not None and preco_antigo is not None and preco_antigo > preco:
         linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_antigo)})")
     else:
-        linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+        linhas.append(formatar_preco(preco) if preco is not None else "PreÃ§o no link")
     if cupom:
         linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
     linhas.append("")
@@ -3079,7 +3081,7 @@ async def descobrir_canais_telegram(client):
     destino_ids = ids_chats_destino_telegram()
 
     bloqueados_nomes = {
-        "gran noticias", "gran notícias", "promo tech chat", "notebooks vip",
+        "gran noticias", "gran notÃ­cias", "promo tech chat", "notebooks vip",
     }
     obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"]
     selecionados = {}
@@ -3215,7 +3217,7 @@ def _canal_telegram_permitido_para_leitura(ent, destino_ids=None):
     except Exception:
         return False
     titulo = normalizar(getattr(ent, "title", "") or getattr(ent, "first_name", "") or "")
-    bloqueados = {normalizar(x) for x in ("gran noticias", "gran notícias", "promo tech chat", "notebooks vip")}
+    bloqueados = {normalizar(x) for x in ("gran noticias", "gran notÃ­cias", "promo tech chat", "notebooks vip")}
     if titulo in bloqueados:
         return False
     return True
@@ -3816,7 +3818,7 @@ def _extrair_cupom_pagina(html_texto, soup=None):
                         return cand
         texto_visivel = soup.get_text(" ", strip=True)
         for m in re.finditer(
-            r"(?i)\b(?:cupom|c[oó]digo)\s*(?:de\s+desconto)?\s*[:\-]?\s*([A-Za-z0-9]{4,20})\b",
+            r"(?i)\b(?:cupom|c[oÃ³]digo)\s*(?:de\s+desconto)?\s*[:\-]?\s*([A-Za-z0-9]{4,20})\b",
             texto_visivel,
         ):
             cand = _validar_codigo_cupom(m.group(1))
@@ -4354,8 +4356,8 @@ def _timestamp_relativo_oferta(texto, agora=None):
 
 
 def _limpar_titulo_card(texto):
-    t = re.sub(r"\s+", " ", str(texto or "")).strip(" -|•\n\t")
-    t = re.sub(r"(?i)^(?:promo[cç][aã]o|oferta)\s*[:\-]?\s*", "", t)
+    t = re.sub(r"\s+", " ", str(texto or "")).strip(" -|â€¢\n\t")
+    t = re.sub(r"(?i)^(?:promo[cÃ§][aÃ£]o|oferta)\s*[:\-]?\s*", "", t)
     return cortar_titulo_sujo(t)[:220].strip()
 
 
@@ -4431,7 +4433,7 @@ def _extrair_itens_pelando(html_texto, base_url="https://www.pelando.com.br", ma
                     titulo = cand
                     break
             if not titulo:
-                prefixo = re.split(r"(?i)(?:vendido\s+por|h[aá]\s+\d+|\bR\$\s*\d)", texto_raw, maxsplit=1)[0]
+                prefixo = re.split(r"(?i)(?:vendido\s+por|h[aÃ¡]\s+\d+|\bR\$\s*\d)", texto_raw, maxsplit=1)[0]
                 titulo = _limpar_titulo_card(prefixo)
             valores = _precos_em_ordem_card(texto_raw)
             loja = _detectar_loja_oferta(texto_raw)
@@ -4488,7 +4490,7 @@ def _extrair_itens_promobit(html_texto, base_url="https://www.promobit.com.br", 
             if len(texto_raw) < 18:
                 continue
             m_tempo = re.search(
-                r"(?i)\b(?:h[aá]|ha)\s+\d+\s*(?:h|hora|horas|min|minuto|minutos|d|dia|dias)\b",
+                r"(?i)\b(?:h[aÃ¡]|ha)\s+\d+\s*(?:h|hora|horas|min|minuto|minutos|d|dia|dias)\b",
                 texto_raw,
             )
             depois = texto_raw[m_tempo.end():] if m_tempo else texto_raw
@@ -5162,9 +5164,9 @@ def motor_pelando_promobit():
 
 
 AVISO_VARREDURA_INICIANDO = (
-    "🔎 <b>Buscando ofertas agora...</b>\n"
-    "Lendo as últimas 20 mensagens de cada canal conectado e as ofertas recentes de Pelando e Promobit. "
-    "Vou analisar a janela das últimas 2h e postar até 3 ofertas reais ainda não enviadas. Aguarde..."
+    "ðŸ”Ž <b>Buscando ofertas agora...</b>\n"
+    "Lendo as Ãºltimas 20 mensagens de cada canal conectado e as ofertas recentes de Pelando e Promobit. "
+    "Vou analisar a janela das Ãºltimas 2h e postar atÃ© 3 ofertas reais ainda nÃ£o enviadas. Aguarde..."
 )
 
 
@@ -5212,9 +5214,9 @@ def _montar_resumo_varredura(total_enviadas=None, resultado=None):
     if not isinstance(resultado, dict):
         total = int(resultado or 0)
         return (
-            "✅ <b>Varredura concluída!</b>\n"
-            "• Fontes verificadas: Canais Telegram + Pelando + Promobit\n"
-            f"• Promoções relevantes postadas agora: <b>{total}</b>"
+            "âœ… <b>Varredura concluÃ­da!</b>\n"
+            "â€¢ Fontes verificadas: Canais Telegram + Pelando + Promobit\n"
+            f"â€¢ PromoÃ§Ãµes relevantes postadas agora: <b>{total}</b>"
         )
 
     manual = bool(resultado.get("manual", True))
@@ -5229,25 +5231,25 @@ def _montar_resumo_varredura(total_enviadas=None, resultado=None):
     nao_processadas = int(resultado.get("nao_processadas") or 0)
     fontes = resultado.get("fontes") or list((resultado.get("por_fonte") or {}).keys())
     fontes_txt = " + ".join(str(x) for x in fontes) or "Canais Telegram + Pelando + Promobit"
-    titulo = "✅ <b>Varredura manual concluída!</b>" if manual else "✅ <b>Varredura concluída!</b>"
-    rotulo_ja = "Já enviadas nas últimas 2h" if manual else "Já enviadas anteriormente"
+    titulo = "âœ… <b>Varredura manual concluÃ­da!</b>" if manual else "âœ… <b>Varredura concluÃ­da!</b>"
+    rotulo_ja = "JÃ¡ enviadas nas Ãºltimas 2h" if manual else "JÃ¡ enviadas anteriormente"
 
     linhas = [
         titulo,
-        f"• Fontes verificadas: {html.escape(fontes_txt)}",
-        f"• Ofertas analisadas: <b>{analisados}</b>",
-        f"• Barradas pelos filtros: <b>{barradas}</b>",
-        f"• {rotulo_ja}: <b>{ja_enviadas}</b>",
-        f"• Postadas agora: <b>{enviadas}</b> ({ofertas_postadas} oferta(s))",
+        f"â€¢ Fontes verificadas: {html.escape(fontes_txt)}",
+        f"â€¢ Ofertas analisadas: <b>{analisados}</b>",
+        f"â€¢ Barradas pelos filtros: <b>{barradas}</b>",
+        f"â€¢ {rotulo_ja}: <b>{ja_enviadas}</b>",
+        f"â€¢ Postadas agora: <b>{enviadas}</b> ({ofertas_postadas} oferta(s))",
     ]
     if sem_link:
-        linhas.append(f"• Aprovadas sem link direto de loja: <b>{sem_link}</b>")
+        linhas.append(f"â€¢ Aprovadas sem link direto de loja: <b>{sem_link}</b>")
     if falhas_envio:
-        linhas.append(f"• Falhas de envio no Telegram: <b>{falhas_envio}</b>")
+        linhas.append(f"â€¢ Falhas de envio no Telegram: <b>{falhas_envio}</b>")
     if nao_processadas:
-        linhas.append(f"• Aprovadas não processadas pelo limite de envios: <b>{nao_processadas}</b>")
+        linhas.append(f"â€¢ Aprovadas nÃ£o processadas pelo limite de envios: <b>{nao_processadas}</b>")
     if fora_janela:
-        linhas.append(f"• Fora da janela de 2h: <b>{fora_janela}</b>")
+        linhas.append(f"â€¢ Fora da janela de 2h: <b>{fora_janela}</b>")
 
     por_fonte = resultado.get("por_fonte") or {}
     if isinstance(por_fonte, dict) and por_fonte:
@@ -5258,13 +5260,13 @@ def _montar_resumo_varredura(total_enviadas=None, resultado=None):
             coleta = int(dados.get("coletadas") or 0)
             aprovadas = int(dados.get("aprovadas") or 0)
             env = int(dados.get("enviadas") or 0)
-            linha = f"• {html.escape(str(nome))}: {coleta} coletadas, {aprovadas} aprovadas, {env} postadas"
+            linha = f"â€¢ {html.escape(str(nome))}: {coleta} coletadas, {aprovadas} aprovadas, {env} postadas"
             if dados.get("erro"):
                 linha += " (falha na coleta)"
             linhas.append(linha)
     duracao = resultado.get("duracao")
     if duracao is not None:
-        linhas.append(f"• Tempo: {float(duracao):.1f}s")
+        linhas.append(f"â€¢ Tempo: {float(duracao):.1f}s")
     return "\n".join(linhas)[:4096]
 
 
@@ -5588,7 +5590,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None):
 
 def _iniciar_varredura_multifonte(chat_id, manual=True):
     if not _adquirir_varredura_cooldown(chat_id):
-        aviso = "⏳ Varredura já em andamento..."
+        aviso = "â³ Varredura jÃ¡ em andamento..."
         try:
             _bot_enviar_mensagem(chat_id, aviso)
         except Exception:
@@ -6778,9 +6780,9 @@ def _caption_card_monitoramento(termo, resultado):
     origem = str(resultado.get("origem") or "Oferta")
     link = str(resultado.get("link") or "")
     return (
-        f"🔎 <b>Monitoramento: {html.escape(termo)}</b>\n\n"
+        f"ðŸ”Ž <b>Monitoramento: {html.escape(termo)}</b>\n\n"
         f"{html.escape(nome)}\n"
-        f"Menor preço encontrado: <b>{formatar_preco(preco)}</b>\n"
+        f"Menor preÃ§o encontrado: <b>{formatar_preco(preco)}</b>\n"
         f"Fonte: {html.escape(origem)}\n"
         f"{html.escape(link)}\n\n"
         "Escolha o gatilho:"
@@ -6793,12 +6795,12 @@ def _teclado_monitoramento(token, preco):
     p10 = round(preco * 0.90, 2)
     return {
         "inline_keyboard": [
-            [{"text": f"🔔 Alertar no menor preço ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"},
-             {"text": "⚡ Apenas se aparecer BUG", "callback_data": f"mon:bug:{token}"}],
-            [{"text": f"📉 -5% ({formatar_preco(p5)})", "callback_data": f"mon:menos5:{token}"},
-             {"text": f"📉 -10% ({formatar_preco(p10)})", "callback_data": f"mon:menos10:{token}"}],
-            [{"text": "🎯 Digitar valor exato", "callback_data": f"mon:exato:{token}"}],
-            [{"text": "❌ Cancelar", "callback_data": f"mon:cancelar:{token}"}],
+            [{"text": f"ðŸ”” Alertar no menor preÃ§o ({formatar_preco(preco)})", "callback_data": f"mon:menor:{token}"},
+             {"text": "âš¡ Apenas se aparecer BUG", "callback_data": f"mon:bug:{token}"}],
+            [{"text": f"ðŸ“‰ -5% ({formatar_preco(p5)})", "callback_data": f"mon:menos5:{token}"},
+             {"text": f"ðŸ“‰ -10% ({formatar_preco(p10)})", "callback_data": f"mon:menos10:{token}"}],
+            [{"text": "ðŸŽ¯ Digitar valor exato", "callback_data": f"mon:exato:{token}"}],
+            [{"text": "âŒ Cancelar", "callback_data": f"mon:cancelar:{token}"}],
         ]
     }
 
@@ -6870,13 +6872,13 @@ def _obter_sessao_monitoramento(token):
 def _iniciar_busca_monitoramento(chat_id, termo, reply_to_message_id=None):
     termo = re.sub(r"\s+", " ", str(termo or "")).strip()
     if not termo:
-        return _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: <code>/monitorar RTX 4060</code>", reply_to_message_id=reply_to_message_id)
+        return _bot_enviar_mensagem(chat_id, "âŒ Informe o nome do produto. Ex: <code>/monitorar RTX 4060</code>", reply_to_message_id=reply_to_message_id)
     resultados = buscar_ofertas_monitoradas(termo)
     melhor = melhor_resultado_monitoramento(resultados)
     if not melhor:
         return _bot_enviar_mensagem(
             chat_id,
-            f"❌ Nenhuma oferta encontrada para <b>{html.escape(termo)}</b> nas fontes monitoradas.",
+            f"âŒ Nenhuma oferta encontrada para <b>{html.escape(termo)}</b> nas fontes monitoradas.",
             reply_to_message_id=reply_to_message_id,
         )
     token, sessao = _criar_sessao_monitoramento(chat_id, termo, melhor)
@@ -6929,7 +6931,7 @@ def _consumir_pending_resposta(chat_id, reply_to_id):
 def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🔎 <b>Qual produto você quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "text": "ðŸ”Ž <b>Qual produto vocÃª quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -6950,7 +6952,7 @@ def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
 def _pedir_valor_exato(chat_id, token, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🎯 <b>Qual o valor exato?</b>\nDigite somente o valor em reais (ex: 199,90 ou 1500).",
+        "text": "ðŸŽ¯ <b>Qual o valor exato?</b>\nDigite somente o valor em reais (ex: 199,90 ou 1500).",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -6982,18 +6984,18 @@ def _texto_confirmacao_monitoramento(alerta):
     termo = html.escape(str(alerta.get("termo") or ""))
     if _alerta_apenas_bug(alerta):
         return (
-            f"✅ <b>Monitoramento ativado!</b>\n\n"
+            f"âœ… <b>Monitoramento ativado!</b>\n\n"
             f"Produto: <b>{termo}</b>\n"
-            "Modo: <b>⚡ Apenas se aparecer BUG</b>\n"
-            "Avisarei somente quando aparecer bug extremo ou sinal explícito de bug."
+            "Modo: <b>âš¡ Apenas se aparecer BUG</b>\n"
+            "Avisarei somente quando aparecer bug extremo ou sinal explÃ­cito de bug."
         )
     alvo = float(alerta.get("preco_alvo") or 0)
     limite = round(alvo * 1.02, 2) if alvo >= 0 else alvo
     return (
-        f"✅ <b>Monitoramento ativado!</b>\n\n"
+        f"âœ… <b>Monitoramento ativado!</b>\n\n"
         f"Produto: <b>{termo}</b>\n"
         f"Alvo: <b>{formatar_preco(alvo)}</b>\n"
-        f"Avisarei neste chat quando o preço ficar em até <b>{formatar_preco(limite)}</b>."
+        f"Avisarei neste chat quando o preÃ§o ficar em atÃ© <b>{formatar_preco(limite)}</b>."
     )
 
 
@@ -7050,7 +7052,7 @@ def _extrair_comando_bot(texto):
 
 def _parse_faixa_texto(texto, termo_padrao=None):
     bruto = re.sub(r"\s+", " ", str(texto or "")).strip()
-    m = re.match(r"(?is)^(.*?)\s+(?:at[eé]|ate)\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
+    m = re.match(r"(?is)^(.*?)\s+(?:at[eÃ©]|ate)\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
     if m and m.group(1).strip():
         return m.group(1).strip(" -:;,"), "ate", _parse_valor_monitorado(m.group(2))
     m = re.match(r"(?is)^(.*?)\s+acima(?:\s+de)?\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*(?:reais)?\s*$", bruto)
@@ -7063,7 +7065,7 @@ def _parse_faixa_texto(texto, termo_padrao=None):
     if m:
         return m.group(1).strip(), "total", None
     if termo_padrao:
-        m = re.match(r"(?is)^(?:ate|at[eé])\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*$", bruto)
+        m = re.match(r"(?is)^(?:ate|at[eÃ©])\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*$", bruto)
         if m:
             return str(termo_padrao), "ate", _parse_valor_monitorado(m.group(1))
         m = re.match(r"(?is)^(?:acima)(?:\s+de)?\s+(?:r\$\s*)?([0-9][0-9.,]*)\s*$", bruto)
@@ -7079,74 +7081,74 @@ def _parse_faixa_texto(texto, termo_padrao=None):
 def _aplicar_texto_filtro(texto, chat_id=None, termo_padrao=None):
     termo, modo, valor = _parse_faixa_texto(texto, termo_padrao=termo_padrao)
     if not termo:
-        return "❌ Informe o item. Ex: <code>tapete ate 10</code>"
+        return "âŒ Informe o item. Ex: <code>tapete ate 10</code>"
     if modo in ("ate", "acima") and valor is None:
-        return "❌ Valor inválido. Ex: <code>tapete ate 10</code>"
+        return "âŒ Valor invÃ¡lido. Ex: <code>tapete ate 10</code>"
     if not _criar_filtro_por_modo(modo, termo, valor, chat_id=chat_id):
-        return "❌ Não foi possível salvar o filtro neste chat."
+        return "âŒ NÃ£o foi possÃ­vel salvar o filtro neste chat."
     if modo == "liberar":
-        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+        return f"âœ… <b>LiberaÃ§Ã£o ativada:</b> {html.escape(termo)}"
     if modo == "ate":
         limite = _limite_liberacao_dinamica(valor)
         return (
-            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
-            f"Faixa: até <b>{formatar_preco(valor)}</b> "
-            f"(libera até {formatar_preco(limite)})."
+            f"ðŸš« <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"Faixa: atÃ© <b>{formatar_preco(valor)}</b> "
+            f"(libera atÃ© {formatar_preco(limite)})."
         )
     if modo == "acima":
         return (
-            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"ðŸš« <b>Bloqueado:</b> {html.escape(termo)}\n"
             f"Faixa: acima de <b>{formatar_preco(valor)}</b>."
         )
-    return f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(termo)}\nExceto bug explícito."
+    return f"ðŸš« <b>Bloqueado em qualquer preÃ§o:</b> {html.escape(termo)}\nExceto bug explÃ­cito."
 
 
 def executar_comando_bloquear(args, chat_id=None):
     bruto = re.sub(r"\s+", " ", str(args or "")).strip()
     if not bruto:
-        return "❌ Uso: <code>/bloquear &lt;item&gt;</code> ou <code>/bloquear &lt;item&gt; até &lt;valor&gt;</code>"
+        return "âŒ Uso: <code>/bloquear &lt;item&gt;</code> ou <code>/bloquear &lt;item&gt; atÃ© &lt;valor&gt;</code>"
     termo, modo, valor = _parse_faixa_texto(bruto)
     if modo in ("ate", "acima"):
         if not termo or valor is None:
-            return "❌ Valor inválido. Use, por exemplo: <code>/bloquear tapete ate 10</code>"
+            return "âŒ Valor invÃ¡lido. Use, por exemplo: <code>/bloquear tapete ate 10</code>"
         if not _criar_filtro_por_modo(modo, termo, valor, chat_id=chat_id):
-            return "❌ Não foi possível aplicar o bloqueio neste chat."
+            return "âŒ NÃ£o foi possÃ­vel aplicar o bloqueio neste chat."
         if modo == "ate":
             limite = _limite_liberacao_dinamica(valor)
             return (
-                f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
-                f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
+                f"ðŸš« <b>Bloqueado:</b> {html.escape(termo)}\n"
+                f"SÃ³ libero quando o preÃ§o chegar a atÃ© <b>{formatar_preco(limite)}</b> "
                 f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
             )
         return (
-            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
+            f"ðŸš« <b>Bloqueado:</b> {html.escape(termo)}\n"
             f"Faixa acima de <b>{formatar_preco(valor)}</b>."
         )
     if modo == "liberar":
         if not _adicionar_liberacao_override(termo, chat_id=chat_id):
-            return "❌ Não foi possível liberar neste chat."
-        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+            return "âŒ NÃ£o foi possÃ­vel liberar neste chat."
+        return f"âœ… <b>LiberaÃ§Ã£o ativada:</b> {html.escape(termo)}"
     if not _adicionar_bloqueio_dinamico(termo, chat_id=chat_id, modo="total"):
-        return "❌ Não foi possível aplicar o bloqueio neste chat."
+        return "âŒ NÃ£o foi possÃ­vel aplicar o bloqueio neste chat."
     return (
-        f"🚫 <b>Bloqueado em qualquer preço:</b> {html.escape(termo)}\n"
-        "Exceto bug explícito."
+        f"ðŸš« <b>Bloqueado em qualquer preÃ§o:</b> {html.escape(termo)}\n"
+        "Exceto bug explÃ­cito."
     )
 
 
 def executar_comando_desbloquear(args, liberar_override=False, chat_id=None):
     termo = re.sub(r"\s+", " ", str(args or "")).strip()
     if not termo:
-        return "❌ Uso: <code>/desbloquear &lt;item&gt;</code>"
+        return "âŒ Uso: <code>/desbloquear &lt;item&gt;</code>"
     if liberar_override:
         if not _adicionar_liberacao_override(termo, chat_id=chat_id):
-            return "❌ Não foi possível liberar neste chat."
-        return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
+            return "âŒ NÃ£o foi possÃ­vel liberar neste chat."
+        return f"âœ… <b>LiberaÃ§Ã£o ativada:</b> {html.escape(termo)}"
     removeu = _remover_termo_dos_filtros(termo, chat_id=chat_id)
     if removeu:
         salvar_filtros_dinamicos()
-        return f"✅ <b>Filtro removido:</b> {html.escape(termo)}"
-    return f"ℹ️ Nenhum bloqueio encontrado para <b>{html.escape(termo)}</b>."
+        return f"âœ… <b>Filtro removido:</b> {html.escape(termo)}"
+    return f"â„¹ï¸ Nenhum bloqueio encontrado para <b>{html.escape(termo)}</b>."
 
 
 def executar_comando_listar_filtros(chat_id=None):
@@ -7155,18 +7157,18 @@ def executar_comando_listar_filtros(chat_id=None):
     ate = [dict(x) for x in (dados.get("bloqueados_ate") or [])]
     override = list(dados.get("liberados_override") or [])
     alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if x.get("ativo", True)]
-    linhas = ["📋 <b>Filtros dinâmicos</b>", ""]
-    linhas.append("🚫 <b>Bloqueados total:</b> " + (", ".join(html.escape(x) for x in total) if total else "nenhum"))
+    linhas = ["ðŸ“‹ <b>Filtros dinÃ¢micos</b>", ""]
+    linhas.append("ðŸš« <b>Bloqueados total:</b> " + (", ".join(html.escape(x) for x in total) if total else "nenhum"))
     if ate:
-        linhas.append("⏳ <b>Bloqueados até atingir valor:</b>")
+        linhas.append("â³ <b>Bloqueados atÃ© atingir valor:</b>")
         for item in ate:
             termo = html.escape(str(item.get("termo") or ""))
             valor = _limite_liberacao_dinamica(item.get("valor"))
-            linhas.append(f"• {termo} — liberar até {formatar_preco(valor)}")
+            linhas.append(f"â€¢ {termo} â€” liberar atÃ© {formatar_preco(valor)}")
     else:
-        linhas.append("⏳ <b>Bloqueados até atingir valor:</b> nenhum")
-    linhas.append("✅ <b>Liberados override:</b> " + (", ".join(html.escape(x) for x in override) if override else "nenhum"))
-    linhas.append(f"🔔 <b>Monitoramentos ativos:</b> {len(alertas)}")
+        linhas.append("â³ <b>Bloqueados atÃ© atingir valor:</b> nenhum")
+    linhas.append("âœ… <b>Liberados override:</b> " + (", ".join(html.escape(x) for x in override) if override else "nenhum"))
+    linhas.append(f"ðŸ”” <b>Monitoramentos ativos:</b> {len(alertas)}")
     return "\n".join(linhas)[:4096]
 
 
@@ -7174,13 +7176,13 @@ def executar_comando_monitorando(chat_id=None):
     dados = _ler_escopo_filtros(chat_id)
     alertas = [dict(x) for x in (dados.get("alertas_monitorados") or []) if x.get("ativo", True)]
     if not alertas:
-        return "ℹ️ Nenhum monitoramento ativo. Use <code>/monitorar &lt;produto&gt;</code>."
-    linhas = ["🔔 <b>Monitoramentos ativos</b>", ""]
+        return "â„¹ï¸ Nenhum monitoramento ativo. Use <code>/monitorar &lt;produto&gt;</code>."
+    linhas = ["ðŸ”” <b>Monitoramentos ativos</b>", ""]
     for alerta in alertas[:50]:
         alvo_txt = "apenas BUG" if _alerta_apenas_bug(alerta) else formatar_preco(float(alerta.get("preco_alvo") or 0))
         linhas.append(
-            f"• <code>{html.escape(str(alerta.get('id') or ''))}</code> — "
-            f"<b>{html.escape(str(alerta.get('termo') or ''))}</b> — "
+            f"â€¢ <code>{html.escape(str(alerta.get('id') or ''))}</code> â€” "
+            f"<b>{html.escape(str(alerta.get('termo') or ''))}</b> â€” "
             f"alvo {alvo_txt}"
         )
     linhas.append("")
@@ -7191,34 +7193,34 @@ def executar_comando_monitorando(chat_id=None):
 def executar_comando_cancelar(args, chat_id=None):
     alerta_id = str(args or "").strip()
     if not alerta_id:
-        return "❌ Uso: <code>/cancelar &lt;id&gt;</code>"
+        return "âŒ Uso: <code>/cancelar &lt;id&gt;</code>"
     if _remover_alerta_monitorado(alerta_id, chat_id=chat_id):
-        return f"✅ Monitoramento <code>{html.escape(alerta_id)}</code> cancelado."
-    return f"ℹ️ Monitoramento <code>{html.escape(alerta_id)}</code> não encontrado."
+        return f"âœ… Monitoramento <code>{html.escape(alerta_id)}</code> cancelado."
+    return f"â„¹ï¸ Monitoramento <code>{html.escape(alerta_id)}</code> nÃ£o encontrado."
 
 
 AJUDA_COMANDOS = (
-    "🤖 <b>Comandos do robô</b>\n\n"
-    "<code>/monitorar &lt;produto&gt;</code> — busca o menor preço e mostra botões de alerta\n"
-    "<code>/monitorar</code> — pergunta o produto (ForceReply)\n"
-    "<code>/bloquear &lt;item&gt;</code> — bloqueia em qualquer preço (exceto bug explícito)\n"
-    "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> — bloqueia acima/faixa até o valor\n"
-    "<code>/bloquear &lt;item&gt; acima &lt;valor&gt;</code> — bloqueia faixa acima do valor\n"
-    "<code>/status</code> — verifica se o bot está online\n"
-    "<code>/varredura</code> — busca manual: canais Telethon (20 mensagens), Pelando e Promobit; janela de 2h e até 3 ofertas\n"
-    "<code>/desbloquear &lt;item&gt;</code> — remove bloqueio\n"
-    "<code>/liberar &lt;item&gt;</code> — libera item ou categoria explicitamente\n"
-    "<code>/comandos</code> — painel com bloqueios, liberações, alertas e botões\n"
-    "<code>/lista</code> — mostra filtros e monitoramentos\n"
-    "<code>/monitorando</code> — lista monitoramentos ativos\n"
-    "<code>/cancelar &lt;id&gt;</code> — cancela um monitoramento"
+    "ðŸ¤– <b>Comandos do robÃ´</b>\n\n"
+    "<code>/monitorar &lt;produto&gt;</code> â€” busca o menor preÃ§o e mostra botÃµes de alerta\n"
+    "<code>/monitorar</code> â€” pergunta o produto (ForceReply)\n"
+    "<code>/bloquear &lt;item&gt;</code> â€” bloqueia em qualquer preÃ§o (exceto bug explÃ­cito)\n"
+    "<code>/bloquear &lt;item&gt; ate &lt;valor&gt;</code> â€” bloqueia acima/faixa atÃ© o valor\n"
+    "<code>/bloquear &lt;item&gt; acima &lt;valor&gt;</code> â€” bloqueia faixa acima do valor\n"
+    "<code>/status</code> â€” verifica se o bot estÃ¡ online\n"
+    "<code>/varredura</code> â€” busca manual: canais Telethon (20 mensagens), Pelando e Promobit; janela de 2h e atÃ© 3 ofertas\n"
+    "<code>/desbloquear &lt;item&gt;</code> â€” remove bloqueio\n"
+    "<code>/liberar &lt;item&gt;</code> â€” libera item ou categoria explicitamente\n"
+    "<code>/comandos</code> â€” painel com bloqueios, liberaÃ§Ãµes, alertas e botÃµes\n"
+    "<code>/lista</code> â€” mostra filtros e monitoramentos\n"
+    "<code>/monitorando</code> â€” lista monitoramentos ativos\n"
+    "<code>/cancelar &lt;id&gt;</code> â€” cancela um monitoramento"
 )
 
 
 _CATEGORIA_PARA_TERMO_PAINEL = {
     "ventoinha_fan": "ventoinha",
     "comida_lixo_limpeza": "comida",
-    "pecas_automotivas": "peças automotivas",
+    "pecas_automotivas": "peÃ§as automotivas",
 }
 
 
@@ -7248,28 +7250,28 @@ def _comando_autorizado(chat_id, user_id=None):
 def ativar_grupo_telegram(chat_id):
     cid = _normalizar_chat_id(chat_id)
     if not cid:
-        return "❌ chat_id inválido. Use <code>/ativar_grupo -1001234567890</code>."
+        return "âŒ chat_id invÃ¡lido. Use <code>/ativar_grupo -1001234567890</code>."
     try:
         if int(cid) >= 0:
-            return "❌ chat_id inválido: informe o ID negativo do grupo."
+            return "âŒ chat_id invÃ¡lido: informe o ID negativo do grupo."
     except (TypeError, ValueError):
-        return "❌ chat_id inválido."
+        return "âŒ chat_id invÃ¡lido."
     if _eh_id_principal_telegram(cid):
-        return "ℹ️ Este chat já é um grupo principal e continua funcionando normalmente."
+        return "â„¹ï¸ Este chat jÃ¡ Ã© um grupo principal e continua funcionando normalmente."
     with FILTROS_LOCK:
         ativos = FILTROS_DINAMICOS.setdefault("grupos_ativos", [])
         grupos = FILTROS_DINAMICOS.setdefault("grupos", {})
         if cid in ativos:
             grupos.setdefault(cid, _filtros_escopo_vazios())
             salvar = False
-            resposta = f"ℹ️ <b>Grupo já está ativo:</b> <code>{html.escape(cid)}</code>"
+            resposta = f"â„¹ï¸ <b>Grupo jÃ¡ estÃ¡ ativo:</b> <code>{html.escape(cid)}</code>"
         else:
             ativos.append(cid)
             grupos.setdefault(cid, _filtros_escopo_vazios())
             salvar = True
             resposta = (
-                f"✅ <b>Grupo ativado:</b> <code>{html.escape(cid)}</code>\n"
-                "Este grupo agora tem filtros, liberações e monitoramentos independentes."
+                f"âœ… <b>Grupo ativado:</b> <code>{html.escape(cid)}</code>\n"
+                "Este grupo agora tem filtros, liberaÃ§Ãµes e monitoramentos independentes."
             )
     if salvar:
         salvar_filtros_dinamicos()
@@ -7279,14 +7281,14 @@ def ativar_grupo_telegram(chat_id):
 def desativar_grupo_telegram(chat_id):
     cid = _normalizar_chat_id(chat_id)
     if not cid:
-        return "❌ chat_id inválido. Use <code>/desativar_grupo -1001234567890</code>."
+        return "âŒ chat_id invÃ¡lido. Use <code>/desativar_grupo -1001234567890</code>."
     with FILTROS_LOCK:
         ativos = FILTROS_DINAMICOS.setdefault("grupos_ativos", [])
         if cid not in ativos:
-            return f"ℹ️ O grupo <code>{html.escape(cid)}</code> não está ativo."
+            return f"â„¹ï¸ O grupo <code>{html.escape(cid)}</code> nÃ£o estÃ¡ ativo."
         FILTROS_DINAMICOS["grupos_ativos"] = [x for x in ativos if _normalizar_chat_id(x) != cid]
     salvar_filtros_dinamicos()
-    return f"✅ <b>Grupo desativado:</b> <code>{html.escape(cid)}</code>\nO grupo saiu da lista de envios e comandos."
+    return f"âœ… <b>Grupo desativado:</b> <code>{html.escape(cid)}</code>\nO grupo saiu da lista de envios e comandos."
 
 
 def _categoria_coberta_por_overrides(categoria, overrides):
@@ -7324,7 +7326,7 @@ def _montar_itens_filtros_painel(chat_id=None):
         vistos.add(fid)
         ativo = bool(ativo)
         if modo == "ate" and valor is not None:
-            label = f"{termo} até R$ {_valor_formatado_simples(valor)}"
+            label = f"{termo} atÃ© R$ {_valor_formatado_simples(valor)}"
         elif modo == "acima" and valor is not None:
             label = f"{termo} acima R$ {_valor_formatado_simples(valor)}"
         else:
@@ -7337,7 +7339,7 @@ def _montar_itens_filtros_painel(chat_id=None):
             "modo": modo,
             "valor": valor,
             "ativo": ativo,
-            "icone": "🚫" if bloqueado else "✅",
+            "icone": "ðŸš«" if bloqueado else "âœ…",
             "status": "Bloqueado" if bloqueado else "Liberado",
             "label": label,
             "bloqueado": bloqueado,
@@ -7368,7 +7370,7 @@ def _montar_itens_alertas_painel(chat_id=None):
         if not aid or not termo:
             continue
         if _alerta_apenas_bug(alerta):
-            alvo_txt = "⚡ Só BUG"
+            alvo_txt = "âš¡ SÃ³ BUG"
         else:
             try:
                 alvo_txt = formatar_preco(float(alerta.get("preco_alvo") or 0))
@@ -7381,7 +7383,7 @@ def _montar_itens_alertas_painel(chat_id=None):
             "termo": termo,
             "alvo": alvo_txt,
             "apenas_bug": _alerta_apenas_bug(alerta),
-            "label": f"🔔 {termo} (Alvo: {alvo_txt})",
+            "label": f"ðŸ”” {termo} (Alvo: {alvo_txt})",
         })
     return alertas
 
@@ -7392,56 +7394,56 @@ def _montar_painel_comandos(chat_id=None):
 
     if filtros:
         linhas_filtros = "\n".join(
-            f"• {item['icone']} {item['label']} ({item['status']})" for item in filtros
+            f"â€¢ {item['icone']} {item['label']} ({item['status']})" for item in filtros
         )
     else:
-        linhas_filtros = "• Nenhum filtro dinâmico criado."
+        linhas_filtros = "â€¢ Nenhum filtro dinÃ¢mico criado."
 
     if alertas:
-        linhas_alertas = "\n".join(f"• {item['label']}" for item in alertas)
+        linhas_alertas = "\n".join(f"â€¢ {item['label']}" for item in alertas)
     else:
-        linhas_alertas = "• Nenhum alerta ativo."
+        linhas_alertas = "â€¢ Nenhum alerta ativo."
 
-    texto = (
-        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v6.0]</code>\n\n"
-        "<b>Filtros Dinâmicos:</b>\n"
+texto = (
+        "âš™ï¸ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v6.0]</code>\n\n"
+        "<b>Filtros DinÃ¢micos:</b>\n"
         f"{linhas_filtros}\n\n"
-        "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
-        "• 🚫 cafeteira, livro, brinquedo, comida/limpeza (só bug)\n"
-        "• 🚫 ventoinha, ventilador, headset, teclado (só bug)\n"
-        "• 🚫 pneu, processador, monitor, peças auto (só bug)\n\n"
+        "<b>Travas do Sistema (12 ativas â€” sÃ³ bug):</b>\n"
+        "â€¢ ðŸš« cafeteira, livro, brinquedo, comida/limpeza (sÃ³ bug)\n"
+        "â€¢ ðŸš« ventoinha, ventilador, headset, teclado (sÃ³ bug)\n"
+        "â€¢ ðŸš« pneu, processador, monitor, peÃ§as auto (sÃ³ bug)\n\n"
         "<b>Alertas Ativos:</b>\n"
         f"{linhas_alertas}\n\n"
-        "Toque no filtro para alternar, em ✏️ para editar preço/faixa ou em 🗑️ para remover:"
+        "Toque no filtro para alternar, em âœï¸ para editar preÃ§o/faixa ou em ðŸ—‘ï¸ para remover:"
     )
 
-    teclado = []
+teclado = []
     for item in filtros:
         teclado.append([
             {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
-            {"text": "✏️", "callback_data": f"edit_dyn:{item['fid']}"},
-            {"text": "🗑️", "callback_data": f"del_dyn:{item['fid']}"},
+            {"text": "âœï¸", "callback_data": f"edit_dyn:{item['fid']}"},
+            {"text": "ðŸ—‘ï¸", "callback_data": f"del_dyn:{item['fid']}"},
         ])
     for alerta in alertas:
         teclado.append([
-            {"text": f"🔔 {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
-            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
-            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
+            {"text": f"ðŸ”” {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
+            {"text": "âœï¸", "callback_data": f"edit_alerta:{alerta['aid']}"},
+            {"text": "ðŸ—‘ï¸", "callback_data": f"del_alerta:{alerta['aid']}"},
         ])
     teclado.append([
-        {"text": "🔔 Monitorar Produto", "callback_data": "monitorar"},
-        {"text": "🚨 Só Quando For Bug", "callback_data": "monitorar_so_bug"},
+        {"text": "ðŸ”” Monitorar Produto", "callback_data": "monitorar"},
+        {"text": "ðŸš¨ SÃ³ Quando For Bug", "callback_data": "monitorar_so_bug"},
     ])
     teclado.append([
-        {"text": "🚫 Bloquear Até Valor", "callback_data": "bloquear_ate"},
-        {"text": "⛔ Bloquear Total", "callback_data": "bloquear_total"},
+        {"text": "ðŸš« Bloquear AtÃ© Valor", "callback_data": "bloquear_ate"},
+        {"text": "â›” Bloquear Total", "callback_data": "bloquear_total"},
     ])
     teclado.append([
-        {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
-        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_so_bugs"},
+        {"text": "ðŸ”Ž Varredura Agora", "callback_data": "painel_varredura_agora"},
+        {"text": "âš¡ Pesquisar SÃ³ Bugs", "callback_data": "pesquisar_so_bugs"},
     ])
     teclado.append([
-        {"text": "🗑️ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
+        {"text": "ðŸ—‘ï¸ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
     return texto[:4096], {"inline_keyboard": teclado}, filtros + alertas
 
@@ -7502,20 +7504,20 @@ def _alternar_filtro_painel(chat_id, fid):
         with FILTROS_LOCK:
             cfg = _obter_escopo_filtros_locked(escopo) if escopo is not None else FILTROS_DINAMICOS
             if cfg is None:
-                return False, "Não foi possível localizar os filtros deste chat."
+                return False, "NÃ£o foi possÃ­vel localizar os filtros deste chat."
             for entrada in cfg.get(campo) or []:
                 if isinstance(entrada, dict) and _normalizar_para_termos(entrada.get("termo")) == alvo:
                     entrada["ativo"] = novo_ativo
         salvar_filtros_dinamicos()
-        return True, ("✅ Filtro liberado" if not novo_ativo else "🚫 Filtro ativado")
+        return True, ("âœ… Filtro liberado" if not novo_ativo else "ðŸš« Filtro ativado")
     if modo == "total":
         _remover_termo_dos_filtros(termo, chat_id=escopo)
         _adicionar_liberacao_override(termo, chat_id=escopo, remover_bloqueios=False)
-        return True, "✅ Filtro liberado"
+        return True, "âœ… Filtro liberado"
     if modo == "liberar":
         _adicionar_bloqueio_dinamico(termo, chat_id=escopo, modo="total")
-        return True, "🚫 Filtro ativado"
-    return False, "Ação inválida."
+        return True, "ðŸš« Filtro ativado"
+    return False, "AÃ§Ã£o invÃ¡lida."
 
 
 def _remover_filtro_painel(chat_id, fid):
@@ -7541,17 +7543,17 @@ def _editar_filtro_painel_por_fid(chat_id, fid, texto):
     escopo = _escopo_chat_id(chat_id)
     termo, modo, valor = _parse_faixa_texto(texto, termo_padrao=item["termo"])
     if modo in ("ate", "acima") and valor is None:
-        return False, "❌ Valor inválido. Ex: <code>ate 15</code>, <code>acima 30</code>, <code>total</code> ou <code>liberar</code>."
+        return False, "âŒ Valor invÃ¡lido. Ex: <code>ate 15</code>, <code>acima 30</code>, <code>total</code> ou <code>liberar</code>."
     ok = _criar_filtro_por_modo(modo, termo, valor, chat_id=escopo)
     if not ok:
-        return False, "❌ Não foi possível atualizar este filtro."
+        return False, "âŒ NÃ£o foi possÃ­vel atualizar este filtro."
     if modo == "liberar":
-        return True, f"✅ Filtro atualizado: {html.escape(termo)} (Liberado)"
+        return True, f"âœ… Filtro atualizado: {html.escape(termo)} (Liberado)"
     if modo == "ate":
-        return True, f"✅ Filtro atualizado: {html.escape(termo)} até R$ {_valor_formatado_simples(valor)}"
+        return True, f"âœ… Filtro atualizado: {html.escape(termo)} atÃ© R$ {_valor_formatado_simples(valor)}"
     if modo == "acima":
-        return True, f"✅ Filtro atualizado: {html.escape(termo)} acima R$ {_valor_formatado_simples(valor)}"
-    return True, f"✅ Filtro atualizado: {html.escape(termo)} (bloqueio total)"
+        return True, f"âœ… Filtro atualizado: {html.escape(termo)} acima R$ {_valor_formatado_simples(valor)}"
+    return True, f"âœ… Filtro atualizado: {html.escape(termo)} (bloqueio total)"
 
 
 def _editar_alerta_painel(chat_id, aid, texto):
@@ -7559,23 +7561,23 @@ def _editar_alerta_painel(chat_id, aid, texto):
     escopo_dados = _ler_escopo_filtros(escopo)
     alerta = next((a for a in (escopo_dados.get("alertas_monitorados") or []) if str(a.get("id")) == str(aid)), None)
     if not alerta:
-        return False, "Alerta não encontrado."
+        return False, "Alerta nÃ£o encontrado."
     bruto = str(texto or "").strip()
-    if bruto.lower() in ("bug", "apenas bug", "so bug", "só bug", "apenas_bug"):
+    if bruto.lower() in ("bug", "apenas bug", "so bug", "sÃ³ bug", "apenas_bug"):
         _atualizar_alerta_monitorado(
             aid, chat_id=escopo,
             tipo="apenas_bug", preco_alvo="BUG", alvo="BUG", apenas_bug=True, so_bug=True, ativo=True,
         )
-        return True, "✅ Alerta atualizado para ⚡ Só BUG"
+        return True, "âœ… Alerta atualizado para âš¡ SÃ³ BUG"
     valor = _parse_valor_monitorado(bruto)
     if valor is None:
-        return False, "❌ Valor inválido. Digite um preço (ex: 250) ou <code>bug</code>."
+        return False, "âŒ Valor invÃ¡lido. Digite um preÃ§o (ex: 250) ou <code>bug</code>."
     _atualizar_alerta_monitorado(
         aid, chat_id=escopo,
         tipo="valor_exato", preco_alvo=round(float(valor), 2), alvo=round(float(valor), 2),
         apenas_bug=False, so_bug=False, ativo=True,
     )
-    return True, f"✅ Alerta atualizado para {formatar_preco(valor)}"
+    return True, f"âœ… Alerta atualizado para {formatar_preco(valor)}"
 
 
 def _enviar_force_reply(chat_id, texto, placeholder, pending, reply_to_message_id=None):
@@ -7601,7 +7603,7 @@ def _enviar_force_reply(chat_id, texto, placeholder, pending, reply_to_message_i
 def _adquirir_callback_cooldown(chat_id, callback_data):
     chave = (str(chat_id), str(callback_data))
     agora = time.monotonic()
-    aviso = "⏳ Varredura já em andamento..."
+    aviso = "â³ Varredura jÃ¡ em andamento..."
     with _CALLBACK_COOLDOWN_LOCK:
         estado = _CALLBACK_COOLDOWN.get(chave)
         if estado:
@@ -7633,7 +7635,7 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
         return None
     if not _adquirir_varredura_cooldown(chat_id):
         _liberar_callback_cooldown(chat_id, callback_data)
-        _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
+        _bot_enviar_mensagem(chat_id, "â³ Varredura jÃ¡ em andamento...")
         return None
     try:
         _bot_enviar_mensagem(chat_id, AVISO_VARREDURA_INICIANDO)
@@ -7678,17 +7680,17 @@ def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None):
 def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "➕ <b>Novo Filtro / Alerta</b>\nEscolha o que deseja criar:",
+        "text": "âž• <b>Novo Filtro / Alerta</b>\nEscolha o que deseja criar:",
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [
                 [
-                    {"text": "🚫 Adicionar Bloqueio / Faixa de Preço", "callback_data": "novo_filtro_bloqueio"},
-                    {"text": "🔔 Monitorar Produto / Só Bug", "callback_data": "novo_filtro_monitorar"},
+                    {"text": "ðŸš« Adicionar Bloqueio / Faixa de PreÃ§o", "callback_data": "novo_filtro_bloqueio"},
+                    {"text": "ðŸ”” Monitorar Produto / SÃ³ Bug", "callback_data": "novo_filtro_monitorar"},
                 ],
                 [
-                    {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+                    {"text": "âš¡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
                 ],
             ]
         },
@@ -7702,7 +7704,7 @@ def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
 def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
-        "🚫 <b>Novo filtro</b>\nDigite o item e a faixa (ex: <code>tapete ate 10</code>, <code>headset acima 30</code>, <code>cadeira</code> ou <code>liberar perfume</code>).",
+        "ðŸš« <b>Novo filtro</b>\nDigite o item e a faixa (ex: <code>tapete ate 10</code>, <code>headset acima 30</code>, <code>cadeira</code> ou <code>liberar perfume</code>).",
         "Ex: tapete ate 10",
         {"acao": "novo_filtro"},
         reply_to_message_id=reply_to_message_id,
@@ -7712,7 +7714,7 @@ def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
 def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
-        "⚡ <b>Pesquisar Somente Bug</b>\nQual produto você quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "âš¡ <b>Pesquisar Somente Bug</b>\nQual produto vocÃª quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "Nome do produto",
         {"acao": "novo_alerta_so_bug"},
         reply_to_message_id=reply_to_message_id,
@@ -7722,12 +7724,12 @@ def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
 def _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "⚡ <b>Pesquisar Somente Bug</b>\nToque no botão para informar o produto e criar o alerta direto, sem digitar preço.",
+        "text": "âš¡ <b>Pesquisar Somente Bug</b>\nToque no botÃ£o para informar o produto e criar o alerta direto, sem digitar preÃ§o.",
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [[
-                {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+                {"text": "âš¡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
             ]]
         },
     }
@@ -7760,7 +7762,7 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
         return None
     if not _comando_autorizado(chat_id, user_id=user_id):
         if str(texto or "").strip().startswith("/"):
-            resposta = "⛔ Este chat não está autorizado a usar os comandos do robô."
+            resposta = "â›” Este chat nÃ£o estÃ¡ autorizado a usar os comandos do robÃ´."
             _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
             return resposta
         return None
@@ -7800,7 +7802,7 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
         return enviar(executar_comando_desbloquear(args, liberar_override=False, chat_id=escopo_chat), reply_to=message_id)
     if cmd in ("ativar_grupo", "desativar_grupo"):
         if not _usuario_eh_admin(user_id=user_id, chat_id=chat_id):
-            return enviar("⛔ Apenas o administrador pode usar este comando.", reply_to=message_id)
+            return enviar("â›” Apenas o administrador pode usar este comando.", reply_to=message_id)
         alvo = args.split()[0] if args else str(chat_id)
         if cmd == "ativar_grupo":
             return enviar(ativar_grupo_telegram(alvo), reply_to=message_id)
@@ -7808,7 +7810,7 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
     if cmd in ("start", "ajuda", "help"):
         return enviar(AJUDA_COMANDOS, reply_to=message_id)
     if str(texto or "").strip().startswith("/"):
-        return enviar("❓ Comando não reconhecido. Use /comandos ou /ajuda.", reply_to=message_id)
+        return enviar("â“ Comando nÃ£o reconhecido. Use /comandos ou /ajuda.", reply_to=message_id)
     return None
 
 
@@ -7818,7 +7820,7 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         return False
     msg_id = (message or {}).get("message_id")
     if dados.get("acao") == "expirada":
-        _bot_enviar_mensagem(chat_id, "⚠️ Sessão expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
+        _bot_enviar_mensagem(chat_id, "âš ï¸ SessÃ£o expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
         return True
     escopo = _escopo_chat_id(chat_id)
     if dados.get("acao") == "monitorar_busca":
@@ -7827,7 +7829,7 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
     if dados.get("acao") == "novo_alerta_so_bug":
         produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]
         if not produto:
-            _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: RTX 4060.", reply_to_message_id=msg_id)
+            _bot_enviar_mensagem(chat_id, "âŒ Informe o nome do produto. Ex: RTX 4060.", reply_to_message_id=msg_id)
             return True
         usuario = (message or {}).get("from") or {}
         alerta = _adicionar_alerta_monitorado({
@@ -7855,11 +7857,11 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         token = dados.get("token")
         sessao = _obter_sessao_monitoramento(token)
         if not sessao:
-            _bot_enviar_mensagem(chat_id, "⚠️ Sessão expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
+            _bot_enviar_mensagem(chat_id, "âš ï¸ SessÃ£o expirada. Use <code>/monitorar</code> novamente.", reply_to_message_id=msg_id)
             return True
         valor = _parse_valor_monitorado(texto)
         if valor is None:
-            _bot_enviar_mensagem(chat_id, "❌ Valor inválido. Digite apenas o número, ex: <code>199,90</code>.", reply_to_message_id=msg_id)
+            _bot_enviar_mensagem(chat_id, "âŒ Valor invÃ¡lido. Digite apenas o nÃºmero, ex: <code>199,90</code>.", reply_to_message_id=msg_id)
             _pedir_valor_exato(chat_id, token, reply_to_message_id=msg_id)
             return True
         alerta = _adicionar_alerta_de_sessao(sessao, "valor_exato", valor, chat_id=chat_id)
@@ -7902,21 +7904,21 @@ def processar_callback_query(callback):
         t = str(texto or "").strip()
         if not t or not chat_id:
             return
-        critico = destaque or t.startswith(("❌", "⚠️", "⛔")) or any(
+        critico = destaque or t.startswith(("âŒ", "âš ï¸", "â›”")) or any(
             p in t for p in (
-                "desatualizado", "não encontrado", "inválid", "desconhecida", "Nada mudou",
-                "Sessão expirada", "outro chat", "Outro chat", "não está autorizado",
-                "Não foi possível",
+                "desatualizado", "nÃ£o encontrado", "invÃ¡lid", "desconhecida", "Nada mudou",
+                "SessÃ£o expirada", "outro chat", "Outro chat", "nÃ£o estÃ¡ autorizado",
+                "NÃ£o foi possÃ­vel",
             )
         )
         if critico:
             _bot_enviar_mensagem(chat_id, t[:4096])
 
     if not chat_id:
-        responder("❌ Chat inválido.")
+        responder("âŒ Chat invÃ¡lido.")
         return
     if from_user and not _comando_autorizado(chat_id, user_id=from_user.get("id")):
-        responder("⛔ Este grupo não está autorizado.")
+        responder("â›” Este grupo nÃ£o estÃ¡ autorizado.")
         return
     escopo = _escopo_chat_id(chat_id)
 
@@ -7930,7 +7932,7 @@ def processar_callback_query(callback):
     if data.startswith("del_dyn:"):
         fid = data.split(":", 1)[1]
         removeu = _remover_filtro_painel(chat_id, fid)
-        responder("🗑️ Filtro removido." if removeu else "Filtro não encontrado.")
+        responder("ðŸ—‘ï¸ Filtro removido." if removeu else "Filtro nÃ£o encontrado.")
         if removeu:
             _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
         return
@@ -7942,20 +7944,20 @@ def processar_callback_query(callback):
             return
         _enviar_force_reply(
             chat_id,
-            f"✏️ <b>Editar filtro:</b> {html.escape(item['label'])}\n"
+            f"âœï¸ <b>Editar filtro:</b> {html.escape(item['label'])}\n"
             "Digite <code>ate 15</code>, <code>acima 30</code>, <code>total</code> ou <code>liberar</code>.",
             "Ex: ate 15",
             {"acao": "edit_filtro", "fid": fid},
             reply_to_message_id=message_id,
         )
-        responder("✏️ Envie o novo valor/faixa na resposta.")
+        responder("âœï¸ Envie o novo valor/faixa na resposta.")
         return
     if data.startswith("info_alerta:"):
         aid = data.split(":", 1)[1]
         alertas = _montar_itens_alertas_painel(escopo)
         alerta = next((a for a in alertas if str(a.get("aid")) == str(aid)), None)
         responder(
-            (f"🔔 {alerta['termo']} | Alvo: {alerta['alvo']}" if alerta else "❌ Alerta não encontrado."),
+            (f"ðŸ”” {alerta['termo']} | Alvo: {alerta['alvo']}" if alerta else "âŒ Alerta nÃ£o encontrado."),
             destaque=True,
         )
         return
@@ -7963,17 +7965,17 @@ def processar_callback_query(callback):
         aid = data.split(":", 1)[1]
         _enviar_force_reply(
             chat_id,
-            "✏️ <b>Editar alerta</b>\nDigite o novo preço alvo (ex: <code>250</code>) ou <code>bug</code> para ⚡ Só BUG.",
+            "âœï¸ <b>Editar alerta</b>\nDigite o novo preÃ§o alvo (ex: <code>250</code>) ou <code>bug</code> para âš¡ SÃ³ BUG.",
             "Ex: 250 ou bug",
             {"acao": "edit_alerta", "alerta_id": aid},
             reply_to_message_id=message_id,
         )
-        responder("✏️ Envie o novo alvo na resposta.")
+        responder("âœï¸ Envie o novo alvo na resposta.")
         return
     if data.startswith("del_alerta:"):
         aid = data.split(":", 1)[1]
         removeu = _remover_alerta_painel(chat_id, aid)
-        responder("🗑️ Alerta removido." if removeu else "Alerta não encontrado.")
+        responder("ðŸ—‘ï¸ Alerta removido." if removeu else "Alerta nÃ£o encontrado.")
         if removeu:
             _enviar_painel_atualizado(chat_id, message_id=message_id, escopo_chat=escopo)
         return
@@ -8003,7 +8005,7 @@ def processar_callback_query(callback):
             try:
                 indice = int(partes[2])
             except (TypeError, ValueError):
-                responder("Ação inválida.")
+                responder("AÃ§Ã£o invÃ¡lida.")
                 return
             descritores = _montar_itens_filtros_painel(escopo) + _montar_itens_alertas_painel(escopo)
             if 0 <= indice < len(descritores):
@@ -8015,17 +8017,17 @@ def processar_callback_query(callback):
         return
 
     if not data.startswith("mon:"):
-        responder("Ação desconhecida.")
+        responder("AÃ§Ã£o desconhecida.")
         return
     partes = data.split(":")
     if len(partes) < 3:
-        responder("Ação inválida.")
+        responder("AÃ§Ã£o invÃ¡lida.")
         return
     acao, token = partes[1], partes[2]
     sessao = _obter_sessao_monitoramento(token)
     sessao_chat = _normalizar_chat_id((sessao or {}).get("chat_id"))
     if sessao_chat and _normalizar_chat_id(chat_id) != sessao_chat:
-        responder("Esta sessão pertence a outro chat.")
+        responder("Esta sessÃ£o pertence a outro chat.")
         return
     if acao == "cancelar":
         with MONITOR_SESSOES_LOCK:
@@ -8038,18 +8040,18 @@ def processar_callback_query(callback):
             }, timeout=10)
         return
     if not sessao:
-        responder("Sessão expirada. Use /monitorar novamente.")
+        responder("SessÃ£o expirada. Use /monitorar novamente.")
         return
     if acao == "exato":
         res = _pedir_valor_exato(chat_id, token, reply_to_message_id=message_id)
-        responder("Digite o valor exato." if res else "Não foi possível abrir o campo de valor.")
+        responder("Digite o valor exato." if res else "NÃ£o foi possÃ­vel abrir o campo de valor.")
         return
     usuario_msg = from_user.get("id")
     if acao == "bug":
         alerta = _adicionar_alerta_de_sessao(sessao, "apenas_bug", "BUG", chat_id=chat_id, usuario_id=usuario_msg)
         with MONITOR_SESSOES_LOCK:
             MONITOR_SESSOES.pop(token, None)
-        responder("✅ Monitoramento apenas BUG ativado.")
+        responder("âœ… Monitoramento apenas BUG ativado.")
         if message_id:
             _bot_api("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": message_id,
@@ -8063,13 +8065,13 @@ def processar_callback_query(callback):
         "menos10": ("menos_10", round(float(sessao.get("preco_menor") or 0) * 0.90, 2)),
     }
     if acao not in mapa:
-        responder("Ação inválida.")
+        responder("AÃ§Ã£o invÃ¡lida.")
         return
     tipo, alvo = mapa[acao]
     alerta = _adicionar_alerta_de_sessao(sessao, tipo, alvo, chat_id=chat_id, usuario_id=usuario_msg)
     with MONITOR_SESSOES_LOCK:
         MONITOR_SESSOES.pop(token, None)
-    responder(f"✅ Monitoramento ativado: {formatar_preco(alvo)}")
+    responder(f"âœ… Monitoramento ativado: {formatar_preco(alvo)}")
     if message_id:
         _bot_api("editMessageReplyMarkup", {
             "chat_id": chat_id, "message_id": message_id,
