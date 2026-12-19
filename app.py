@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.1"
+BOT_VERSION = "v8.2"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -198,7 +198,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v8.1 Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v8.2 Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -2425,7 +2425,11 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         if _preco_simbolico_bug_valido(nome_limpo or t, preco):
             if not eh_superfluo(nome_limpo) and not eh_acessorio_ou_peca(nome_limpo) and not eh_acessorio_barato(nome_limpo):
                 return True, preco, "bug_preco_simbolico", "bug"
-        return False, preco, "fora_dos_nichos", None
+        if eh_superfluo(nome_limpo) or eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
+            return False, preco, "acessorio_ou_peca", None
+        if preco is not None and preco >= 0:
+            return True, preco, "promocao_geral", None
+        return False, preco, "sem_preco", None
 
     # Superfluos baratos (nunca enviar)
     if eh_superfluo(nome_limpo):
@@ -2475,7 +2479,10 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
             return False, preco, "preco_fora", tipo
         return False, None, "sem_preco", tipo
 
-    return False, preco, "sem_regra", None
+    if preco is not None and preco >= 0:
+        return True, preco, "promocao_geral", None
+
+    return False, preco, "sem_preco", None
 
 
 def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
@@ -6039,7 +6046,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         candidatos.append((_pontuacao_varredura(texto, resultados), ordem, item, texto, resultados))
     candidatos.sort(key=lambda x: (x[0], x[1]))
 
-    limite_envios = VARREDURA_MANUAL_MAX_ENVIOS if manual else VARREDURA_MAX_ENVIOS
+    limite_envios = None if manual else VARREDURA_MAX_ENVIOS
     janela_dedup = VARREDURA_MANUAL_JANELA_SEGUNDOS if manual else None
     candidatos_abertos = []
     for pontuacao, ordem, item, texto, resultados in candidatos:
@@ -6067,7 +6074,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
     total_enviadas = 0
     enviados = []
     for _pontuacao, _ordem, item, texto, resultados in candidatos_abertos:
-        if total_enviadas >= limite_envios:
+        if limite_envios is not None and total_enviadas >= limite_envios:
             break
         frente = item.get("_fonte_varredura") or "Portal"
         try:
@@ -6083,7 +6090,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
             falhou_link = False
             falhou_envio = False
             for resultado in resultados:
-                if total_enviadas >= limite_envios:
+                if limite_envios is not None and total_enviadas >= limite_envios:
                     break
                 destino = resultado.get("chat_id")
                 escopo = resultado.get("escopo")
@@ -6200,7 +6207,9 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         try:
             if somente_bugs and ofertas_postadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "SEM BUGS NO MOMENTO")
-            else:
+            elif manual and ofertas_postadas == 0:
+                _bot_enviar_mensagem(destino_resumo, "Nenhuma promoção nova encontrada no momento.")
+            elif not manual:
                 _bot_enviar_mensagem(destino_resumo, _montar_resumo_varredura(resultado))
         except Exception as e:
             log.warning("Varredura: falha enviando resumo: %s", e)
