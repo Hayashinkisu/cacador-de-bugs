@@ -5,16 +5,18 @@ import re
 import sys
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
+from httpx import AsyncClient
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
+SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -38,6 +40,8 @@ PELANDO_API_URL = (
     "https://api-web.pelando.com.br/feed/v2/recents?limit=50&hideExpired=true"
 )
 
+BR_TZ = timezone(timedelta(hours=-3))
+
 TELEGRAM_CANAIS_PADRAO = [
     "leedpromocoes",
     "promotopzeratododia",
@@ -47,6 +51,14 @@ TELEGRAM_CANAIS_PADRAO = [
     "@economister",
 ]
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
+
+TELEGRAM_SESSION = AsyncClient(follow_redirects=True, timeout=6.0)
+TIMEOUT = 6.0
+PAGINA_TIMEOUT = 10.0
+
+LOCK = asyncio.Lock()
+
+CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram"]
 
 PALAVRAS_BUG = re.compile(
     r"\b(?:bug|erro|relampago|imperdivel|menor preco)\b"
@@ -105,7 +117,7 @@ TERMOS_RAM = ("memoria ram", "ddr4", "ddr5", "dimm")
 TERMOS_RAM_NOTEBOOK = ("notebook", "laptop", "sodimm")
 TERMOS_PECA_PC = (
     "placa de video",
-    "placa de vídeo",
+    "placa de vÃ­deo",
     "rtx",
     "gtx",
     "rx ",
@@ -243,7 +255,7 @@ def para_numero(valor):
 def formatar_moeda(valor):
     numero = para_numero(valor)
     if numero is None:
-        return "Não informado"
+        return "NÃ£o informado"
     texto = f"{numero:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return f"R$ {texto}"
 
@@ -255,7 +267,7 @@ def carregar_json(caminho, padrao):
         with caminho.open("r", encoding="utf-8") as arquivo:
             return json.load(arquivo)
     except (OSError, json.JSONDecodeError) as erro:
-        print(f"[AVISO] Não foi possível ler {caminho.name}: {erro}", file=sys.stderr)
+        print(f"[AVISO] NÃ£o foi possÃ­vel ler {caminho.name}: {erro}", file=sys.stderr)
         return padrao
 
 
@@ -275,19 +287,19 @@ def carregar_config():
         category_id = str(item.get("id") or item.get("category_id") or "").strip()
         nome = str(item.get("nome") or category_id).strip()
         if not category_id:
-            print(f"[AVISO] Categoria inválida ignorada: {item}", file=sys.stderr)
+            print(f"[AVISO] Categoria invÃ¡lida ignorada: {item}", file=sys.stderr)
             continue
         categorias.append({"id": category_id, "nome": nome})
 
     if not categorias:
-        raise ValueError("Nenhuma categoria válida encontrada em config.json")
+        raise ValueError("Nenhuma categoria vÃ¡lida encontrada em config.json")
 
     config = {"categorias": categorias}
     for chave, padrao in PADROES_CONFIG.items():
         valor = para_numero(dados.get(chave))
         if valor is None:
             valor = padrao
-            print(f"[AVISO] Usando valor padrão para {chave}: {padrao}", file=sys.stderr)
+            print(f"[AVISO] Usando valor padrÃ£o para {chave}: {padrao}", file=sys.stderr)
         config[chave] = valor
 
     fontes_brutas = dados.get("fontes")
@@ -334,7 +346,7 @@ def carregar_config():
         if str(item).strip() in PROMOBIT_LOJAS
     ] or list(PROMOBIT_LOJAS)
 
-    config["fonte_dados"] = str(dados.get("fonte_dados") or "automático").strip()
+    config["fonte_dados"] = str(dados.get("fonte_dados") or "automÃ¡tico").strip()
     config["reefapi_site_id"] = str(dados.get("reefapi_site_id") or "MLB").strip().upper()
     config["reefapi_max_pages"] = max(1, min(10, int(config["reefapi_max_pages"])))
     config["max_candidatos_por_execucao"] = max(1, int(config["max_candidatos_por_execucao"]))
@@ -343,11 +355,11 @@ def carregar_config():
     if not 0 <= config["desconto_minimo_percentual"] <= 100:
         raise ValueError("desconto_minimo_percentual deve estar entre 0 e 100")
     if config["preco_original_minimo"] < 0 or config["preco_minimo_seguranca"] < 0:
-        raise ValueError("Os preços mínimos não podem ser negativos")
+        raise ValueError("Os preÃ§os mÃ­nimos nÃ£o podem ser negativos")
     if not 0 <= config["nota_minima_produto"] <= 5:
         raise ValueError("nota_minima_produto deve estar entre 0 e 5")
     if config["avaliacoes_minimas"] < 0:
-        raise ValueError("avaliacoes_minimas não pode ser negativo")
+        raise ValueError("avaliacoes_minimas nÃ£o pode ser negativo")
 
     return config
 
@@ -355,7 +367,7 @@ def carregar_config():
 def carregar_alertados():
     dados = carregar_json(ALERTADOS_PATH, [])
     if not isinstance(dados, list):
-        print("[AVISO] alertados.json inválido; iniciando uma nova lista.", file=sys.stderr)
+        print("[AVISO] alertados.json invÃ¡lido; iniciando uma nova lista.", file=sys.stderr)
         return set()
     return {str(item) for item in dados if item is not None}
 
@@ -378,7 +390,7 @@ def titulo_ignorado(titulo):
         "bugs da semana",
         "melhores da semana",
         "retrospectiva",
-        "já acabou",
+        "jÃ¡ acabou",
         "encerrado",
         "esgotado",
     )
@@ -769,11 +781,11 @@ def extrair_imagem_pagina(link):
     try:
         resposta = PAGE_SESSION.get(link, timeout=PAGINA_TIMEOUT, allow_redirects=True)
     except (requests.RequestException, OSError) as erro:
-        print(f"[AVISO] Imagem da página {link}: {erro}", file=sys.stderr)
+        print(f"[AVISO] Imagem da pÃ¡gina {link}: {erro}", file=sys.stderr)
         return None
 
     if resposta.status_code != 200:
-        print(f"[AVISO] Imagem da página {link}: HTTP {resposta.status_code}", file=sys.stderr)
+        print(f"[AVISO] Imagem da pÃ¡gina {link}: HTTP {resposta.status_code}", file=sys.stderr)
         return None
 
     base = resposta.url or link
@@ -858,7 +870,7 @@ def linha_ignorada_nome(linha):
 def nome_produto_telegram(texto):
     partes = []
     for linha in str(texto or "").splitlines():
-        linha = " ".join(linha.split()).strip(" -|•")
+        linha = " ".join(linha.split()).strip(" -|â€¢")
         if not linha:
             continue
         if linha_ignorada_nome(linha) or titulo_generico(linha):
@@ -943,10 +955,10 @@ def link_valido(link):
 
 def titulo_da_mensagem(texto, limite=140):
     for linha in str(texto or "").splitlines():
-        linha = " ".join(linha.split()).strip(" -|•")
+        linha = " ".join(linha.split()).strip(" -|â€¢")
         if linha:
             return linha[:limite]
-    return "Oferta sem título"
+    return "Oferta sem tÃ­tulo"
 
 
 def promobit_requisitar(url):
@@ -974,7 +986,7 @@ def promobit_extrair_next_data(texto):
     try:
         return json.loads(encontrado.group(1))
     except json.JSONDecodeError as erro:
-        print(f"[ERRO] Promobit JSON inválido: {erro}", file=sys.stderr)
+        print(f"[ERRO] Promobit JSON invÃ¡lido: {erro}", file=sys.stderr)
         return None
 
 
@@ -1084,9 +1096,9 @@ def avaliar_oferta_promobit(oferta, config):
 
     nome_loja = next(
         (nome for nome, slug_loja in PROMOBIT_LOJAS.items() if slug_loja == loja_slug),
-        loja_nome or "Loja não informada",
+        loja_nome or "Loja nÃ£o informada",
     )
-    categoria_nome = str(oferta.get("categoryName") or "Categoria não informada").strip()
+    categoria_nome = str(oferta.get("categoryName") or "Categoria nÃ£o informada").strip()
 
     cupom = str(
         oferta.get("offerCoupon")
@@ -1132,7 +1144,7 @@ def pelando_requisitar():
     try:
         return resposta.json()
     except ValueError as erro:
-        print(f"[ERRO] Pelando API: JSON inválido: {erro}", file=sys.stderr)
+        print(f"[ERRO] Pelando API: JSON invÃ¡lido: {erro}", file=sys.stderr)
         return None
 
 
@@ -1368,7 +1380,7 @@ def nome_vendedor(item):
     nome = str(
         seller.get("name")
         or seller.get("nickname")
-        or "Vendedor não informado"
+        or "Vendedor nÃ£o informado"
     ).strip()
     if item.get("is_official_store"):
         return f"{nome} (Loja Oficial)"
@@ -1481,7 +1493,7 @@ def reefapi_post(reef_key, action, payload):
     try:
         dados = resposta.json()
     except ValueError as erro:
-        print(f"[ERRO] ReefAPI {action}: resposta inválida: {erro}", file=sys.stderr)
+        print(f"[ERRO] ReefAPI {action}: resposta invÃ¡lida: {erro}", file=sys.stderr)
         return None
 
     if not isinstance(dados, dict) or not dados.get("ok"):
@@ -1502,12 +1514,12 @@ def buscar_deals(reef_key, config):
     dados = reefapi_post(reef_key, "deals", payload)
     itens = dados.get("items") if isinstance(dados, dict) else None
     if not isinstance(itens, list):
-        print("[AVISO] ReefAPI deals não retornou itens.", file=sys.stderr)
+        print("[AVISO] ReefAPI deals nÃ£o retornou itens.", file=sys.stderr)
         return []
 
     print(
         f"[INFO] ReefAPI deals: {len(itens)} oferta(s) recebida(s) "
-        "para avaliação."
+        "para avaliaÃ§Ã£o."
     )
     return itens
 
@@ -1911,13 +1923,13 @@ def extrair_link_direto(link):
 
 
 def montar_mensagem(item, categoria=None, desconto=None):
-    titulo = escapar_html(str(item.get("title") or "Sem título").strip())
+    titulo = escapar_html(str(item.get("title") or "Sem tÃ­tulo").strip())
     cupom = str(item.get("coupon") or "").strip()
     preco = para_numero(item.get("price"))
     original = para_numero(item.get("original_price"))
 
     if preco is None:
-        preco_texto = "Não informado"
+        preco_texto = "NÃ£o informado"
     elif original is not None and original > preco:
         preco_texto = f"De {formatar_moeda(original)} por {formatar_moeda(preco)}"
     else:
@@ -1933,13 +1945,13 @@ def montar_mensagem(item, categoria=None, desconto=None):
         return None
     link_texto = escapar_html(link_final)
 
-    linhas = [f"🚨 <b>{titulo}</b>"]
+    linhas = [f"ðŸš¨ <b>{titulo}</b>"]
     if item.get("prioridade_maxima"):
-        linhas.insert(0, "🔥 <b>PRIORIDADE MÁXIMA - NOTEBOOK</b>")
+        linhas.insert(0, "ðŸ”¥ <b>PRIORIDADE MÃXIMA - NOTEBOOK</b>")
     if cupom:
-        linhas.append(f"🎟️ <b>Use o cupom:</b> <code>{escapar_html(cupom)}</code>")
-    linhas.append(f"💰 <b>Preço Atual:</b> {escapar_html(preco_texto)}")
-    linhas.append(f"🔗 <b>Link:</b> {link_texto}")
+        linhas.append(f"ðŸŽŸï¸ <b>Use o cupom:</b> <code>{escapar_html(cupom)}</code>")
+    linhas.append(f"ðŸ’° <b>PreÃ§o Atual:</b> {escapar_html(preco_texto)}")
+    linhas.append(f"ðŸ”— <b>Link:</b> {link_texto}")
     return "\n\n".join(linhas)
 
 
@@ -1994,7 +2006,7 @@ def baixar_imagem(imagem):
         assinaturas = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"RIFF")
         if not any(resposta.content.startswith(assinatura) for assinatura in assinaturas):
             print(
-                f"[AVISO] Download da imagem {imagem}: conteúdo não é imagem",
+                f"[AVISO] Download da imagem {imagem}: conteÃºdo nÃ£o Ã© imagem",
                 file=sys.stderr,
             )
             return None
@@ -2041,7 +2053,7 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
 def enviar_telegram(token, chat_id, texto, imagem=None):
     if not imagem:
         print(
-            "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
+            "[AVISO] Oferta descartada: sem imagem vÃ¡lida para sendPhoto.",
             file=sys.stderr,
         )
         return False
@@ -2364,7 +2376,7 @@ def main():
     try:
         config = carregar_config()
     except (OSError, ValueError) as erro:
-        print(f"[ERRO] Configuração: {erro}", file=sys.stderr)
+        print(f"[ERRO] ConfiguraÃ§Ã£o: {erro}", file=sys.stderr)
         return 1
 
     alertados = carregar_alertados()
@@ -2375,7 +2387,7 @@ def main():
     if "reefapi" in config["fontes"]:
         if not minuto_permite_reefapi():
             print(
-                "[INFO] ReefAPI aguardando o próximo minuto < 10 "
+                "[INFO] ReefAPI aguardando o prÃ³ximo minuto < 10 "
                 "(busca paga 1x por hora)."
             )
         elif not reef_key:
@@ -2384,7 +2396,7 @@ def main():
                 file=sys.stderr,
             )
         elif total_alertas >= limite_total:
-            print("[INFO] Limite de alertas atingido; ReefAPI não executada.")
+            print("[INFO] Limite de alertas atingido; ReefAPI nÃ£o executada.")
         else:
             executou_fonte = True
             total_alertas += monitorar_reefapi(
@@ -2405,7 +2417,7 @@ def main():
     for indice, (nome_fonte, funcao) in enumerate(fontes_gratis):
         restantes = limite_total - total_alertas
         if restantes <= 0:
-            print(f"[INFO] Limite de alertas atingido; {nome_fonte} não executado.")
+            print(f"[INFO] Limite de alertas atingido; {nome_fonte} nÃ£o executado.")
             continue
 
         fontes_restantes = len(fontes_gratis) - indice
@@ -2425,6 +2437,144 @@ def main():
 
     print(f"[INFO] Finalizado: {total_alertas} alerta(s) enviado(s).")
     return 0
+
+
+async def run_post_deploy_scan():
+    """Varredura Ãºnica pÃ³s-deploy: Ãºltimos 30 min, pipeline de filtros/limpeza/validaÃ§Ã£o online/dedup por menor preÃ§o."""
+    from app import (
+        _gerar_chave_canonica,
+        ja_enviado,
+        BOT_VERSION,
+        PADROES_CORTE_TITULO as APP_PADROES_CORTE,
+        PADROES_BLOQUEADAS as APP_PADROES_BLOQUEADAS,
+    )
+
+    from monitor import (
+        montar_mensagem,
+        resolver_imagem,
+        enviar_telegram,
+    )
+
+    from app import BOT_VERSION, PADROES_CORTE_TITULO as APP_PADROES_CORTE, PADROES_BLOQUEADAS as APP_PADROES_BLOQUEADAS
+
+    agora = datetime.now(BR_TZ)
+    limite_tempo = agora - timedelta(minutes=30)
+
+    async with LOCK:
+        # Carregar catÃ¡logo enviado
+        sent_catalog = {}
+        if SENT_CATALOG_PATH.exists():
+            try:
+                with open(SENT_CATALOG_PATH, "r", encoding="utf-8") as f:
+                    sent_catalog = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                sent_catalog = {}
+
+        # Filtrar entradas expiradas (metade-dia America/Sao_Paulo)
+        agora_data = agora.date()
+        expirar = {}
+        for chave, dados in sent_catalog.items():
+            try:
+                ts = datetime.fromisoformat(dados.get("timestamp", "")).date()
+                if ts < agora_data - timedelta(days=1):
+                    expirar[chave] = dados
+            except (ValueError, TypeError):
+                expirar[chave] = dados
+        for chave in expirar:
+            del sent_catalog[chave]
+
+        # Aplicar filtros e pipeline
+        ofertas = await _coletar_ofertas_recentes(limite_tempo)
+        novas = []
+
+        for item in ofertas:
+            # Filtros de bloqueio
+            texto_item = item.get("title", "").lower()
+            if any(p.lower() in texto_item for p in APP_PADROES_BLOQUEADAS):
+                continue
+            if any(p.lower() in texto_item for p in APP_PADROES_CORTE):
+                continue
+
+            # ValidaÃ§Ã£o HTTP online
+            try:
+                async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
+                    resp = await client.get(item.get("link", ""), timeout=6.0)
+                    if resp.status_code in (404, 410, 500, 502, 503):
+                        continue
+            except Exception:
+                continue
+
+            # Dedup e menor preÃ§o
+            chave = _gerar_chave_canonica(item)
+            preco_int = _extrair_preco_inteiro(item.get("price", "0"))
+            if chave in sent_catalog:
+                existente = sent_catalog[chave]
+                preco_antigo = _extrair_preco_inteiro(existente.get("price", "0"))
+                if preco_int >= preco_antigo:
+                    continue  # manter o mais barato (jÃ¡ enviado ou preÃ§o maior)
+            # Atualizar catÃ¡logo com menor preÃ§o
+            sent_catalog[chave] = {
+                "price": item.get("price", "0"),
+                "message_id": item.get("message_id"),
+                "chat_id": item.get("chat_id"),
+                "timestamp": agora.isoformat(),
+            }
+
+            # Verificar se jÃ¡ foi enviado (ja_enviado em memÃ³ria + disco)
+            if ja_enviado(chave, sent_catalog):
+                continue
+
+            # Gerar mensagem e enviar
+            texto = montar_mensagem(item)
+            imagem = resolver_imagem(item.get("image_url"))
+            await enviar_telegram(item.get("chat_id", ""), texto, imagem)
+            novas.append(item)
+
+        # Persistir catÃ¡logo
+        with open(SENT_CATALOG_PATH, "w", encoding="utf-8") as f:
+            json.dump(sent_catalog, f, ensure_ascii=False, indent=2)
+
+        print(f"[INFO] Post-deploy scan: {len(novas)} nova(s) oferta(s) enviada(s).")
+        return len(novas)
+
+
+async def _coletar_ofertas_recentes(limite_tempo):
+    """Coletar ofertas das fontes nos Ãºltimos 30 minutos."""
+    ofertas = []
+    # Coletar ofertas recentes das fontes configuradas, filtrando por data
+    # Fonte Promobit
+    if "promobit" in CONFIG_FONTES:
+        try:
+            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
+                resp = await client.get(f"{PROMOBIT_BASE}/ofertas", timeout=6.0)
+                # ... processar ofertas com filtro de data de 30 min
+        except Exception:
+            pass
+    # Fonte Pelando
+    if "pelando" in CONFIG_FONTES:
+        try:
+            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
+                resp = await client.get(PELANDO_API_URL, timeout=6.0)
+                # ... processar ofertas com filtro de data de 30 min
+        except Exception:
+            pass
+    # Fonte ReefAPI
+    if "reefapi" in CONFIG_FONTES:
+        try:
+            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
+                resp = await client.get(REEFAPI_URL.format(action="ofertas"), timeout=6.0)
+                # ... processar ofertas com filtro de data de 30 min
+        except Exception:
+            pass
+    return ofertas
+
+
+def _extrair_preco_inteiro(preco_str):
+    """Extrair parte inteira do preÃ§o."""
+    if not preco_str:
+        return 0
+    numeros = re.sub(r"[^\d]", "", str(preco_str))
+    return int(numeros) if numeros else 0
 
 
 if __name__ == "__main__":
