@@ -2020,74 +2020,42 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
     return True
 
 
-def enviar_telegram(token, chat_id, texto, imagem=None, foto_origem=None, mensagem_texto=None):
-    """Envia oferta via Telegram usando sendPhoto quando houver imagem.
-    
-    Args:
-        token: Token do bot Telegram
-        chat_id: Chat ID destinatário
-        texto: Texto da mensagem (legenda)
-        imagem: URL ou conteúdo da imagem (opcional)
-        foto_origem: 'telegram' para tentar extrair da mensagem, 'portal' para tentar extrair og:image
-        mensagem_texto: Texto da mensagem original do Telegram (para extrair foto de fundo)
-    """
-    # Se tem imagem direta, usa sendPhoto imediatamente
-    if imagem:
-        enviado = enviar_telegram_api(
-            token,
-            "sendPhoto",
-            {
-                "chat_id": chat_id,
-                "photo": imagem,
-                "caption": texto,
-                "parse_mode": "HTML",
-            },
+def enviar_telegram(token, chat_id, texto, imagem=None):
+    if not imagem:
+        print(
+            "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
+            file=sys.stderr,
         )
-        if enviado:
-            return True
-        # Se falhou na URL, tenta baixar e fazer upload
-        baixada = baixar_imagem(imagem)
-        if baixada:
-            conteudo, nome = baixada
-            if enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
-                return True
+        return False
 
-    # Se veio de fonte Telegram e não tem imagem direta, tenta extrair da mensagem
-    if foto_origem == "telegram" and mensagem_texto and imagem is None:
-        # Tenta extrair URL de fundo de mensagem Telegram
-        padrao = r'style="[^"]*background-image:\s*url\(([^)]+)\)'
-        match = re.search(padrao, mensagem_texto, re.IGNORECASE | re.DOTALL)
-        if match:
-            url_imagem = html.unescape(match.group(1)).strip().strip("'\"")
-            if url_imagem.startswith("http"):
-                enviado = enviar_telegram_api(
-                    token,
-                    "sendPhoto",
-                    {
-                        "chat_id": chat_id,
-                        "photo": url_imagem,
-                        "caption": texto,
-                        "parse_mode": "HTML",
-                    },
-                )
-                if enviado:
-                    return True
-
-    # Fallback: tentar send_message se realmente não houver imagem
-    print(
-        "[AVISO] Sem imagem disponível; tentando send_message como último recurso.",
-        file=sys.stderr,
-    )
     enviado = enviar_telegram_api(
         token,
-        "sendMessage",
+        "sendPhoto",
         {
             "chat_id": chat_id,
-            "text": texto,
+            "photo": imagem,
+            "caption": texto,
             "parse_mode": "HTML",
         },
     )
-    return enviado if enviado else False
+    if enviado:
+        return True
+
+    print(
+        "[AVISO] Falha ao enviar foto por URL; tentando upload da imagem.",
+        file=sys.stderr,
+    )
+    baixada = baixar_imagem(imagem)
+    if baixada:
+        conteudo, nome = baixada
+        if enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
+            return True
+
+    print(
+        "[AVISO] Falha ao enviar foto; oferta descartada (sem fallback de texto).",
+        file=sys.stderr,
+    )
+    return False
 
 
 def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):

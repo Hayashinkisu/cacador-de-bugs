@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import collections
 import concurrent.futures
 import contextlib
@@ -1092,15 +1092,9 @@ def _atualizar_alerta_monitorado(alerta_id, chat_id=None, **campos):
 
 
 def _remover_ruido_preco(texto):
-    """Remove valores de parcelas, frete e unitario para nao confundir com preco final do produto."""
+    """Remove valores de parcelas e frete para nao confundir com preco final do produto."""
     t = str(texto or "")
     num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:[.,][0-9]{1,2})?"
-    # Ignore unit prices: "R$ 0,50 cada", "R$ 1,00 unid", "R$ 2,50 por unidade", "/un", "/cada"
-    t = re.sub(
-        rf"(?i)\br\$\s*{num}\s*(?:cada|unid|unidade|por\s+unidade|por\s+folha|por\s+c[aá]psula|/un|/cada)\b",
-        " ",
-        t,
-    )
     # parcelas: "12x de R$ 99,90", "em ate 10x sem juros de R$ 9,90", "12x R$ 9,90"
     t = re.sub(
         rf"(?i)\b(?:em\s+)?(?:at[eé]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aã]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
@@ -1116,6 +1110,11 @@ def _remover_ruido_preco(texto):
     # "R$ 9,90 de frete" / "R$ 9,90 frete"
     t = re.sub(
         rf"(?i)r\$\s*(?:{num})\s*(?:de\s+)?(?:frete|entrega)\b",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\br\$\s*(?:{num})\s*(?:(?:de\s+)?off\b|de\s+(?:cupom|cupons|desconto|economia|cashback)\b)",
         " ",
         t,
     )
@@ -1906,7 +1905,7 @@ def limpar_nome_produto(texto):
     t = re.sub(r"t\.me/\S+", " ", t)
     t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
     t = re.sub(r"#[A-Za-z0-9_?-?]+", " ", t)
-padroes_remove = [
+    padroes_remove = [
         r"\bby\s+setup\s+perfeito\b",
         r"\bsetup\s+perfeito\b",
         r"\bgrupo\s+de\s+ofertas\b",
@@ -1919,7 +1918,7 @@ padroes_remove = [
         r"\boff\s+acima\s+de\b",
         r"\bconfira\b.*$",
         r"\bclique\s+aqui\b.*$",
-        r"\aproveite\b.*$",
+        r"\baproveite\b.*$",
         r"\blink\s+do\s+produto\b.*$",
         r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
         r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
@@ -1931,11 +1930,15 @@ padroes_remove = [
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
         r"\(\s*\+?\s*por\s*-?\s*\)",
-r"-?\s*(?:an)?[uú?�]ncio\b",
+        r"-?\s*(?:an)?[uú?�]ncio\b",
+        r"\ban[uú?�]ncio\b",
         r"\bagora\b",
         r"\bpromo\b$",
     ]
-    t = re.sub(r"\s+", " ", t).strip(" -|?")
+    for pat in padroes_remove:
+        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
+    linhas = []
+    for ln in t.splitlines():
         ln2 = ln.strip(" -|?\t")
         if not ln2:
             continue
@@ -6808,7 +6811,7 @@ def _consumir_pending_resposta(chat_id, reply_to_id):
 def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🔔 <b>Qual produto você quer monitorar?</b>\nDigite o nome do produto (ou nome + valor máximo, ex: notebook LOQ ou notebook LOQ ate 4000).",
+        "text": "🔎 <b>Qual produto você quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -6822,6 +6825,7 @@ def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     res = _bot_api("sendMessage", payload, timeout=15)
     if isinstance(res, dict) and res.get("message_id"):
         _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_busca"})
+    _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=reply_to_message_id)
     return res
 
 
@@ -7693,69 +7697,7 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         return True
     escopo = _escopo_chat_id(chat_id)
     if dados.get("acao") == "monitorar_busca":
-        produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]
-        if not produto:
-            _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: RTX 4060.", reply_to_message_id=msg_id)
-            return True
-        # Verificar se contém "ate" ou "max" para definir preço máximo
-        preco_max = None
-        if "ate" in produto.lower():
-            # Extrair valor após "ate"
-            partes = produto.lower().split("ate", 1)
-            try:
-                preco_max = float(partes[1].strip().replace(",", ".").replace("R$", "").strip())
-                produto = partes[0].strip()
-            except ValueError:
-                pass
-        elif re.search(r"ate\s+\d+[,\d]*", produto.lower()):
-            # Padrato "ate 4000" ou "ate4000" no final
-            match = re.search(r"ate\s*([\d,]+)", produto.lower())
-            if match:
-                try:
-                    preco_max = float(match.group(1).replace(",", "."))
-                    # Remover a parte "ate X" do produto
-                    produto = produto.lower().replace(match.group(0), "").strip()
-                except ValueError:
-                    pass
-        
-        # Se tem preço máximo, usa o fluxo normal de sessão
-        if preco_max is not None:
-            token = str(uuid.uuid4())[:8]
-            alerta = _adicionar_alerta_de_sessao_rapido({
-                "chat_id": str(chat_id),
-                "termo": produto,
-                "preco_alvo": preco_max,
-                "alvo": "menor_preco",
-                "ativo": True,
-                "ultimo_alerta_ts": 0.0,
-                "ultimo_preco_alertado": None,
-            })
-            with MONITOR_SESSOES_LOCK:
-                MONITOR_SESSOES[token] = alerta
-            _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
-            return True
-        
-        # Se só o nome do produto (sem preço), salvar alerta ativo imediatamente
-        usuario = (message or {}).get("from") or {}
-        alerta = _adicionar_alerta_monitorado({
-            "chat_id": str(chat_id),
-            "termo": produto,
-            "titulo": produto,
-            "tipo": "preco_minimo",
-            "preco_alvo": None,
-            "alvo": "qualquer",
-            "so_bug": False,
-            "preco_referencia": None,
-            "link": None,
-            "foto": None,
-            "origem": None,
-            "usuario_id": usuario.get("id") if isinstance(usuario, dict) else None,
-            "ativo": True,
-            "ultimo_alerta_ts": 0.0,
-            "ultimo_preco_alertado": None,
-        })
-        _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
-        _enviar_painel_atualizado(chat_id, escopo_chat=_escopo_chat_id(chat_id))
+        _iniciar_busca_monitoramento_em_thread(chat_id, texto, reply_to_message_id=msg_id)
         return True
     if dados.get("acao") == "novo_alerta_so_bug":
         produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]

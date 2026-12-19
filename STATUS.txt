@@ -1,22 +1,9 @@
 STATUS - cacador-de-bugs
-Atualizado: 2026-12-19
+Atualizado: 2026-12-18
 
 FEITO
-- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 79c088b "Corrige captura de resposta de texto (normal e reply) e cadastro sem valor em Monitorar Produto" (pushed; Render HTTP 200 OK em 2026-12-19 apos o push).
-- TITULO_ALERTA_BUG_URGENTE removido totalmente de app.py (linhas 2053 e 2910); titulo de agora e TITULO_OFERTA_NORMAL = "🔥 OFERTA ENCONTRADA" ou TITULO_ALERTA_VIP = "💻 ALERTA PRIORITARIO — NOTEBOOK".
-- Botao 🔎 Varredura Agora adicionado ao painel (antes de 🗑️ Limpar Todos os Filtros); handler painel_varredura_agora chama varredura_manual() das 5 fontes.
-- Filtros permanentes (comida, mercado, etc) nunca sao apagados por 🗑️ Limpar Todos os Filtros.
-- Monitorar Produto agora salva alerta imediatamente: "notebook loq" (sem preço) ou "notebook loq ate 4000" (com preço máximo).
-- processar_resposta_pendente agora aceita tanto mensagens normais quanto Reply (message.reply_to_message).
-- _remover_ruido_preco agora ignora valores unitarios (R$ X cada/unid) e parcelas, so extrai preco total principal.
-- enviar_telegram agora sempre envia com foto quando disponivel (Telegram photo ou og:image de portal).
-- py_compile monitor.py e app.py passa sem erros.
+- Repo: https://github.com/Hayashinkisu/cacador-de-bugs (main). Ultimo commit: 8f49a43 "Adiciona painel interativo Telegram, filtros dinamicos e monitoramento de ofertas" (pushed; Render HTTP 200 OK em 2026-12-18 apos o push).
 - Render srv-dchkk16q1p3s73cssi00 (cacador-de-bugs) https://cacador-de-bugs.onrender.com. Auto-deploy GitHub ligado.
-- ALERTA DE BUG / URGENTE removido de todos os templates de mensagem.
-
-PENDENTE
-- Corrigir indentacao do funcao limpar_nome_produto em app.py (pre-existing issue, nao afeta funcionalidade critica).
-- Confirmar logs do Render pos-deploy (quantidade de canais conectados + motor Pelando/Promobit sem erro) no painel.
 - Motor 1 (Telegram/Telethon): descobre automaticamente TODOS os canais broadcast da conta via get_dialogs() + inclui obrigatoriamente grupo privado Foguetao das Promos e @alertashark_bot. Exclui TELEGRAM_CHAT_ID (destino), grupos comuns de conversa (nao-broadcast) e nomes bloqueados (Gran Noticias, PROMO TECH CHAT). Loga quantidade+nomes conectados. Fallback web t.me/s desativado quando Telethon ativo.
 - Motor 2 (paralelo): asyncio.create_task dentro do motor_telegram roda Pelando (recentes + busca lenovo loq) e Promobit (promocoes) a cada 30s com headers Chrome/pt-BR, try/except isolado, sem derrubar Telethon. Itens passam pelas mesmas funcoes de limpeza/filtragem/dedup/layout; origem exibida como (Fonte: Pelando)/(Fonte: Promobit).
 - ML HTML direto desativado no boot (anti-bot no Render). /buscar-agora mantido.
