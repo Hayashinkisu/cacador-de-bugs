@@ -6811,7 +6811,7 @@ def _consumir_pending_resposta(chat_id, reply_to_id):
 def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🔎 <b>Qual produto você quer monitorar?</b>\nResponda a esta mensagem com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "text": "🔔 <b>Qual produto você quer monitorar?</b>\nDigite o nome do produto (ou nome + valor máximo, ex: notebook LOQ ou notebook LOQ ate 4000).",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -6825,7 +6825,6 @@ def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     res = _bot_api("sendMessage", payload, timeout=15)
     if isinstance(res, dict) and res.get("message_id"):
         _registrar_pending_resposta(chat_id, res.get("message_id"), {"acao": "monitorar_busca"})
-    _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=reply_to_message_id)
     return res
 
 
@@ -7697,7 +7696,69 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         return True
     escopo = _escopo_chat_id(chat_id)
     if dados.get("acao") == "monitorar_busca":
-        _iniciar_busca_monitoramento_em_thread(chat_id, texto, reply_to_message_id=msg_id)
+        produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]
+        if not produto:
+            _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: RTX 4060.", reply_to_message_id=msg_id)
+            return True
+        # Verificar se contém "ate" ou "max" para definir preço máximo
+        preco_max = None
+        if "ate" in produto.lower():
+            # Extrair valor após "ate"
+            partes = produto.lower().split("ate", 1)
+            try:
+                preco_max = float(partes[1].strip().replace(",", ".").replace("R$", "").strip())
+                produto = partes[0].strip()
+            except ValueError:
+                pass
+        elif re.search(r"ate\s+\d+[,\d]*", produto.lower()):
+            # Padrato "ate 4000" ou "ate4000" no final
+            match = re.search(r"ate\s*([\d,]+)", produto.lower())
+            if match:
+                try:
+                    preco_max = float(match.group(1).replace(",", "."))
+                    # Remover a parte "ate X" do produto
+                    produto = produto.lower().replace(match.group(0), "").strip()
+                except ValueError:
+                    pass
+        
+        # Se tem preço máximo, usa o fluxo normal de sessão
+        if preco_max is not None:
+            token = str(uuid.uuid4())[:8]
+            alerta = _adicionar_alerta_de_sessao_rapido({
+                "chat_id": str(chat_id),
+                "termo": produto,
+                "preco_alvo": preco_max,
+                "alvo": "menor_preco",
+                "ativo": True,
+                "ultimo_alerta_ts": 0.0,
+                "ultimo_preco_alertado": None,
+            })
+            with MONITOR_SESSOES_LOCK:
+                MONITOR_SESSOES[token] = alerta
+            _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
+            return True
+        
+        # Se só o nome do produto (sem preço), salvar alerta ativo imediatamente
+        usuario = (message or {}).get("from") or {}
+        alerta = _adicionar_alerta_monitorado({
+            "chat_id": str(chat_id),
+            "termo": produto,
+            "titulo": produto,
+            "tipo": "preco_minimo",
+            "preco_alvo": None,
+            "alvo": "qualquer",
+            "so_bug": False,
+            "preco_referencia": None,
+            "link": None,
+            "foto": None,
+            "origem": None,
+            "usuario_id": usuario.get("id") if isinstance(usuario, dict) else None,
+            "ativo": True,
+            "ultimo_alerta_ts": 0.0,
+            "ultimo_preco_alertado": None,
+        })
+        _bot_enviar_mensagem(chat_id, _texto_confirmacao_monitoramento(alerta), reply_to_message_id=msg_id)
+        _enviar_painel_atualizado(chat_id, escopo_chat=_escopo_chat_id(chat_id))
         return True
     if dados.get("acao") == "novo_alerta_so_bug":
         produto = re.sub(r"\s+", " ", str(texto or "")).strip()[:120]
