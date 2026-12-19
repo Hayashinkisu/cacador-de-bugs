@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import collections
 import concurrent.futures
 import contextlib
@@ -7404,7 +7404,7 @@ def _montar_painel_comandos(chat_id=None):
     else:
         linhas_alertas = "• Nenhum alerta ativo."
 
-texto = (
+    texto = (
         "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v6.0]</code>\n\n"
         "<b>Filtros Dinâmicos:</b>\n"
         f"{linhas_filtros}\n\n"
@@ -7417,7 +7417,7 @@ texto = (
         "Toque no filtro para alternar, em ✏️ para editar preço/faixa ou em 🗑️ para remover:"
     )
 
-teclado = []
+    teclado = []
     for item in filtros:
         teclado.append([
             {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
@@ -7430,23 +7430,19 @@ teclado = []
             {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
             {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
         ])
-    teclado.append([
-        {"text": "🔔 Monitorar Produto", "callback_data": "monitorar"},
-        {"text": "🚨 Só Quando For Bug", "callback_data": "monitorar_so_bug"},
-    ])
-    teclado.append([
-        {"text": "🚫 Bloquear Até Valor", "callback_data": "bloquear_ate"},
-        {"text": "⛔ Bloquear Total", "callback_data": "bloquear_total"},
-    ])
-    teclado.append([
-        {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
-        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_so_bugs"},
-    ])
-    teclado.append([
-        {"text": "🗑️ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
-    ])
-    return texto[:4096], {"inline_keyboard": teclado}, filtros + alertas
 
+    teclado.append([
+        {"text": "🔎 Pesquisar Somente Bug", "callback_data": "pesquisar_bugs_agora"},
+        {"text": "➕ Adicionar Filtro", "callback_data": "novo_filtro_menu"},
+    ])
+    teclado.append([
+        {"text": "⚡ Varredura Agora", "callback_data": "painel_varredura_agora"},
+    ])
+    teclado.append([
+        {"text": "🧹 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
+    ])
+
+    return texto, {"inline_keyboard": teclado}, {"filtros": filtros, "alertas": alertas}
 
 def montar_painel_comandos(chat_id=None):
     return _montar_painel_comandos(chat_id)
