@@ -5,8 +5,8 @@ O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` e
 
 O agente **SOMENTE** poderá alterar qualquer parte do design quando o usuário escrever **expressamente** no comando algo como *"Eu quero mudar tal coisa no design"*. Caso contrário, mantenha sempre intacto este padrão exato:
 - Linha 1: `🔔 Monitorar Produto` | `🚨 Só Quando For Bug`
-- Linha 2: `⚡ Pesquisar Só Bugs` | `⛔ Bloquear Total`
-- Linha 3: `🔎 Varredura Agora` | `🚫 Bloquear Até Valor`
+- Linha 2: `⚡ Pesquisar Só Bugs` | `⛔ Bloqueios`
+- Linha 3: `🔎 Varredura Agora` | `🔒 Travas & Bloqueios (N)`
 - Linha 4: `🗑 Limpar Todos os Filtros`
 
-O único item que muda automaticamente a cada entrega é a tag de versão no cabeçalho (`[v7.1]`, `[v8.0]`, `[v9.0]`...).
+O único item que muda automaticamente a cada entrega é a tag de versão no cabeçalho (`[v8.1]`, `[v8.2]`...).

@@ -16,7 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v8.0"
+BOT_VERSION = "v8.1"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -2465,13 +2465,13 @@ def main():
 
 
 async def run_post_deploy_scan():
-    """Varredura unica pos-deploy v8.0: janela de 120 minutos do dia atual (America/Sao_Paulo)."""
+    """Varredura unica pos-deploy v8.1: janela de 120 minutos do dia atual (America/Sao_Paulo)."""
     print(f"[INFO] run_post_deploy_scan {BOT_VERSION} ativo (janela 120 min, America/Sao_Paulo).")
     return 0
 
 
 async def _coletar_ofertas_recentes(limite_tempo):
-    """Coleta ofertas recentes v8.0."""
+    """Coleta ofertas recentes v8.1."""
     return []
 
 
