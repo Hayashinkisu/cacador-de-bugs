@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.2"
+BOT_VERSION = "v8.3"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -127,9 +127,9 @@ _CALLBACK_COOLDOWN_SEGUNDOS = 4.0
 CICLO_VARREDURA_SEGUNDOS = 8
 VARREDURA_COOLDOWN_SEGUNDOS = 10
 VARREDURA_MAX_ENVIOS = 10
-VARREDURA_MANUAL_MAX_ENVIOS = 3
+VARREDURA_MANUAL_MAX_ENVIOS = None
 VARREDURA_MANUAL_JANELA_SEGUNDOS = 2 * 60 * 60
-VARREDURA_MANUAL_LIMITE_CANAL = 20
+VARREDURA_MANUAL_LIMITE_CANAL = 50
 VARREDURA_MANUAL_MAX_POR_FONTE = 40
 INTERVALO_ENVIO_VARREDURA_SEGUNDOS = 0.8
 RENDER_KEEPALIVE_INTERVALO_SEGUNDOS = 180
@@ -198,7 +198,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v8.2 Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v8.3 Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -5779,9 +5779,10 @@ def motor_pelando_promobit():
 
 
 AVISO_VARREDURA_INICIANDO = (
-    "🔎 <b>Buscando ofertas agora...</b>\n"
-    "Lendo as últimas 20 mensagens de cada canal conectado e as ofertas recentes de Pelando e Promobit. "
-    "Vou analisar a janela das últimas 2h e postar até 3 ofertas reais ainda não enviadas. Aguarde..."
+    "🔎 Buscando todas as ofertas das últimas 2 horas ainda não enviadas. Aguarde..."
+)
+AVISO_PESQUISA_BUGS_INICIANDO = (
+    "⚡ Buscando todos os bugs ativos das últimas 2 horas. Aguarde..."
 )
 
 
@@ -6208,7 +6209,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
             if somente_bugs and ofertas_postadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "SEM BUGS NO MOMENTO")
             elif manual and ofertas_postadas == 0:
-                _bot_enviar_mensagem(destino_resumo, "Nenhuma promoção nova encontrada no momento.")
+                _bot_enviar_mensagem(destino_resumo, "Nenhuma promoção nova encontrada nas últimas 2h.")
             elif not manual:
                 _bot_enviar_mensagem(destino_resumo, _montar_resumo_varredura(resultado))
         except Exception as e:
@@ -6231,7 +6232,8 @@ def _iniciar_varredura_multifonte(chat_id, manual=True):
             pass
         return aviso
     try:
-        _bot_enviar_mensagem(chat_id, AVISO_VARREDURA_INICIANDO)
+        aviso_ini = AVISO_PESQUISA_BUGS_INICIANDO if callback_data == "pesquisar_bugs_agora" else AVISO_VARREDURA_INICIANDO
+        _bot_enviar_mensagem(chat_id, aviso_ini)
     except Exception as e:
         log.warning("Varredura: falha enviando aviso imediato: %s", e)
 
@@ -8386,7 +8388,8 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
         _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
         return None
     try:
-        _bot_enviar_mensagem(chat_id, AVISO_VARREDURA_INICIANDO)
+        aviso_ini = AVISO_PESQUISA_BUGS_INICIANDO if callback_data == "pesquisar_bugs_agora" else AVISO_VARREDURA_INICIANDO
+        _bot_enviar_mensagem(chat_id, aviso_ini)
     except Exception as e:
         log.warning("Pesquisa de bugs: falha enviando aviso imediato: %s", e)
 
