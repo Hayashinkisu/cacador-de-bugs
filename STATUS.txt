@@ -73,3 +73,12 @@ PENDENTE
   - Queda de 15%/30%, SSD/monitor/LED, cupom/moedas, menor preco e listas multiopcao (128GB/256GB/512GB/1TB/2TB) nao ativam mais o selo; aprovacao de Fone Bluetooth R$ 1,90 como bug simbolico adicionada.
   - Validacao: py_compile OK e test_correcao_bug.py com 13 PASS / 0 FAIL (incluindo os 5 casos obrigatorios); teste temporario removido.
   - Publicacao: commit corretivo enviado para main. PENDENTE: conferir no Render/grupo que ofertas normais saem como OFERTA ENCONTRADA.
+
+- ATUALIZACAO 2026-12-18 (varredura manual Telethon + Pelando + Promobit):
+  - /varredura e botao Pesquisar Bugs Agora agora usam o mesmo executor manual: leem as ultimas 20 mensagens de cada canal conectado no Telethon e as ofertas recentes de Pelando e Promobit (ate 40 por portal), sem as fontes diretas bloqueadas por 403.
+  - Coleta preserva timestamp do Telegram e extrai idade relativa dos cards dos portais; modo manual descarta itens fora da janela real de 2h e informa a quantidade descartada.
+  - Deduplicacao manual usa janela de 2h por assinatura de produto e URL limpa, sem liberar reenvio por queda de preco; apos 2h a oferta pode voltar. O automatico mantem a janela de 12h e queda minima de R$5.
+  - Limite manual de ate 3 envios, intervalo de 0.8s, funil oficial de filtros, resolucao de link direto de loja e cupom preservados; ofertas ja enviadas na janela sao contadas e nao consomem o limite.
+  - Resumo final transparente mostra analisadas, barradas pelos filtros, ja enviadas nas ultimas 2h, postadas agora (mensagens e ofertas), sem link direto, falhas de envio, nao processadas pelo limite, fora da janela e detalhe por fonte.
+  - Validacao: py_compile OK, import OK, teste temporario com 23 PASS / 0 FAIL (Telethon limite 20 + ts, 3 fontes manuais, janela 2h, dedup 2h sem queda, limite 3, contadores e resumo, botao delegando ao mecanismo compartilhado) e teste de cooldown compartilhado OK; teste temporario removido.
+  - Coleta real verificada sem envio: Pelando 20 + Promobit 15 itens em 1.39s; 9 itens do Promobit fora da janela de 2h foram descartados. PENDENTE: publicar commit, confirmar deploy Render e testar /varredura e o botao no grupo de producao.
