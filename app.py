@@ -1,4 +1,17 @@
-﻿import asyncio
+﻿# =====================================================================
+# REGRA ABSOLUTA E INVIOLÁVEL DE DESIGN:
+# O design, o texto, os emojis, a estrutura e os 7 botões do painel /comandos
+# estão aprovados e NUNCA devem ser alterados por iniciativa própria.
+# O agente SOMENTE poderá alterar quando o usuário escrever expressamente.
+# Padrão exato dos botões:
+#   Linha 1: 🔔 Monitorar Produto | 🚨 Só Quando For Bug
+#   Linha 2: 🚫 Bloquear Até Valor | ⛔ Bloquear Total
+#   Linha 3: 🔎 Varredura Agora | ⚡ Pesquisar Só Bugs
+#   Linha 4: 🗑 Limpar Todos os Filtros
+# A única mudança automática permitida entre entregas é a versão (v7.1, v8.0...).
+# =====================================================================
+
+import asyncio
 import collections
 import concurrent.futures
 import contextlib
@@ -28,13 +41,14 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v7.0"
+BOT_VERSION = "v7.1"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("cacador-de-bugs")
+log.info(f"Bot {BOT_VERSION} iniciado - servico Render ativo")
 
 app = Flask(__name__)
 ENVIADOS = set()
@@ -81,7 +95,7 @@ _CALLBACK_COOLDOWN = {}
 _CALLBACK_COOLDOWN_LOCK = threading.Lock()
 _CALLBACK_COOLDOWN_SEGUNDOS = 4.0
 
-# --------------------- TELEMETRIA v6.0-TURBO ---------------------
+# --------------------- TELEMETRIA v7.1-TURBO ---------------------
 CICLO_VARREDURA_SEGUNDOS = 8
 VARREDURA_COOLDOWN_SEGUNDOS = 10
 VARREDURA_MAX_ENVIOS = 10
@@ -156,7 +170,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v6.0-TURBO Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v7.1-TURBO Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -342,7 +356,7 @@ def health():
 
 @app.get("/health")
 def health_check():
-    return {"ok": True, "status": "ok", "versao": "v6.0-TURBO"}, 200
+    return {"ok": True, "status": "ok", "versao": "v7.1-TURBO"}, 200
 
 
 def motor_keepalive_render():
@@ -5150,7 +5164,7 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
-    log.info("Ciclo continuo v6.0-TURBO ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).")
+    log.info("Ciclo continuo v7.1-TURBO ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).")
     while True:
         try:
             novos, total = executar_ciclo_rapido_uma_vez()
@@ -7405,7 +7419,7 @@ def _montar_painel_comandos(chat_id=None):
         linhas_alertas = "• Nenhum alerta ativo."
 
     texto = (
-        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v6.0]</code>\n\n"
+        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v7.1]</code>\n\n"
         "<b>Filtros Dinâmicos:</b>\n"
         f"{linhas_filtros}\n\n"
         "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
@@ -7432,14 +7446,19 @@ def _montar_painel_comandos(chat_id=None):
         ])
 
     teclado.append([
-        {"text": "🔎 Pesquisar Somente Bug", "callback_data": "pesquisar_bugs_agora"},
-        {"text": "➕ Adicionar Filtro", "callback_data": "novo_filtro_menu"},
+        {"text": "🔔 Monitorar Produto", "callback_data": "novo_filtro_monitorar"},
+        {"text": "🚨 Só Quando For Bug", "callback_data": "novo_filtro_so_bug"},
     ])
     teclado.append([
-        {"text": "⚡ Varredura Agora", "callback_data": "painel_varredura_agora"},
+        {"text": "🚫 Bloquear Até Valor", "callback_data": "novo_filtro_bloqueio"},
+        {"text": "⛔ Bloquear Total", "callback_data": "novo_filtro_bloqueio_total"},
     ])
     teclado.append([
-        {"text": "🧹 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
+        {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
+        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_bugs_agora"},
+    ])
+    teclado.append([
+        {"text": "🗑 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
 
     return texto, {"inline_keyboard": teclado}, {"filtros": filtros, "alertas": alertas}
@@ -7686,7 +7705,7 @@ def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
                     {"text": "🔔 Monitorar Produto / Só Bug", "callback_data": "novo_filtro_monitorar"},
                 ],
                 [
-                    {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+                    {"text": "⚡ Pesquisar Só Bugs", "callback_data": "novo_filtro_so_bug"},
                 ],
             ]
         },
@@ -7710,7 +7729,7 @@ def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
 def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
-        "⚡ <b>Pesquisar Somente Bug</b>\nQual produto você quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "⚡ <b>Pesquisar Só Bugs</b>\nQual produto você quer monitorar? Responda com o nome do produto (ex: RTX 4060, Galaxy S24, Air Fryer).",
         "Nome do produto",
         {"acao": "novo_alerta_so_bug"},
         reply_to_message_id=reply_to_message_id,
@@ -7720,12 +7739,12 @@ def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
 def _enviar_botao_pesquisar_so_bug(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "⚡ <b>Pesquisar Somente Bug</b>\nToque no botão para informar o produto e criar o alerta direto, sem digitar preço.",
+        "text": "⚡ <b>Pesquisar Só Bugs</b>\nToque no botão para informar o produto e criar o alerta direto, sem digitar preço.",
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [[
-                {"text": "⚡ Pesquisar Somente Bug", "callback_data": "novo_filtro_so_bug"},
+                {"text": "⚡ Pesquisar Só Bugs", "callback_data": "novo_filtro_so_bug"},
             ]]
         },
     }
@@ -8279,7 +8298,7 @@ def iniciar_motores():
             t_keep = threading.Thread(target=motor_keepalive_render, name="keepalive-render", daemon=True)
             t_keep.start()
 
-    # Ciclo continuo v6.0-TURBO: roda em thread propria, independente do Telethon.
+    # Ciclo continuo v7.1-TURBO: roda em thread propria, independente do Telethon.
     t_ciclo = threading.Thread(target=motor_pelando_promobit, name="motor-ciclo-v6", daemon=True)
     t_ciclo.start()
 
@@ -8311,7 +8330,7 @@ def iniciar_motores():
         t_bot.start()
         t_alertas = threading.Thread(target=motor_alertas_monitorados, name="motor-alertas-monitorados", daemon=True)
         t_alertas.start()
-    log.info("Motores v6.0-TURBO iniciados (ciclo 8s + keepalive + TG MTProto + painel).")
+    log.info("Motores v7.1-TURBO iniciados (ciclo 8s + keepalive + TG MTProto + painel).")
 
 
 if __name__ == "__main__":
@@ -8323,3 +8342,4 @@ if __name__ == "__main__":
         log.error("Falha fatal no boot: %s", e)
         while True:
             time.sleep(60)
+
