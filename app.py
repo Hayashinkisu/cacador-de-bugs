@@ -6457,7 +6457,8 @@ def _link_fallback_oferta(link_prod, item=None):
     }
     vistos = set()
     for bruto in candidatos:
-        u = str(bruto or "").strip().strip('.,;)')
+        u = str(bruto or "").strip().strip('.,;')
+        u = re.split(r"\]\(|[)\]\s<>\"'*]", u, 1)[0].strip().rstrip('.,;:')
         if not u or u in vistos or not u.lower().startswith(("http://", "https://")):
             continue
         vistos.add(u)
