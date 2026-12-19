@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.5"
+BOT_VERSION = "v8.6"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -994,6 +994,29 @@ def _filtro_em_override(texto, chat_id=None):
     return _override_em_texto(texto, overrides)
 
 
+_TERMOS_JOGO_PLATAFORMAS_DYN = [
+    "jogo", "jogos", "game", "games", "jogos de pc", "midia fisica",
+    "steam", "nuuvem", "epic games", "epic", "gog", "ubisoft", "ea app",
+    "playstation", "playstation store", "ps4", "ps5", "xbox", "xbox live",
+    "xbox one", "xbox series", "nintendo", "nintendo switch", "switch",
+    "game pass", "eshop", "dlc", "gift card",
+]
+
+
+def _termo_dyn_e_jogo(termo):
+    tn = _normalizar_para_termos(termo)
+    return ("jogo" in tn) or ("midia fisica" in tn)
+
+
+def _termo_dyn_combina(termo, texto):
+    """v8.6: travas compostas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas."""
+    if _contem_termo(texto, [termo]):
+        return True
+    if _termo_dyn_e_jogo(termo) and _contem_termo(texto, _TERMOS_JOGO_PLATAFORMAS_DYN):
+        return True
+    return False
+
+
 def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None, chat_id=None):
     if not texto:
         return False, None
@@ -1015,15 +1038,22 @@ def aplicar_filtros_dinamicos(texto, preco=None, preco_antigo=None, chat_id=None
         except (TypeError, ValueError):
             continue
     for termo in total:
-        if _contem_termo(texto, [termo]):
+        if _termo_dyn_combina(termo, texto):
+            if _termo_dyn_e_jogo(termo) and _jogo_pode_passar(texto, preco, preco_antigo):
+                continue
             return True, "bloqueado_total"
     for entrada in list(ate) + list(acima):
         termo = entrada.get("termo") if isinstance(entrada, dict) else ""
-        if not termo or not _contem_termo(texto, [termo]):
+        if not termo or not _termo_dyn_combina(termo, texto):
             continue
         if entrada.get("ativo") is False:
             continue
-        limite = _limite_liberacao_dinamica(entrada.get("valor"))
+        if _termo_dyn_e_jogo(termo) and _jogo_pode_passar(texto, preco, preco_antigo):
+            continue
+        try:
+            limite = float(entrada.get("valor"))
+        except (TypeError, ValueError):
+            continue
         if preco is None or float(preco) > limite + 1e-9:
             return True, "bloqueado_ate_atingir_valor"
     return False, None
@@ -1431,7 +1461,7 @@ TERMOS_JOGOS_TITULOS = [
 ]
 
 TERMOS_JOGO_BLOQUEIO_ABSOLUTO = TERMOS_JOGOS_TITULOS + [
-    "steam", "epic games", "gog", "ubisoft", "ea app", "playstation store",
+    "steam", "nuuvem", "epic games", "gog", "ubisoft", "ea app", "playstation store",
     "xbox live", "eshop", "jogo", "jogos", "game", "games",
     "midia fisica", "dlc", "gift card", "a way out",
     "playstation hits", "ps4", "playstation 4", "xbox one", "xbox 360",
@@ -1484,15 +1514,38 @@ def eh_console_valido(texto):
 
 
 def item_de_jogo_bloqueado(texto):
-    """Bloqueio absoluto de jogos e lojas de games, sem excecao de preco/desconto.
+    """Bloqueio absoluto de jogos e lojas de games.
 
-    Unica excecao: console fisico (console/bundle + plataforma) sem termos de jogo/steam.
+    Excecoes: console fisico (console/bundle + plataforma) sem termos de jogo/steam
+    e ofertas que sejam bug explicito, gratis (R$ 0,00) ou desconto >= 65%.
     """
     if not _contem_termo(texto, TERMOS_JOGO_BLOQUEIO_ABSOLUTO):
         return False
     if eh_console_valido(texto):
         return False
     return True
+
+
+def _jogo_pode_passar(texto, preco, preco_antigo=None):
+    """v8.6: jogos so passam se forem bug/grátis ou com desconto >= 65%."""
+    try:
+        if tem_sinal_bug_explicito(texto):
+            return True
+    except Exception:
+        pass
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0.01:
+        return True
+    try:
+        pa = float(preco_antigo)
+    except (TypeError, ValueError):
+        return False
+    if pa > 0 and (pa - p) / pa >= 0.65:
+        return True
+    return False
 
 
 TERMOS_CAFETEIRA_BLOQUEIO = [
@@ -2355,7 +2408,8 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
 
     # BLOQUEIO DE JOGOS (respeita liberacao na aba Travas & Bloqueios)
     if (item_de_jogo_bloqueado(nome_limpo) or item_de_jogo_bloqueado(t)) and not _filtro_em_override("jogos / midia fisica", chat_id=chat_id):
-        return False, preco, "jogo_bloqueado", None
+        if not _jogo_pode_passar(t, preco, preco_antigo):
+            return False, preco, "jogo_bloqueado", None
 
     # trava: exige nome real de produto (bloqueia banner so de cupom/imagem/emoji)
     if not nome_produto_valido(texto):
@@ -3852,6 +3906,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
 
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
         if not ok:
+            log.info("Descarte canal Telegram (%s): %s", origem_hist, motivo)
             return False
         username = getattr(chat, "username", None)
         if username:
@@ -3915,7 +3970,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             chat_id=destino,
             msg_date=getattr(msg, "date", None),
             canal=canal,
-            titulo=nome or "",
+            titulo=(limpar_nome_produto(texto) or "")[:200],
             link=link_envio or link_prod or link_ext or link,
             preco=preco,
             tipo=tipo,
@@ -3980,6 +4035,8 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
 
 async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25):
     enviados = 0
+    lidas = 0
+    canais_lidos = 0
     destino_ids = ids_chats_destino_telegram()
     for ent in entidades or []:
         if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
@@ -3988,18 +4045,19 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
             mensagens = []
             async for msg in client.iter_messages(ent, limit=limite_por_canal):
                 mensagens.append(msg)
+            canais_lidos += 1
             for msg in reversed(mensagens):
                 texto = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or getattr(msg, "caption", None) or "").strip()
                 if not texto:
                     continue
+                lidas += 1
                 if await _processar_mensagem_telegram_recebida(client, ent, msg, texto):
                     enviados += 1
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("Erro no varredor ativo de canais Telegram: %s", e)
-    if enviados:
-        log.info("Varredor ativo de canais: %d oferta(s) nova(s) processada(s).", enviados)
+    log.info("Varredor Telethon 30s: %d canal(is), %d msg lida(s), %d oferta(s) enviada(s).", canais_lidos, lidas, enviados)
     return enviados
 
 
@@ -7807,11 +7865,9 @@ def _aplicar_texto_filtro(texto, chat_id=None, termo_padrao=None):
     if modo == "liberar":
         return f"✅ <b>Liberação ativada:</b> {html.escape(termo)}"
     if modo == "ate":
-        limite = _limite_liberacao_dinamica(valor)
         return (
-            f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
-            f"Faixa: até <b>{formatar_preco(valor)}</b> "
-            f"(libera até {formatar_preco(limite)})."
+            f"🚫 <b>Bloqueado acima de:</b> {html.escape(termo)}\n"
+            f"Libera até <b>{formatar_preco(valor)}</b> e bloqueia acima desse valor."
         )
     if modo == "acima":
         return (
@@ -7832,11 +7888,9 @@ def executar_comando_bloquear(args, chat_id=None):
         if not _criar_filtro_por_modo(modo, termo, valor, chat_id=chat_id):
             return "❌ Não foi possível aplicar o bloqueio neste chat."
         if modo == "ate":
-            limite = _limite_liberacao_dinamica(valor)
             return (
-                f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
-                f"Só libero quando o preço chegar a até <b>{formatar_preco(limite)}</b> "
-                f"(alvo {formatar_preco(valor)} + margem de 10% ou R$ 1,00)."
+                f"🚫 <b>Bloqueado acima de:</b> {html.escape(termo)}\n"
+                f"Libera até <b>{formatar_preco(valor)}</b> e bloqueia acima desse valor."
             )
         return (
             f"🚫 <b>Bloqueado:</b> {html.escape(termo)}\n"
@@ -8129,7 +8183,7 @@ def _montar_itens_travas_e_bloqueios(chat_id=None):
             continue
         termo = f.get("termo") or ""
         if f.get("modo") == "ate" and f.get("valor") is not None:
-            icone, regra = "🚫", f"Bloq. até R$ {_valor_formatado_simples(f.get('valor'))}"
+            icone, regra = "🚫", f"Máx. R$ {_valor_formatado_simples(f.get('valor'))}"
         elif f.get("modo") == "acima" and f.get("valor") is not None:
             icone, regra = "🚫", f"Bloq. acima R$ {_valor_formatado_simples(f.get('valor'))}"
         else:
@@ -8529,9 +8583,9 @@ def _iniciar_novo_filtro_bloqueio_total(chat_id, reply_to_message_id=None):
 def _iniciar_novo_filtro_bloqueios(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
-        "⛔ Digite o produto/palavra que deseja bloquear:\n"
-        "• Bloqueio Total: ex: <code>prato</code> ou <code>bloquear prato</code>\n"
-        "• Bloquear Valor Até: ex: <code>prato até 200</code> ou <code>prato ate 200</code> (bloqueia de R$ 0 até R$ 200 e libera acima)",
+        "⛔ Digite o produto/palavra que deseja filtrar:\n"
+        "• Bloqueio Total: ex: <code>prato</code> ou <code>bloquear prato</code> (bloqueia tudo desse produto)\n"
+        "• Limite de Valor: ex: <code>prato até 200</code> ou <code>prato ate 200</code> (libera até R$ 200 e bloqueia se passar desse valor)",
         "Ex: prato até 200",
         {"acao": "novo_filtro"},
         reply_to_message_id=reply_to_message_id,
@@ -8797,7 +8851,7 @@ def processar_callback_query(callback):
             chat_id,
             f"✏️ Editando <b>{html.escape(item['termo'])}</b> (Atual: {html.escape(item['label'])}).\n"
             "Envie:\n"
-            "• Um valor (ex: <code>200</code> ou <code>ate 200</code>) para Bloquear Valor Até R$ 200\n"
+            "• Um valor (ex: <code>200</code> ou <code>ate 200</code>) para liberar até R$ 200 e bloquear acima disso\n"
             "• <code>bug</code> para Só Quando For Bug\n"
             "• <code>total</code> para Bloqueio Total\n"
             "• <code>liberar</code> para remover",
@@ -8863,7 +8917,7 @@ def processar_callback_query(callback):
             chat_id,
             f"✏️ Editando <b>{html.escape(termo_trava.title())}</b> (Atual: Só Bug).\n"
             "Envie:\n"
-            "• Um valor (ex: <code>200</code> ou <code>ate 200</code>) para Bloquear Valor Até R$ 200\n"
+            "• Um valor (ex: <code>200</code> ou <code>ate 200</code>) para liberar até R$ 200 e bloquear acima disso\n"
             "• <code>bug</code> para Só Quando For Bug\n"
             "• <code>total</code> para Bloqueio Total\n"
             "• <code>liberar</code> para remover",

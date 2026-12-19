@@ -9,4 +9,4 @@ O agente **SOMENTE** poderá alterar qualquer parte do design quando o usuário 
 - Linha 3: `🔎 Varredura Agora` | `🔒 Travas & Bloqueios (N)`
 - Linha 4: `🗑 Limpar Todos os Filtros`
 
-O único item que muda automaticamente a cada entrega é a tag de versão no cabeçalho (`[v8.5]`, `[v8.5]`...).
+O único item que muda automaticamente a cada entrega é a tag de versão no cabeçalho (`[v8.5]`, `[v8.6]`...).
