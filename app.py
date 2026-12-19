@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.4"
+BOT_VERSION = "v8.5"
 
 logging.basicConfig(
     level=logging.INFO,
