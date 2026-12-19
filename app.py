@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import collections
 import concurrent.futures
 import contextlib
@@ -1092,9 +1092,15 @@ def _atualizar_alerta_monitorado(alerta_id, chat_id=None, **campos):
 
 
 def _remover_ruido_preco(texto):
-    """Remove valores de parcelas e frete para nao confundir com preco final do produto."""
+    """Remove valores de parcelas, frete e unitario para nao confundir com preco final do produto."""
     t = str(texto or "")
     num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:[.,][0-9]{1,2})?"
+    # Ignore unit prices: "R$ 0,50 cada", "R$ 1,00 unid", "R$ 2,50 por unidade", "/un", "/cada"
+    t = re.sub(
+        rf"(?i)\br\$\s*{num}\s*(?:cada|unid|unidade|por\s+unidade|por\s+folha|por\s+c[aá]psula|/un|/cada)\b",
+        " ",
+        t,
+    )
     # parcelas: "12x de R$ 99,90", "em ate 10x sem juros de R$ 9,90", "12x R$ 9,90"
     t = re.sub(
         rf"(?i)\b(?:em\s+)?(?:at[eé]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aã]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
@@ -1110,11 +1116,6 @@ def _remover_ruido_preco(texto):
     # "R$ 9,90 de frete" / "R$ 9,90 frete"
     t = re.sub(
         rf"(?i)r\$\s*(?:{num})\s*(?:de\s+)?(?:frete|entrega)\b",
-        " ",
-        t,
-    )
-    t = re.sub(
-        rf"(?i)\br\$\s*(?:{num})\s*(?:(?:de\s+)?off\b|de\s+(?:cupom|cupons|desconto|economia|cashback)\b)",
         " ",
         t,
     )
@@ -1905,7 +1906,7 @@ def limpar_nome_produto(texto):
     t = re.sub(r"t\.me/\S+", " ", t)
     t = re.sub(r"@[A-Za-z0-9_]+", " ", t)
     t = re.sub(r"#[A-Za-z0-9_?-?]+", " ", t)
-    padroes_remove = [
+padroes_remove = [
         r"\bby\s+setup\s+perfeito\b",
         r"\bsetup\s+perfeito\b",
         r"\bgrupo\s+de\s+ofertas\b",
@@ -1918,7 +1919,7 @@ def limpar_nome_produto(texto):
         r"\boff\s+acima\s+de\b",
         r"\bconfira\b.*$",
         r"\bclique\s+aqui\b.*$",
-        r"\baproveite\b.*$",
+        r"\aproveite\b.*$",
         r"\blink\s+do\s+produto\b.*$",
         r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
         r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
@@ -1930,15 +1931,11 @@ def limpar_nome_produto(texto):
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
         r"\(\s*\+?\s*por\s*-?\s*\)",
-        r"-?\s*(?:an)?[uú?�]ncio\b",
-        r"\ban[uú?�]ncio\b",
+r"-?\s*(?:an)?[uú?�]ncio\b",
         r"\bagora\b",
         r"\bpromo\b$",
     ]
-    for pat in padroes_remove:
-        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
-    linhas = []
-    for ln in t.splitlines():
+    t = re.sub(r"\s+", " ", t).strip(" -|?")
         ln2 = ln.strip(" -|?\t")
         if not ln2:
             continue
