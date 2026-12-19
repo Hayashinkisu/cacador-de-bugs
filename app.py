@@ -3891,7 +3891,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         data_msg_entrada = getattr(msg, "date", None)
         data_ok_entrada, motivo_entrada = _msg_data_valida_para_envio(data_msg_entrada)
         if not data_ok_entrada:
-            log.info("TRAVA BOOT REPLAY: mensagem %s descartada (%s) de %s", getattr(msg, "id", "?"), motivo_entrada, origem_hist)
+            log.debug("TRAVA BOOT REPLAY: mensagem %s descartada (%s) de %s", getattr(msg, "id", "?"), motivo_entrada, origem_hist)
             return False
         registro = {
             "texto": texto,
@@ -3906,7 +3906,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
 
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
         if not ok:
-            log.info("Descarte canal Telegram (%s): %s", origem_hist, motivo)
+            log.debug("Descarte canal Telegram (%s): %s", origem_hist, motivo)
             return False
         username = getattr(chat, "username", None)
         if username:
@@ -4051,6 +4051,9 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
                 if not texto:
                     continue
                 lidas += 1
+                data_ok_scan, _motivo_scan = _msg_data_valida_para_envio(getattr(msg, "date", None))
+                if not data_ok_scan:
+                    continue
                 if await _processar_mensagem_telegram_recebida(client, ent, msg, texto):
                     enviados += 1
         except asyncio.CancelledError:
