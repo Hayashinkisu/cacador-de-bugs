@@ -40,8 +40,10 @@ ENVIADOS_LOCK = threading.Lock()
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 
 PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
+HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
+_J_HISTORICO_LOCK = threading.Lock()
 JANELA_PRODUTO_SEGUNDOS = 12 * 60 * 60
 QUEDA_MINIMA_PRODUTO = 5.0
 MAX_PRODUTOS_MEMORIA = 3000
@@ -271,6 +273,57 @@ def _salvar_alertados():
         ALERTADOS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as e:
         log.warning("Falha ao salvar alertados.json: %s", e)
+
+
+def _carregar_historico_enviados():
+    """Carrega histórico de enviados normalizados com validade de 24h."""
+    global _HISTORICO_DATA_INVALIDA
+    try:
+        if not HISTORICO_ENVIADOS_PATH.exists():
+            return {}
+        with _HISTORICO_LOCK:
+            data = json.loads(HISTORICO_ENVIADOS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        # Filtrar entradas expiradas (24h = 86400 segundos)
+        agora = time.time()
+        saida = {}
+        for chave, ts in data.items():
+            if agora - ts <= 86400:
+                saida[chave] = ts
+        if len(saida) < len(data):
+            _salvar_historico_enviados(saida)
+        return saida
+    except Exception as e:
+        log.warning("Falha ao carregar historico_enviados.json: %s", e)
+        return {}
+
+
+def _salvar_historico_enviados(data):
+    try:
+        HISTORICO_ENVIADOS_PATH.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        log.warning("Falha ao salvar historico_enviados.json: %s", e)
+
+
+def _gerar_chave_canonica(titulo, preco):
+    """Gera chave canônica para deduplicação blindada.
+    Formato: titulo_sem_acentos_minusculas_stopwords|preço_inteiro
+    Ex: light_bar_led_monitor|20
+    """
+    stop_words = {
+        "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos",
+        "em", "no", "na", "nos", "nas", "para", "com", "por", "sobre",
+    }
+    tokens = normalizar(titulo).split()
+    significativas = [t for t in tokens if t not in stop_words and len(t) >= 3]
+    # Pega as 4 primeiras palavras significativas
+    sig = significativas[:4]
+    # Extrai preço inteiro
+    preco_str = str(int(round(para_numero(preco) or 0)))
+    return f"{'_'.join(sig)}|{preco_str}"
 
 
 # carrega dedup persistente
@@ -1935,6 +1988,29 @@ def limpar_nome_produto(texto):
         r"\bagora\b",
         r"\bpromo\b$",
     ]
+    # Padrões para cortar título antes de instruções de app/moedas
+    padroes_cortar_titulo = [
+        r"(?i)selecione",
+        r"(?i)preço\s*[-–]",
+        r"(?i)preco\s*[-–]",
+        r"(?i)preço-",
+        r"(?i)preco-",
+        r"(?i)valor usando",
+        r"(?i)após abrir",
+        r"(?i)apos abrir",
+        r"(?i)use mais moedas",
+        r"(?i)na aba moedas",
+        r"(?i)na aba brasil",
+        r"(?i)somente pelo app",
+        r"(?i)link app",
+        r"(?i)link:",
+        r"(?i)cupom:",
+        r"(?i)resgate",
+        r"(?i)adicione ao carrinho",
+        r"(?i)abra o link",
+    ]
+    for pat in padroes_cortar_titulo:
+        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
     for pat in padroes_remove:
         t = re.sub(pat, " ", t, flags=re.IGNORECASE)
     linhas = []
@@ -2644,6 +2720,13 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         if chave_url:
             PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_num, "ts": agora}
         _salvar_produtos_enviados_locked()
+        # Salvar histórico de dedup blindado (24h)
+        try:
+            historico_atual = _carregar_historico_enviados()
+            historico_atual[chave_canonica] = agora
+            _salvar_historico_enviados(historico_atual)
+        except Exception:
+            pass
         return True, preco_anterior_ref, assinatura, snapshot
 
 
@@ -2716,9 +2799,25 @@ PRODUTOS_ENVIADOS.update(_carregar_produtos_enviados())
 
 
 def ja_enviado(chave):
+    with _HISTORICO_LOCK:
+        historico = _carregar_historico_enviados()
     with ENVIADOS_LOCK:
         if chave in ENVIADOS:
             return True
+        # Verifica dedup blindado por produto normalizado + preço (24h)
+        try:
+            # extrair titulo e preço da chave (formato: origem|identificador|texto)
+            partes = chave.split("|", 2)
+            if len(partes) >= 3:
+                titulo_texto = partes[2]
+                # tenta extrair preço do texto
+                preco_match = re.search(r"r\$\s*([0-9.,]+)", titulo_texto)
+                preco = preco_match.group(1) if preco_match else "0"
+                chave_canonica = _gerar_chave_canonica(titulo_texto, preco)
+                if chave_canonica in historico:
+                    return True
+        except Exception:
+            pass
         ENVIADOS.add(chave)
         if len(ENVIADOS) > 8000:
             extras = len(ENVIADOS) - 5000
@@ -2727,11 +2826,11 @@ def ja_enviado(chave):
                     ENVIADOS.discard(k)
                     if i + 1 >= extras:
                         break
-    try:
-        _salvar_alertados()
-    except Exception:
-        pass
-    return False
+        try:
+            _salvar_alertados()
+        except Exception:
+            pass
+        return False
 
 
 def chave_msg(origem, identificador, texto):
@@ -5816,7 +5915,7 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
 
 # --------------------- MOTOR 3: TELEGRAM WEB PUBLICO (sem API_ID) ---------------------
 
-TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita"]
+TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita", "economister", "@economister"]
 
 
 def extrair_foto_tg_web(wrap):

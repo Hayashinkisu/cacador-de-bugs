@@ -43,6 +43,8 @@ TELEGRAM_CANAIS_PADRAO = [
     "promotopzeratododia",
     "ofertaperfeita",
     "pelandobr",
+    "economister",
+    "@economister",
 ]
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
 
@@ -367,7 +369,23 @@ def salvar_alertados(ids):
 
 
 def titulo_ignorado(titulo):
-    return bool(PADRAO_IGNORADO.search(normalizar(titulo)))
+    normal = normalizar(titulo)
+    if not normal:
+        return True
+    # Bloqueio temporal: descarte de resumo/recap da semana
+    palavras_recap = (
+        "resumo da semana",
+        "bugs da semana",
+        "melhores da semana",
+        "retrospectiva",
+        "já acabou",
+        "encerrado",
+        "esgotado",
+    )
+    for p in palavras_recap:
+        if p in normal:
+            return True
+    return bool(PADRAO_IGNORADO.search(normal))
 
 
 def titulo_generico(titulo):
