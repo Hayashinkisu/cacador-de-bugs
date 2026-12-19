@@ -1,4 +1,4 @@
-# Regras Invioláveis do Projeto
+# [v8.8] Regras Invioláveis do Projeto
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.

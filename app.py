@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.7"
+BOT_VERSION = "v8.8"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -121,7 +121,17 @@ CACHE_BUSCAS_MONITORAMENTO = {}
 CACHE_BUSCAS_LOCK = threading.Lock()
 _CALLBACK_COOLDOWN = {}
 _CALLBACK_COOLDOWN_LOCK = threading.Lock()
-_CALLBACK_COOLDOWN_SEGUNDOS = 4.0
+_CALLBACK_COOLDOWN_SEGUNDOS = 8.0
+_CALLBACK_IDS_PROCESSADOS = collections.deque(maxlen=3000)
+_CALLBACK_IDS_SET = set()
+_CALLBACK_IDS_LOCK = threading.Lock()
+_MANUAL_SCAN_GLOBAL_LOCK = threading.Lock()
+_MANUAL_SCAN_ULTIMO_FIM = [0.0]
+_MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS = 8.0
+_TELETHON_IO_LOCK = None
+_TELETHON_IO_LOCK_CRIACAO = threading.Lock()
+_TELETHON_IO_TIMEOUT_SEGUNDOS = 90
+_WATCHDOG_INTERVALO_SEGUNDOS = 15
 
 # --------------------- TELEMETRIA v7.2-TURBO ---------------------
 CICLO_VARREDURA_SEGUNDOS = 8
@@ -131,8 +141,10 @@ VARREDURA_MANUAL_MAX_ENVIOS = None
 VARREDURA_MANUAL_JANELA_SEGUNDOS = 2 * 60 * 60
 VARREDURA_MANUAL_LIMITE_CANAL = 50
 VARREDURA_MANUAL_MAX_POR_FONTE = 40
+VARREDURA_AUTO_JANELA_MINUTOS = 20
+VARREDURA_AUTO_LIMITE_CANAL = 25
 INTERVALO_ENVIO_VARREDURA_SEGUNDOS = 0.8
-RENDER_KEEPALIVE_INTERVALO_SEGUNDOS = 180
+RENDER_KEEPALIVE_INTERVALO_SEGUNDOS = 240
 _TELEMETRIA_V6_LOCK = threading.Lock()
 _TELEMETRIA_V6 = {
     "ultimo_ciclo_ts": 0.0,
@@ -198,7 +210,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v8.4 Ativa!</b>\n"
+        f"🤖 <b>Bot Online — Versão {BOT_VERSION} Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -408,21 +420,50 @@ def health_check():
     return {"ok": True, "status": "ok", "versao": BOT_VERSION}, 200
 
 
-def motor_keepalive_render():
-    log.info("Keep-alive Render ATIVO (ping /health a cada 180s quando RENDER_EXTERNAL_URL definido).")
+def _url_keepalive_render():
+    base = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if base:
+        return base if base.endswith("/health") else base + "/health"
+    porta = (os.getenv("PORT", "8080").strip() or "8080")
+    return f"http://127.0.0.1:{porta}/health"
+
+
+def _ping_keepalive_render_sync():
+    url = _url_keepalive_render()
+    try:
+        r = requests.get(url, timeout=10)
+        log.info("Keep-alive Render %s -> HTTP %s", url, getattr(r, "status_code", "?"))
+    except Exception as e:
+        log.warning("Keep-alive Render falhou em %s: %s", url, e)
+
+
+async def _loop_keepalive_render():
+    log.info(
+        "Keep-alive Render async ATIVO (auto-ping anti-sleep a cada %ss).",
+        RENDER_KEEPALIVE_INTERVALO_SEGUNDOS,
+    )
     while True:
         try:
-            base = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-            if base:
-                url = base if base.endswith("/health") else base + "/health"
-                try:
-                    r = requests.get(url, timeout=10)
-                    log.info("Keep-alive Render %s -> HTTP %s", url, getattr(r, "status_code", "?"))
-                except Exception as e:
-                    log.warning("Keep-alive Render falhou em %s: %s", url, e)
+            await asyncio.to_thread(_ping_keepalive_render_sync)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("Erro no keep-alive Render async: %s", e)
+        await asyncio.sleep(RENDER_KEEPALIVE_INTERVALO_SEGUNDOS)
+
+
+def motor_keepalive_render():
+    log.info(
+        "Keep-alive Render ATIVO (ping %s a cada %ss).",
+        _url_keepalive_render(),
+        RENDER_KEEPALIVE_INTERVALO_SEGUNDOS,
+    )
+    while True:
+        try:
+            _ping_keepalive_render_sync()
         except Exception as e:
             log.warning("Erro no keep-alive Render: %s", e)
-        time.sleep(180)
+        time.sleep(RENDER_KEEPALIVE_INTERVALO_SEGUNDOS)
 
 
 @app.get("/teste")
@@ -3687,23 +3728,77 @@ def _nome_entidade_tg(ent):
     return str(titulo)
 
 
+def _obter_telethon_io_lock():
+    global _TELETHON_IO_LOCK
+    if _TELETHON_IO_LOCK is None:
+        with _TELETHON_IO_LOCK_CRIACAO:
+            if _TELETHON_IO_LOCK is None:
+                _TELETHON_IO_LOCK = asyncio.Lock()
+    return _TELETHON_IO_LOCK
+
+
+@contextlib.asynccontextmanager
+async def _telethon_io_guard(timeout=None):
+    espera = float(timeout if timeout is not None else _TELETHON_IO_TIMEOUT_SEGUNDOS)
+    lock = _obter_telethon_io_lock()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=max(1.0, espera))
+    except asyncio.TimeoutError:
+        log.warning("TELETHON IO LOCK: timeout de %ss aguardando acesso seguro.", espera)
+        yield False
+        return
+    except Exception as e:
+        log.warning("TELETHON IO LOCK: falha ao adquirir lock: %s", e)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass
+
+
+async def _obter_todos_dialogs_telethon(client, timeout=None):
+    dialogs = []
+    vistos = set()
+    async with _telethon_io_guard(timeout=timeout) as ok:
+        if not ok:
+            return []
+        for folder in (0, 1):
+            try:
+                lista = await client.get_dialogs(limit=None, folder=folder)
+            except TypeError:
+                lista = await client.get_dialogs(limit=None) if folder == 0 else []
+            except Exception as e:
+                log.warning("Falha get_dialogs(folder=%s): %s", folder, e)
+                continue
+            for d in lista or []:
+                ent = getattr(d, "entity", None)
+                eid = getattr(ent, "id", None) or id(d)
+                if eid in vistos:
+                    continue
+                vistos.add(eid)
+                dialogs.append(d)
+    return dialogs
+
+
 async def descobrir_canais_telegram(client):
-    """Descobre automaticamente TODOS os canais de broadcast da conta + alvos explicitos.
-    Exclui destino, grupos comuns de conversa e chats de noticias/conversa bloqueados.
+    """Descobre TODOS os canais e grupos da conta (pastas 0 e 1, inclusive silenciados/arquivados).
+    Exclui apenas @EconoMister e os proprios destinos de envio.
     """
     destino_ids = ids_chats_destino_telegram()
-
-    bloqueados_nomes = {
-        "gran noticias", "gran notícias", "promo tech chat", "notebooks vip",
-    }
     obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"]
     selecionados = {}
 
-    try:
-        dialogs = await client.get_dialogs()
-    except Exception as e:
-        log.error("Falha ao listar dialogs do Telegram: %s", e)
-        dialogs = []
+    dialogs = await _obter_todos_dialogs_telethon(client, timeout=60)
+    if not dialogs:
+        try:
+            dialogs = await client.get_dialogs(limit=None)
+        except Exception as e:
+            log.error("Falha ao listar dialogs do Telegram: %s", e)
+            dialogs = []
 
     for d in dialogs:
         ent = getattr(d, "entity", None)
@@ -3711,44 +3806,40 @@ async def descobrir_canais_telegram(client):
             continue
         try:
             eid = getattr(ent, "id", None)
+            if eid is None:
+                continue
             titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
-            titulo_norm = normalizar(titulo)
-            is_broadcast = bool(getattr(ent, "broadcast", False))
-            is_megagroup = bool(getattr(ent, "megagroup", False))
-            is_group = bool(getattr(ent, "megagroup", False) or getattr(ent, "gigagroup", False) or (hasattr(ent, "participants_count") and not is_broadcast and not getattr(ent, "bot", False) and not isinstance(ent, type)))
-
-            # excluir destinos (nunca ler os proprios grupos/canais de envio)
+            username_ent = (getattr(ent, "username", "") or "").strip()
             if chat_id_esta_em_destinos(eid, destino_ids):
                 continue
-
-            # excluir chats bloqueados por nome ou @EconoMister
-            username_ent = (getattr(ent, "username", "") or "").strip()
+            if _eh_entidade_notebooks_vip(ent):
+                continue
             if _esta_canal_banido(username_ent, titulo):
                 log.info("Canal/grupo BANIDO excluido: %s (@%s)", titulo, username_ent)
                 continue
-            if titulo_norm in {normalizar(x) for x in bloqueados_nomes}:
-                log.info("Canal/grupo excluido por nome: %s", titulo)
+            tipo_ent = type(ent).__name__
+            if tipo_ent == "User" or getattr(ent, "bot", False):
                 continue
-
-            # excluir grupos comuns de conversa (nao broadcast). Mantem so canais broadcast.
-            if is_broadcast and not is_megagroup:
+            is_group = bool(
+                getattr(ent, "broadcast", False)
+                or getattr(ent, "megagroup", False)
+                or getattr(ent, "gigagroup", False)
+                or tipo_ent in ("Channel", "Chat")
+            )
+            if is_group:
                 selecionados[eid] = ent
         except Exception as e:
             log.debug("Ignorando dialog na descoberta: %s", e)
 
-    # incluir obrigatorios (grupo privado Foguetao das Promos + bot), mesmo que nao broadcast
     extras = await resolver_canais(client, obrigatorios)
     for ent in extras:
         try:
             eid = getattr(ent, "id", id(ent))
-            # nao incluir destinos
             if chat_id_esta_em_destinos(eid, destino_ids):
                 continue
             titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
             username_ent = (getattr(ent, "username", "") or "").strip()
             if _esta_canal_banido(username_ent, titulo):
-                continue
-            if normalizar(titulo) in {normalizar(x) for x in bloqueados_nomes}:
                 continue
             selecionados[eid] = ent
         except Exception:
@@ -3843,9 +3934,6 @@ def _canal_telegram_permitido_para_leitura(ent, destino_ids=None):
     username_ent = (getattr(ent, "username", "") or "").strip()
     if _esta_canal_banido(username_ent, titulo):
         return False
-    bloqueados = {normalizar(x) for x in ("gran noticias", "gran notícias", "promo tech chat", "notebooks vip")}
-    if titulo in bloqueados:
-        return False
     return True
 
 
@@ -3864,6 +3952,19 @@ def _limpar_runtime_telethon(client=None):
         _TELETHON_RUNTIME["loop"] = None
         _TELETHON_RUNTIME["client"] = None
         _TELETHON_RUNTIME["entidades"] = []
+
+
+def _texto_mensagem_telethon(msg):
+    partes = []
+    for attr in ("message", "raw_text", "caption", "text"):
+        valor = getattr(msg, attr, None)
+        if isinstance(valor, str):
+            limpo = valor.strip()
+            if limpo and limpo not in partes:
+                partes.append(limpo)
+    if not partes:
+        return ""
+    return max(partes, key=len)
 
 
 def _extrair_urls_mensagem_telethon(msg, texto=""):
@@ -3887,6 +3988,16 @@ def _extrair_urls_mensagem_telethon(msg, texto=""):
         rm = getattr(msg, "reply_markup", None)
         for row in (getattr(rm, "rows", None) or []):
             for btn in (getattr(row, "buttons", None) or []):
+                u = getattr(btn, "url", None)
+                if u:
+                    _add(u)
+    except Exception:
+        pass
+    try:
+        botoes = getattr(msg, "buttons", None) or []
+        for linha in botoes:
+            itens = linha if isinstance(linha, (list, tuple)) else [linha]
+            for btn in itens:
                 u = getattr(btn, "url", None)
                 if u:
                     _add(u)
@@ -4016,18 +4127,23 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         return False
 
 
-async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=25):
+async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=25, janela_segundos=None):
     out = []
     destino_ids = ids_chats_destino_telegram()
+    janela = float(janela_segundos) if janela_segundos is not None else float(VARREDURA_MANUAL_JANELA_SEGUNDOS)
+    agora = time.time()
     for ent in entidades or []:
         if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
             continue
         try:
-            mensagens = []
-            async for msg in client.iter_messages(ent, limit=limite_por_canal):
-                mensagens.append(msg)
+            async with _telethon_io_guard(timeout=45) as lock_ok:
+                if not lock_ok:
+                    continue
+                mensagens = []
+                async for msg in client.iter_messages(ent, limit=limite_por_canal):
+                    mensagens.append(msg)
             for msg in reversed(mensagens):
-                texto = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or getattr(msg, "caption", None) or "").strip()
+                texto = _texto_mensagem_telethon(msg)
                 if not texto:
                     continue
                 username = getattr(ent, "username", None)
@@ -4039,17 +4155,17 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 data_msg = getattr(msg, "date", None)
                 ts_msg = _normalizar_timestamp_msg(data_msg)
                 if ts_msg is not None:
-                    idade_seg = time.time() - ts_msg
-                    if idade_seg > VARREDURA_MANUAL_JANELA_SEGUNDOS:
+                    if (agora - ts_msg) > janela:
                         continue
                 else:
-                    ts_msg = time.time()
+                    ts_msg = agora
                 link_msg = f"https://t.me/{username}/{getattr(msg, 'id', '')}" if username else ""
                 urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
                 link = (urls_msg[0] if urls_msg else "") or extrair_primeiro_link(texto) or link_msg
                 out.append({
                     "texto": texto,
                     "link": link,
+                    "link_msg": link_msg,
                     "link_cupom": extrair_link_cupom(texto),
                     "cupom": extrair_cupom(texto),
                     "foto": None,
@@ -4075,12 +4191,15 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
         if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
             continue
         try:
-            mensagens = []
-            async for msg in client.iter_messages(ent, limit=limite_por_canal):
-                mensagens.append(msg)
+            async with _telethon_io_guard(timeout=45) as lock_ok:
+                if not lock_ok:
+                    continue
+                mensagens = []
+                async for msg in client.iter_messages(ent, limit=limite_por_canal):
+                    mensagens.append(msg)
             canais_lidos += 1
             for msg in reversed(mensagens):
-                texto = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or getattr(msg, "caption", None) or "").strip()
+                texto = _texto_mensagem_telethon(msg)
                 if not texto:
                     continue
                 lidas += 1
@@ -4109,6 +4228,7 @@ async def loop_varredor_canais_ativos(client, entidades, limite_por_canal=25):
 
 
 async def motor_telegram():
+    global _TELETHON_IO_LOCK
     from telethon import TelegramClient, events
     from telethon.sessions import StringSession
 
@@ -4131,8 +4251,11 @@ async def motor_telegram():
 
     while True:
         client = None
-        task_scanner = None
+        tarefas = {}
+        task_watchdog = None
         try:
+            with _TELETHON_IO_LOCK_CRIACAO:
+                _TELETHON_IO_LOCK = asyncio.Lock()
             client = TelegramClient(StringSession(session_str), api_id_int, api_hash)
             await client.connect()
             if not await client.is_user_authorized():
@@ -4141,8 +4264,11 @@ async def motor_telegram():
                 return
 
             try:
-                dialogs = await client.get_dialogs()
-                log.info("Telethon get_dialogs() carregou %d dialogo(s) no cache.", len(dialogs))
+                dialogs = await _obter_todos_dialogs_telethon(client, timeout=60)
+                log.info(
+                    "Telethon get_dialogs(limit=None, folders=0+1) carregou %d dialogo(s) (inclui silenciados/arquivados).",
+                    len(dialogs),
+                )
             except Exception as e_dlg:
                 log.warning("Falha no get_dialogs() inicial: %s", e_dlg)
 
@@ -4191,23 +4317,74 @@ async def motor_telegram():
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
-            async def _loop_varredor_telethon_30s():
+            async def _loop_automatico_unificado_30s():
                 while True:
                     try:
                         await asyncio.sleep(30)
-                        await _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25)
+                        await asyncio.to_thread(_executar_varredura_unificada_automatica)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e_scan:
-                        log.warning("Erro no polling 30s Telethon (isolado): %s", e_scan)
+                        log.warning("Erro no ciclo automatico unificado 30s (isolado): %s", e_scan)
 
-            task_scanner = asyncio.create_task(
-                _loop_varredor_telethon_30s(),
-                name="varredor-canais-telethon-30s",
+            async def _watchdog_monitoramento_24_7():
+                while True:
+                    try:
+                        await asyncio.sleep(_WATCHDOG_INTERVALO_SEGUNDOS)
+                        if not client.is_connected():
+                            log.warning("[WATCHDOG] Telethon desconectado. Reconectando...")
+                            try:
+                                await client.connect()
+                                if await client.is_user_authorized():
+                                    async with _telethon_io_guard(timeout=45) as ok_wd:
+                                        total_dlg = 0
+                                        if ok_wd:
+                                            dlg_wd = await client.get_dialogs(limit=None)
+                                            total_dlg = len(dlg_wd or [])
+                                    log.info("[WATCHDOG] Telethon reconectado com sucesso (dialogs=%d).", total_dlg)
+                                else:
+                                    log.error("[WATCHDOG] Sessao Telethon nao autorizada apos reconexao.")
+                            except Exception as e_wd:
+                                log.error("[WATCHDOG] Falha ao reconectar Telethon: %s", e_wd)
+                        for nome_tarefa, task_ref in list(tarefas.items()):
+                            try:
+                                if task_ref is None or task_ref.done():
+                                    if nome_tarefa == "scanner":
+                                        tarefas[nome_tarefa] = asyncio.create_task(
+                                            _loop_automatico_unificado_30s(),
+                                            name="ciclo-auto-unificado-30s",
+                                        )
+                                        log.warning("[WATCHDOG] Reiniciando monitoramento automatico...")
+                                    elif nome_tarefa == "keepalive":
+                                        tarefas[nome_tarefa] = asyncio.create_task(
+                                            _loop_keepalive_render(),
+                                            name="keepalive-render-async",
+                                        )
+                                        log.warning("[WATCHDOG] Reiniciando keep-alive Render...")
+                            except Exception as e_restart:
+                                log.error("[WATCHDOG] Falha reiniciando task %s: %s", nome_tarefa, e_restart)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e_wdg:
+                        log.error("[WATCHDOG] Erro no supervisor: %s", e_wdg)
+
+            tarefas["scanner"] = asyncio.create_task(
+                _loop_automatico_unificado_30s(),
+                name="ciclo-auto-unificado-30s",
+            )
+            tarefas["keepalive"] = asyncio.create_task(
+                _loop_keepalive_render(),
+                name="keepalive-render-async",
+            )
+            task_watchdog = asyncio.create_task(
+                _watchdog_monitoramento_24_7(),
+                name="watchdog-monitoramento-24-7",
             )
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
-            log.info("Motor Telegram MTProto em tempo real ATIVO + varredor ativo de canais (25 recentes/canal).")
+            log.info(
+                "Motor Telegram MTProto ATIVO + ciclo automatico unificado 30s (todos os canais, janela 20min + Pelando/Promobit/Gatry) + watchdog 15s + keep-alive 240s."
+            )
             await client.run_until_disconnected()
         except asyncio.CancelledError:
             _definir_status_telethon("reconectando")
@@ -4217,13 +4394,17 @@ async def motor_telegram():
             log.error("Motor Telegram MTProto caiu: %s. Reconectando automaticamente em 3s...", e)
             await asyncio.sleep(3)
         finally:
+            for task_ref in list(tarefas.values()):
+                try:
+                    if task_ref:
+                        task_ref.cancel()
+                        await task_ref
+                except Exception:
+                    pass
             try:
-                if task_scanner:
-                    task_scanner.cancel()
-                    try:
-                        await task_scanner
-                    except Exception:
-                        pass
+                if task_watchdog:
+                    task_watchdog.cancel()
+                    await task_watchdog
             except Exception:
                 pass
             try:
@@ -4232,6 +4413,8 @@ async def motor_telegram():
             except Exception:
                 pass
             _limpar_runtime_telethon(client)
+            with _TELETHON_IO_LOCK_CRIACAO:
+                _TELETHON_IO_LOCK = None
 
 
 # --------------------- MOTOR 2: BUSCA PARALELA (Pelando + Promobit) ---------------------
@@ -5344,6 +5527,75 @@ def buscar_promobit(max_items=40):
     return itens
 
 
+def _extrair_itens_gatry(html_texto, base_url="https://www.gatry.com", max_items=40):
+    itens = []
+    vistos = set()
+    try:
+        soup = BeautifulSoup(html_texto or "", "html.parser")
+    except Exception:
+        return itens
+    for a in soup.select("a[href*='/promocoes/']"):
+        try:
+            href = urljoin(base_url, (a.get("href") or "").strip())
+            if not href.startswith(("http://", "https://")):
+                continue
+            path = urlparse(href).path or ""
+            if not re.search(r"/promocoes/[0-9a-fA-F-]{16,}", path):
+                continue
+            chave = url_limpa_dedup(href) or href
+            if chave in vistos:
+                continue
+            titulo = _limpar_titulo_card(a.get_text(" ", strip=True))
+            if not titulo or len(titulo) < 6:
+                continue
+            card = a.find_parent("li") or a.parent or a
+            texto_card = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
+            valores = _precos_em_ordem_card(texto_card)
+            if not valores:
+                continue
+            loja = _detectar_loja_oferta(texto_card)
+            texto = _montar_texto_card(titulo, valores, texto_card, loja)
+            vistos.add(chave)
+            itens.append({
+                "texto": texto,
+                "titulo": titulo,
+                "preco": valores[-1] if valores else extrair_preco(texto),
+                "link": href,
+                "link_cupom": extrair_link_cupom(texto_card),
+                "cupom": extrair_cupom(texto_card),
+                "foto": _imagem_do_card(card, base_url),
+                "origem": "Gatry",
+                "canal": "Fonte: Gatry",
+                "loja": loja,
+                "ts": _timestamp_relativo_oferta(texto_card),
+            })
+            if len(itens) >= max_items:
+                break
+        except Exception as e:
+            log.debug("Erro extraindo card Gatry: %s", e)
+    return itens
+
+
+def buscar_gatry(max_items=40):
+    itens = []
+    try:
+        r = requests.get(
+            "https://www.gatry.com/promocoes",
+            headers=PORTAL_HEADERS,
+            timeout=8,
+        )
+        if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
+            itens = _extrair_itens_gatry(
+                _texto_html_resposta_v6(r), "https://www.gatry.com", max_items=max_items
+            )
+        else:
+            log.warning("Gatry HTTP %s (promocoes)", getattr(r, "status_code", "?"))
+    except Exception as e:
+        log.warning("Falha Gatry: %s", e)
+    log.info("Gatry: %d item(ns) extraido(s)", len(itens))
+    return itens
+
+
 def _extrair_cards_genericos_loja(html_texto, base_url, origem, filtro_host=None, max_items=30):
     itens = []
     vistos = set()
@@ -5739,7 +5991,7 @@ def buscar_magalu_ofertas(max_items=20):
     return fallback
 
 
-def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL):
+def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL, janela_segundos=None):
     with _TELETHON_RUNTIME_LOCK:
         loop = _TELETHON_RUNTIME.get("loop")
         client = _TELETHON_RUNTIME.get("client")
@@ -5748,10 +6000,12 @@ def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL):
         return []
     try:
         fut = asyncio.run_coroutine_threadsafe(
-            _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=limite_por_canal),
+            _coletar_mensagens_recentes_canais(
+                client, entidades, limite_por_canal=limite_por_canal, janela_segundos=janela_segundos
+            ),
             loop,
         )
-        bruto = fut.result(timeout=20)
+        bruto = fut.result(timeout=90)
     except Exception as e:
         log.debug("Canais varredura indisponiveis: %s", e)
         return []
@@ -5768,6 +6022,7 @@ def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL):
             "titulo": limpar_nome_produto(texto)[:120],
             "preco": extrair_preco(texto),
             "link": item.get("link") or extrair_primeiro_link(texto),
+            "link_msg": item.get("link_msg") or "",
             "link_cupom": item.get("link_cupom") or "",
             "cupom": item.get("cupom") or "",
             "foto": foto,
@@ -5847,9 +6102,14 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 link_destino, cupom_pagina = resolvido
                 link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                 if not link_destino or not _eh_link_produto_direto(link_destino):
-                    log.info("Oferta de portal descartada sem URL direta de loja (%s): %s", origem, link_prod)
-                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
-                    continue
+                    fallback_link = _link_fallback_oferta(link_prod, item)
+                    if fallback_link:
+                        link_destino = fallback_link
+                        log.info("Oferta de portal: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
+                    else:
+                        log.info("Oferta de portal descartada sem URL direta de loja (%s): %s", origem, link_prod)
+                        desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                        continue
                 cupom = cupom_pagina or item.get("cupom") or ""
                 alerta = formatar_alerta_telegram(
                     texto, link_destino, preco, origem, tipo=tipo,
@@ -6039,21 +6299,55 @@ def _liberar_varredura_cooldown(chat_id):
             estado["ts"] = time.monotonic()
 
 
-def _coletar_ofertas_varredura_multifonte(manual=True):
-    limite_canal = VARREDURA_MANUAL_LIMITE_CANAL if manual else 25
+async def _coletar_ofertas_completas_async(fontes, timeouts):
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, len(fontes)), thread_name_prefix="varredura-unificada"
+    )
+
+    async def _executar_fonte(nome, fn):
+        espera = float(timeouts.get(nome, 20))
+        try:
+            retorno = await asyncio.wait_for(
+                loop.run_in_executor(executor, fn),
+                timeout=espera,
+            )
+            return {"nome": nome, "itens": retorno or [], "erro": None}
+        except asyncio.TimeoutError:
+            return {"nome": nome, "itens": [], "erro": f"timeout {espera:g}s"}
+        except Exception as e:
+            return {"nome": nome, "itens": [], "erro": str(e)}
+
+    try:
+        resultados = await asyncio.gather(
+            *[_executar_fonte(nome, fn) for nome, fn in fontes],
+            return_exceptions=True,
+        )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    saida = []
+    for pos, res in enumerate(resultados):
+        if isinstance(res, BaseException):
+            nome = fontes[pos][0] if pos < len(fontes) else "fonte"
+            saida.append({"nome": nome, "itens": [], "erro": str(res)})
+        else:
+            saida.append(res)
+    return saida
+
+
+def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
+    janela_min = float(janela_minutos or 120)
+    manual = janela_min >= (VARREDURA_MANUAL_JANELA_SEGUNDOS / 60.0) * 0.75
+    janela_seg = max(60.0, janela_min * 60.0)
+    limite_canal = VARREDURA_MANUAL_LIMITE_CANAL if manual else VARREDURA_AUTO_LIMITE_CANAL
     max_por_fonte = VARREDURA_MANUAL_MAX_POR_FONTE if manual else 40
     fontes = [
-        ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=limite_canal)),
+        ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=limite_canal, janela_segundos=janela_seg)),
         ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
         ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
+        ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
     ]
-    if not manual:
-        fontes.extend([
-            ("Shopee", buscar_shopee_ofertas),
-            ("Mercado Livre", buscar_mercado_livre_ofertas),
-            ("Amazon", buscar_amazon_ofertas),
-            ("Magalu", buscar_magalu_ofertas),
-        ])
+    timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18}
     por_fonte = {
         nome: {
             "coletadas": 0,
@@ -6062,44 +6356,45 @@ def _coletar_ofertas_varredura_multifonte(manual=True):
             "ja_enviadas": 0,
             "sem_link": 0,
             "fora_janela": 0,
+            "fora_bug": 0,
             "erro": None,
         }
         for nome, _fn in fontes
     }
-    executor = concurrent.futures.ThreadPoolExecutor(
-        max_workers=min(8, max(1, len(fontes))), thread_name_prefix="varredura-multifonte"
-    )
-    futuros = {executor.submit(fn): nome for nome, fn in fontes}
+    try:
+        saida_async = asyncio.run(_coletar_ofertas_completas_async(fontes, timeouts))
+    except Exception as e:
+        log.warning("Varredura unificada: falha na coleta paralela: %s", e)
+        saida_async = [{"nome": nome, "itens": [], "erro": str(e)} for nome, _ in fontes]
     todos = []
     agora = time.time()
-    corte_janela = agora - VARREDURA_MANUAL_JANELA_SEGUNDOS
-    try:
-        for fut in concurrent.futures.as_completed(futuros, timeout=25):
-            nome = futuros.get(fut, "fonte")
-            try:
-                itens = fut.result() or []
-                for item in itens:
-                    if not isinstance(item, dict):
-                        continue
-                    texto = str(item.get("texto") or "").strip()
-                    if not texto:
-                        continue
-                    por_fonte[nome]["coletadas"] += 1
-                    ts_item = _timestamp_item_varredura(item, padrao=agora)
-                    if manual and ts_item < corte_janela:
-                        por_fonte[nome]["fora_janela"] += 1
-                        continue
-                    novo = dict(item)
-                    novo["_fonte_varredura"] = nome
-                    novo["_ts_varredura"] = ts_item
-                    todos.append(novo)
-            except Exception as e:
-                por_fonte[nome]["erro"] = str(e)
-                log.warning("Varredura multifonte: fonte %s falhou: %s", nome, e)
-    except concurrent.futures.TimeoutError:
-        log.warning("Varredura multifonte: tempo limite aguardando fontes.")
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    corte_janela = agora - janela_seg
+    for resultado in saida_async:
+        nome = str(resultado.get("nome") or "fonte")
+        if nome not in por_fonte:
+            continue
+        if resultado.get("erro"):
+            por_fonte[nome]["erro"] = str(resultado.get("erro"))
+            log.warning("Varredura multifonte: fonte %s falhou: %s", nome, resultado.get("erro"))
+            continue
+        for item in resultado.get("itens") or []:
+            if not isinstance(item, dict):
+                continue
+            texto = str(item.get("texto") or "").strip()
+            if not texto:
+                continue
+            por_fonte[nome]["coletadas"] += 1
+            ts_item = _timestamp_item_varredura(item, padrao=agora)
+            if ts_item < corte_janela:
+                por_fonte[nome]["fora_janela"] += 1
+                continue
+            if modo_apenas_bugs and not _oferta_eh_bug_real(texto):
+                por_fonte[nome]["fora_bug"] += 1
+                continue
+            novo = dict(item)
+            novo["_fonte_varredura"] = nome
+            novo["_ts_varredura"] = ts_item
+            todos.append(novo)
     dedup = []
     vistos = set()
     for item in todos:
@@ -6113,6 +6408,76 @@ def _coletar_ofertas_varredura_multifonte(manual=True):
         vistos.update(chaves)
         dedup.append(item)
     return dedup, por_fonte
+
+
+def _coletar_ofertas_varredura_multifonte(manual=True):
+    return coletar_ofertas_completas(120 if manual else VARREDURA_AUTO_JANELA_MINUTOS, modo_apenas_bugs=False)
+
+
+def _oferta_eh_bug_real(texto, preco=None):
+    try:
+        texto = str(texto or "")
+        if not texto.strip():
+            return False
+        if _contem_termo(texto, BUG_SINAIS_EXPLICITOS) or tem_sinal_bug_explicito(texto):
+            return True
+        preco_q, antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+        if preco is None:
+            preco = preco_q
+        if preco is None:
+            preco = extrair_preco(texto)
+        if preco is not None:
+            try:
+                if float(preco) <= 0.01:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        if eh_oferta_de_graca(texto):
+            return True
+        if _desconto_real_bug_percentual(texto, preco, preco_antigo=antigo_q) >= 65.0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _link_fallback_oferta(link_prod, item=None):
+    candidatos = []
+    if isinstance(item, dict):
+        for chave in ("link", "link_msg", "link_alternativo"):
+            valor = item.get(chave)
+            if valor:
+                candidatos.append(valor)
+    if link_prod:
+        candidatos.append(link_prod)
+    hosts_rejeitados = {
+        "t.me", "telegram.me", "wa.me", "whatsapp.com", "facebook.com",
+        "instagram.com", "twitter.com", "x.com", "youtube.com", "tiktok.com",
+        "linkedin.com", "pinterest.com", "google.com",
+    }
+    vistos = set()
+    for bruto in candidatos:
+        u = str(bruto or "").strip().strip('.,;)')
+        if not u or u in vistos or not u.lower().startswith(("http://", "https://")):
+            continue
+        vistos.add(u)
+        try:
+            limpo = limpar_url_produto(u) or u
+            limpo = normalizar_link_produto(limpo) or limpo
+        except Exception:
+            limpo = u
+        host = _host_url(limpo)
+        if not host:
+            continue
+        if any(host == h or host.endswith("." + h) for h in hosts_rejeitados):
+            continue
+        if _eh_link_social_intermediario(limpo):
+            continue
+        path = urlparse(limpo).path or ""
+        if not path.strip("/") and not _eh_link_redirecionamento_portal(limpo):
+            continue
+        return limpo
+    return ""
 
 
 def _pontuacao_varredura(texto, resultados):
@@ -6134,9 +6499,10 @@ def _pontuacao_varredura(texto, resultados):
     return (prioridade, -desconto, float(preco_atual) if preco_atual is not None else 1e12)
 
 
-def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, somente_bugs=False):
+def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, somente_bugs=False, automatico=False):
     inicio = time.time()
-    itens, por_fonte = _coletar_ofertas_varredura_multifonte(manual=manual)
+    janela_min = 120 if manual else VARREDURA_AUTO_JANELA_MINUTOS
+    itens, por_fonte = coletar_ofertas_completas(janela_min, modo_apenas_bugs=somente_bugs)
     total_analisados = 0
     total_bloqueadas = 0
     total_aprovadas = 0
@@ -6150,7 +6516,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         texto = str(item.get("texto") or "").strip()
         if not texto:
             continue
-        if somente_bugs and not PALAVRAS_BUG.search(normalizar(texto)):
+        if somente_bugs and not _oferta_eh_bug_real(texto):
             continue
         total_analisados += 1
         try:
@@ -6173,7 +6539,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         candidatos.append((_pontuacao_varredura(texto, resultados), ordem, item, texto, resultados))
     candidatos.sort(key=lambda x: (x[0], x[1]))
 
-    limite_envios = None if manual else VARREDURA_MAX_ENVIOS
+    limite_envios = None
     janela_dedup = VARREDURA_MANUAL_JANELA_SEGUNDOS if manual else None
     candidatos_abertos = []
     for pontuacao, ordem, item, texto, resultados in candidatos:
@@ -6243,10 +6609,15 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 link_destino, cupom_pagina = resolvido
                 link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                 if not link_destino or not _eh_link_produto_direto(link_destino):
-                    log.info("Varredura: oferta sem URL direta de loja (%s): %s", origem, link_prod)
-                    desfazer_reserva_produto(assinatura_prod, reserva_prod)
-                    falhou_link = True
-                    continue
+                    fallback_link = _link_fallback_oferta(link_prod, item)
+                    if fallback_link:
+                        link_destino = fallback_link
+                        log.info("Varredura: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
+                    else:
+                        log.info("Varredura: oferta sem URL direta de loja (%s): %s", origem, link_prod)
+                        desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                        falhou_link = True
+                        continue
                 cupom = cupom_pagina or item.get("cupom") or ""
                 alerta = formatar_alerta_telegram(
                     texto, link_destino, preco, origem, tipo=tipo,
@@ -6330,66 +6701,120 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         "duracao": round(time.time() - inicio, 3),
     }
     destino_resumo = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if destino_resumo:
+    if destino_resumo and not automatico:
         try:
             if somente_bugs and ofertas_postadas == 0 and total_enviadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "SEM BUGS NO MOMENTO")
             elif manual and not somente_bugs and ofertas_postadas == 0 and total_enviadas == 0:
                 _bot_enviar_mensagem(destino_resumo, "Nenhuma promoção nova encontrada nas últimas 2h.")
-            elif not manual:
+            elif not manual and not automatico:
                 _bot_enviar_mensagem(destino_resumo, _montar_resumo_varredura(resultado))
         except Exception as e:
             log.warning("Varredura: falha enviando resumo: %s", e)
     log.info(
-        "Varredura %s concluida: analisados=%d barradas=%d aprovadas=%d ja_enviadas=%d sem_link=%d enviadas=%d ofertas_postadas=%d",
-        "manual" if manual else "multifonte",
+        "Varredura %s concluida: fontes=%s analisados=%d barradas=%d aprovadas=%d ja_enviadas=%d sem_link=%d enviadas=%d ofertas_postadas=%d",
+        "automatica" if automatico else ("manual" if manual else "multifonte"),
+        ",".join(str(x) for x in por_fonte.keys()),
         total_analisados, total_bloqueadas, total_aprovadas,
         total_ja_enviadas, total_sem_link, total_enviadas, ofertas_postadas,
     )
     return resultado
 
 
-def _iniciar_varredura_multifonte(chat_id, manual=True):
-    if not _adquirir_varredura_cooldown(chat_id):
-        aviso = "⏳ Varredura já em andamento..."
+def _executar_varredura_unificada_automatica():
+    try:
+        if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+            log.info("Ciclo automatico unificado 30s: varredura manual ativa; aguardando proximo ciclo.")
+            return None
         try:
-            _bot_enviar_mensagem(chat_id, aviso)
+            return _executar_varredura_multifonte(chat_id=None, manual=False, automatico=True)
+        finally:
+            try:
+                _MANUAL_SCAN_GLOBAL_LOCK.release()
+            except Exception:
+                pass
+    except Exception as e:
+        log.error("Erro no ciclo automatico unificado 30s (isolado): %s", e)
+        return None
+
+
+def _iniciar_varredura_manual(chat_id, escopo_chat=None, callback_data="painel_varredura_agora"):
+    somente_bugs = (callback_data == "pesquisar_bugs_agora")
+    ok_cb, _aviso_cb = _adquirir_callback_cooldown(chat_id, callback_data)
+    if not ok_cb:
+        log.info("Pesquisa (%s) ignorada por callback/cooldown ativo (anti-duplicacao).", callback_data)
+        return None
+    if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+        _liberar_callback_cooldown(chat_id, callback_data)
+        log.info("Pesquisa (%s) ignorada: outra varredura manual em andamento.", callback_data)
+        return None
+    agora = time.monotonic()
+    if agora - float(_MANUAL_SCAN_ULTIMO_FIM[0] or 0.0) < _MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS:
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
         except Exception:
             pass
-        return aviso
+        _liberar_callback_cooldown(chat_id, callback_data)
+        log.info("Pesquisa (%s) ignorada por cooldown global de 8s.", callback_data)
+        return None
+    if not _adquirir_varredura_cooldown(chat_id):
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
+        except Exception:
+            pass
+        _liberar_callback_cooldown(chat_id, callback_data)
+        _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
+        return None
     try:
-        aviso_ini = AVISO_PESQUISA_BUGS_INICIANDO if callback_data == "pesquisar_bugs_agora" else AVISO_VARREDURA_INICIANDO
+        aviso_ini = AVISO_PESQUISA_BUGS_INICIANDO if somente_bugs else AVISO_VARREDURA_INICIANDO
         _bot_enviar_mensagem(chat_id, aviso_ini)
     except Exception as e:
         log.warning("Varredura: falha enviando aviso imediato: %s", e)
 
     def _trabalho():
         try:
-            return _executar_varredura_multifonte(chat_id=chat_id, manual=manual)
+            _executar_varredura_multifonte(
+                chat_id=chat_id,
+                manual=True,
+                escopo_chat=escopo_chat,
+                somente_bugs=somente_bugs,
+            )
         except Exception as e:
-            log.error("Erro na varredura multifonte em thread: %s", e)
+            log.error("Erro na pesquisa manual (%s) em thread (isolado): %s", callback_data, e)
+        finally:
+            _MANUAL_SCAN_ULTIMO_FIM[0] = time.monotonic()
             try:
-                _bot_enviar_mensagem(
-                    chat_id,
-                    _montar_resumo_varredura({
-                        "manual": bool(manual),
-                        "total_analisados": 0,
-                        "barradas_filtros": 0,
-                        "ja_enviadas": 0,
-                        "total_enviadas": 0,
-                        "ofertas_postadas": 0,
-                        "duracao": 0.0,
-                    }),
-                )
+                _liberar_varredura_cooldown(chat_id)
             except Exception:
                 pass
+            try:
+                _liberar_callback_cooldown(chat_id, callback_data)
+            except Exception:
+                pass
+            try:
+                _MANUAL_SCAN_GLOBAL_LOCK.release()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_trabalho, name="varredura-manual", daemon=True)
+    t.start()
+    return t
+
+
+def _iniciar_varredura_multifonte(chat_id, manual=True, callback_data="painel_varredura_agora"):
+    if manual:
+        return _iniciar_varredura_manual(chat_id, escopo_chat=None, callback_data=callback_data)
+
+    def _trabalho():
+        try:
+            return _executar_varredura_multifonte(chat_id=chat_id, manual=False)
+        except Exception as e:
+            log.error("Erro na varredura multifonte em thread: %s", e)
             return None
-        finally:
-            _liberar_varredura_cooldown(chat_id)
 
     t = threading.Thread(target=_trabalho, name="varredura-multifonte", daemon=True)
     t.start()
-    return AVISO_VARREDURA_INICIANDO
+    return t
 
 
 # --------------------- (LEGADO) MERCADO LIVRE (HTML) ---------------------
@@ -8502,53 +8927,7 @@ def _liberar_callback_cooldown(chat_id, callback_data):
 
 
 def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="pesquisar_bugs_agora"):
-    ok, aviso = _adquirir_callback_cooldown(chat_id, callback_data)
-    if not ok:
-        _bot_enviar_mensagem(chat_id, aviso)
-        return None
-    if not _adquirir_varredura_cooldown(chat_id):
-        _liberar_callback_cooldown(chat_id, callback_data)
-        _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
-        return None
-    try:
-        aviso_ini = AVISO_PESQUISA_BUGS_INICIANDO if callback_data == "pesquisar_bugs_agora" else AVISO_VARREDURA_INICIANDO
-        _bot_enviar_mensagem(chat_id, aviso_ini)
-    except Exception as e:
-        log.warning("Pesquisa de bugs: falha enviando aviso imediato: %s", e)
-
-    def _trabalho():
-        somente_bugs = (callback_data == "pesquisar_bugs_agora")
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                fut = ex.submit(_executar_pesquisa_bugs_agora, chat_id, escopo_chat, somente_bugs)
-                return fut.result(timeout=45)
-        except concurrent.futures.TimeoutError:
-            log.warning("Pesquisa (%s) atingiu timeout de 45s.", callback_data)
-            try:
-                _bot_enviar_mensagem(
-                    chat_id,
-                    "SEM BUGS NO MOMENTO" if somente_bugs else "Nenhuma promoção nova encontrada nas últimas 2h.",
-                )
-            except Exception:
-                pass
-            return None
-        except Exception as e:
-            log.error("Erro na pesquisa (%s) em thread: %s", callback_data, e)
-            try:
-                _bot_enviar_mensagem(
-                    chat_id,
-                    "SEM BUGS NO MOMENTO" if somente_bugs else "Nenhuma promoção nova encontrada nas últimas 2h.",
-                )
-            except Exception:
-                pass
-            return None
-        finally:
-            _liberar_varredura_cooldown(chat_id)
-            _liberar_callback_cooldown(chat_id, callback_data)
-
-    t = threading.Thread(target=_trabalho, name="pesquisa-bugs", daemon=True)
-    t.start()
-    return t
+    return _iniciar_varredura_manual(chat_id, escopo_chat=escopo_chat, callback_data=callback_data)
 
 
 def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=None):
@@ -8564,12 +8943,25 @@ def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=N
 
 
 def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None, somente_bugs=True):
-    return _executar_varredura_multifonte(
-        chat_id=chat_id,
-        manual=True,
-        escopo_chat=escopo_chat,
-        somente_bugs=somente_bugs,
-    )
+    try:
+        if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+            return None
+        try:
+            return _executar_varredura_multifonte(
+                chat_id=chat_id,
+                manual=True,
+                escopo_chat=escopo_chat,
+                somente_bugs=somente_bugs,
+            )
+        finally:
+            _MANUAL_SCAN_ULTIMO_FIM[0] = time.monotonic()
+            try:
+                _MANUAL_SCAN_GLOBAL_LOCK.release()
+            except Exception:
+                pass
+    except Exception as e:
+        log.error("Erro na pesquisa de bugs (isolado): %s", e)
+        return None
 
 
 def _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=None):
@@ -8833,6 +9225,16 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
 def processar_callback_query(callback):
     cb_id = callback.get("id")
     if cb_id:
+        chave_cb = str(cb_id)
+        with _CALLBACK_IDS_LOCK:
+            if chave_cb in _CALLBACK_IDS_SET:
+                log.info("Callback duplicado ignorado (callback_query.id=%s).", chave_cb)
+                return
+            _CALLBACK_IDS_SET.add(chave_cb)
+            _CALLBACK_IDS_PROCESSADOS.append(chave_cb)
+            while len(_CALLBACK_IDS_PROCESSADOS) > 2800:
+                antigo = _CALLBACK_IDS_PROCESSADOS.popleft()
+                _CALLBACK_IDS_SET.discard(antigo)
         _bot_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": ""}, timeout=3)
     data = str(callback.get("data") or "")
     msg = callback.get("message") or {}
@@ -9284,20 +9686,23 @@ def motor_comandos_telegram():
 
 def iniciar_motores():
     global _KEEPALIVE_THREAD_INICIADA
-    with _KEEPALIVE_LOCK:
-        if not _KEEPALIVE_THREAD_INICIADA:
-            _KEEPALIVE_THREAD_INICIADA = True
-            t_keep = threading.Thread(target=motor_keepalive_render, name="keepalive-render", daemon=True)
-            t_keep.start()
-
-    # Ciclo continuo v7.1-TURBO: roda em thread propria, independente do Telethon.
-    t_ciclo = threading.Thread(target=motor_pelando_promobit, name="motor-ciclo-v6", daemon=True)
-    t_ciclo.start()
-
     api_id = os.getenv("API_ID", "").strip()
     api_hash = os.getenv("API_HASH", "").strip()
     session_str = os.getenv("TELETHON_SESSION", "").strip()
     telethon_ativo = bool(api_id and api_hash and session_str)
+
+    if not telethon_ativo:
+        with _KEEPALIVE_LOCK:
+            if not _KEEPALIVE_THREAD_INICIADA:
+                _KEEPALIVE_THREAD_INICIADA = True
+                t_keep = threading.Thread(target=motor_keepalive_render, name="keepalive-render", daemon=True)
+                t_keep.start()
+    else:
+        log.info("Keep-alive Render assincrono ativo no loop Telethon (thread sincrona nao duplicada).")
+
+    # Ciclo continuo v7.1-TURBO: roda em thread propria, independente do Telethon.
+    t_ciclo = threading.Thread(target=motor_pelando_promobit, name="motor-ciclo-v6", daemon=True)
+    t_ciclo.start()
 
     # fallback web publico so quando Telethon nao estiver ativo
     if not telethon_ativo:
