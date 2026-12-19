@@ -44,6 +44,8 @@ HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = threading.Lock()
+BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
+_J_HISTORICO_LOCK = threading.Lock()
 JANELA_PRODUTO_SEGUNDOS = 12 * 60 * 60
 QUEDA_MINIMA_PRODUTO = 5.0
 MAX_PRODUTOS_MEMORIA = 3000
@@ -1926,7 +1928,18 @@ PADROES_CORTE_TITULO = [
     r"\bcanal\s+exclusivo\b",
     r"\blink\s+do\s+produto\b",
     r"\bpre[cç]o\s+(?:at[eé]|ate)\b",
+    r"\b(?:algodao|algodão|doce)\b",
+    r"\bfermento\b",
+    r"\b(coca-cola|coca cola|refrigerante)\b",
+    r"\b(chocolate|biscoito|salgadinho)\b",
+    r"\b(?:cafe|café)\b",
+    r"\b(?:arroz|feijão|leite|azeite)\b",
+    r"\b(?:cerveja|bala|chiclete|sabão|detergente)\b",
+    r"\blight\s+bar\b",
+    r"\blightbar\b",
+    r"\blumin[áa]ria\s+de\s+monitor\b",
 ]
+PADROES_BLOQUEADAS = []
 
 
 def cortar_titulo_sujo(texto):
@@ -3352,6 +3365,12 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                     "msg_id": getattr(msg, "id", None),
                     "ts": ts_msg,
                 })
+                # Bloqueio: descarte de mensagens antigas (>60 min) ou publicadas antes do BOOT_TIME
+                hora_atual = time.time()
+                if hora_atual - ts_msg > 3600:  # mais de 1 hora
+                    continue
+                if ts_msg < BOOT_TIME.timestamp():  # antes do reboot
+                    continue
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -7384,7 +7403,7 @@ def _montar_painel_comandos(chat_id=None):
         linhas_alertas = "• Nenhum alerta ativo."
 
     texto = (
-        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v5.0]</code>\n\n"
+        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v6.0]</code>\n\n"
         "<b>Filtros Dinâmicos:</b>\n"
         f"{linhas_filtros}\n\n"
         "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
@@ -7410,11 +7429,18 @@ def _montar_painel_comandos(chat_id=None):
             {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
         ])
     teclado.append([
-        {"text": "🔍 Pesquisar Bugs Agora", "callback_data": "pesquisar_bugs_agora"},
-        {"text": "➕ Novo Filtro / Alerta", "callback_data": "novo_filtro_menu"},
+        {"text": "🔔 Monitorar Produto", "callback_data": "monitorar"},
+        {"text": "🚨 Só Quando For Bug", "callback_data": "monitorar_so_bug"},
+    ])
+    teclado.append([
+        {"text": "🚫 Bloquear Até Valor", "callback_data": "bloquear_ate"},
+        {"text": "⛔ Bloquear Total", "callback_data": "bloquear_total"},
     ])
     teclado.append([
         {"text": "🔎 Varredura Agora", "callback_data": "painel_varredura_agora"},
+        {"text": "⚡ Pesquisar Só Bugs", "callback_data": "pesquisar_so_bugs"},
+    ])
+    teclado.append([
         {"text": "🗑️ Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
     return texto[:4096], {"inline_keyboard": teclado}, filtros + alertas
