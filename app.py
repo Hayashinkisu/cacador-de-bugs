@@ -64,6 +64,19 @@ _J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
 MAX_IDADE_MENSAGEM_SEGUNDOS = 20 * 60  # Descarta mensagens com mais de 20 minutos
 TERMOS_CANAIS_BANIDOS = ("economister",)
+
+
+def _esta_canal_banido(*valores):
+    for v in valores:
+        if not v:
+            continue
+        s = unicodedata.normalize("NFKD", str(v).lower())
+        s = "".join(c for c in s if not unicodedata.combining(c))
+        if any(t in s for t in TERMOS_CANAIS_BANIDOS):
+            return True
+    return False
+
+
 TERMOS_PAGINA_INDISPONIVEL = (
     "indisponível",
     "indisponivel",
