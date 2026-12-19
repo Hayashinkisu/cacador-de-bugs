@@ -1730,7 +1730,10 @@ def _prioridade_resultados_oferta(texto, resultados):
     return min(prioridade_envio_oferta(texto, r.get("tipo"), r.get("preco")) for r in resultados)
 
 
-BUG_SINAIS_EXPLICITOS = ["erro de preco", "preco errado", "bugou", "de graca"]
+BUG_SINAIS_EXPLICITOS = [
+    "erro de preco", "preco errado", "bugou", "bug de preco",
+    "preco bugado", "de graca", "valor errado",
+]
 
 
 def tem_sinal_bug_explicito(texto):
@@ -2041,12 +2044,111 @@ def limpar_url_produto(url):
     return url
 
 
-def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
+TITULO_OFERTA_NORMAL = "🔥 <b>OFERTA ENCONTRADA</b>"
+TITULO_ALERTA_BUG_URGENTE = "⚡ <b>ALERTA DE BUG — URGENTE</b> ⚡"
+TITULO_ALERTA_VIP = "💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>"
+
+
+def _preco_simbolico_bug_valido(texto, preco):
+    """Condicao A: 0 < preco <= 5, exceto R$ 1,99, comida/lixo/limpeza e livro."""
+    if preco is None:
+        return False
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return False
+    if not (0.0 < p <= 5.0):
+        return False
+    if abs(p - 1.99) < 0.005:
+        return False
+    try:
+        categoria = categoria_produto_bloqueado(texto)
+    except Exception:
+        categoria = None
+    if isinstance(categoria, tuple) and categoria:
+        categoria = categoria[0]
+    if categoria in ("comida_lixo_limpeza", "livro"):
+        return False
+    if _contem_termo(texto, TERMOS_COMIDA_LIXO_LIMPEZA):
+        return False
+    if _contem_termo(texto, TERMOS_LIVRO_BLOQUEIO) and not _eh_brinde_livro_notebook(texto):
+        return False
+    return True
+
+
+def _eh_anuncio_multiopcao(texto):
+    """Detecta listas de varias capacidades/versoes (ex.: 128GB 256GB 512GB 1TB 2TB)."""
+    t = _normalizar_para_termos(texto)
+    if not t:
+        return False
+    caps = {m.replace(" ", "") for m in re.findall(r"\b\d+(?:[.,]\d+)?\s*(?:gb|tb)\b", t)}
+    if len(caps) >= 3:
+        return True
+    gb = {c for c in caps if c.endswith("gb")}
+    tb = {c for c in caps if c.endswith("tb")}
+    return len(tb) >= 2 or (len(tb) >= 1 and len(gb) >= 2)
+
+
+def _desconto_real_bug_percentual(texto, preco, preco_antigo=None):
+    """Condicao C: desconto real comprovado por preco antigo/atual do post."""
+    if preco is None or _eh_anuncio_multiopcao(texto):
+        return 0.0
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return 0.0
+    if p <= 0:
+        return 0.0
+    referencias = []
+    if preco_antigo is not None:
+        try:
+            v = float(preco_antigo)
+            if v > p:
+                referencias.append(v)
+        except (TypeError, ValueError):
+            pass
+    try:
+        _atual_q, antigo_q = extrair_preco_atual_e_antigo(texto)
+        if antigo_q is not None:
+            v = float(antigo_q)
+            if v > p:
+                referencias.append(v)
+    except Exception:
+        pass
+    if not referencias:
+        try:
+            for _pos, v in _extrair_todos_precos(texto):
+                v = float(v)
+                if v > p:
+                    referencias.append(v)
+        except Exception:
+            pass
+    if not referencias:
+        return 0.0
+    ref = max(referencias)
+    return ((ref - p) / ref) * 100.0 if ref > 0 else 0.0
+
+
+def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
+    """Unico criterio para o selo de BUG: condicao A, B ou C, nunca palavras soltas."""
+    texto_original = str(texto or "")
+    if preco is None:
+        try:
+            preco = extrair_preco(texto_original)
+        except Exception:
+            preco = None
+    if _contem_termo(texto_original, BUG_SINAIS_EXPLICITOS):
+        return True
+    if _preco_simbolico_bug_valido(texto_original, preco):
+        return True
+    return _desconto_real_bug_percentual(texto_original, preco, preco_antigo=preco_antigo) >= 80.0
+
+
+def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     """Avaliacao unica usada pelo Telegram e pelo Mercado Livre.
 
-    Retorna (ok, preco, motivo, tipo), com tipo em {bug, queda, loq, ideapad,
-    notebook, None}. Ofertas VIP com preco de bug tambem recebem tipo "bug";
-    a formatacao VIP tem prioridade em montar_alerta.
+    Retorna (ok, preco, motivo, tipo). A classificacao final do selo BUG e
+    aplicada pelo wrapper avaliar_oferta() conforme criterio rigido A/B/C.
     """
     if not texto:
         return False, None, "vazio", None
@@ -2156,6 +2258,9 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
             return False, preco, "acessorio_ou_peca", None
         if tem_sinal_bug_explicito(t) and preco is not None:
             return True, preco, "bug_explicito_fora_nicho", "bug"
+        if _preco_simbolico_bug_valido(nome_limpo or t, preco):
+            if not eh_superfluo(nome_limpo) and not eh_acessorio_ou_peca(nome_limpo) and not eh_acessorio_barato(nome_limpo):
+                return True, preco, "bug_preco_simbolico", "bug"
         return False, preco, "fora_dos_nichos", None
 
     # Superfluos baratos (nunca enviar)
@@ -2207,6 +2312,24 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
         return False, None, "sem_preco", tipo
 
     return False, preco, "sem_regra", None
+
+
+def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
+    """Wrapper final: aprovacao normal + selo BUG apenas nas condicoes A/B/C."""
+    ok, preco_aval, motivo, tipo = _avaliar_oferta_base(
+        texto, preco=preco, preco_antigo=preco_antigo, chat_id=chat_id
+    )
+    if not ok:
+        return ok, preco_aval, motivo, tipo
+    if _eh_bug_real_para_titulo(texto, preco_aval, preco_antigo=preco_antigo):
+        return True, preco_aval, motivo, "bug"
+    if tipo == "bug":
+        try:
+            vip_cat = categoria_notebook_vip(texto)
+        except Exception:
+            vip_cat = None
+        return True, preco_aval, motivo, vip_cat or None
+    return True, preco_aval, motivo, tipo
 
 
 def mensagem_elegivel(texto, chat_id=None):
@@ -2707,6 +2830,7 @@ def _nome_canal(canal=None, origem=""):
 
 
 def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
+    texto_original = str(texto or "")
     # remove frases indesejadas do título
     for substr in ["Compre aqui", "Loja na Amazon", "Canal exclusivo", "Link do produto", "Preço ate"]:
         if substr in texto:
@@ -2720,12 +2844,16 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     canal_nome = _nome_canal(canal, origem)
     rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
 
-    eh_alerta_bug = (not vip_notebook) and tipo == "bug"
+    eh_alerta_bug = (not vip_notebook) and _eh_bug_real_para_titulo(
+        texto_original, preco, preco_antigo=preco_antigo
+    )
     linhas = []
     if vip_notebook:
-        linhas.append("💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>")
+        linhas.append(TITULO_ALERTA_VIP)
     elif eh_alerta_bug:
-        linhas.append("⚡ <b>ALERTA DE BUG — URGENTE</b> ⚡")
+        linhas.append(TITULO_ALERTA_BUG_URGENTE)
+    else:
+        linhas.append(TITULO_OFERTA_NORMAL)
     linhas.append(html.escape(nome))
     linhas.append("")
     if vip_notebook:
@@ -7178,7 +7306,7 @@ def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None):
             )
         except Exception:
             alerta = (
-                f"⚡ <b>ALERTA DE BUG — URGENTE</b> ⚡\n"
+                f"{TITULO_ALERTA_BUG_URGENTE}\n"
                 f"{html.escape(achado['texto'][:200])}\n"
                 f"{formatar_preco(achado['preco'])}\n{html.escape(achado['link'])}"
             )

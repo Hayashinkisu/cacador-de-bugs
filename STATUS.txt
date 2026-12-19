@@ -67,3 +67,9 @@ PENDENTE
   - Corrigida resolucao de links diretos Amazon/ML sem esquema (limpar_url_produto) e normalizacao de tracking; painel /comandos v5 preservado.
   - Validacao: py_compile OK e test_v6_turbo.py com 51 PASS / 0 FAIL (tempo real de varredura 5.02s, 21 analisadas, 20 bloqueadas, 1 aprovada e 1 enviada com link direto); teste temporario removido.
   - Publicacao: commit v6.0-TURBO enviado para main. PENDENTE: conferir logs do Render pos-deploy e confirmar /status e /varredura no grupo de producao.
+
+- CORRECAO URGENTE 2026-12-18 (falso selo de BUG):
+  - Titulo padrao de toda oferta valida passou a ser 🔥 OFERTA ENCONTRADA (VIP mantem ALERTA PRIORITARIO — NOTEBOOK); ⚡ ALERTA DE BUG — URGENTE ⚡ agora so aparece com criterio rigido A/B/C: preco simbolico 0 < p <= 5 (exceto 1,99/comida/lixo/limpeza/livro), texto explicito de erro (erro de preco, preco errado, bugou, bug de preco, preco bugado, de graca, valor errado) ou queda real comprovada >= 80% OFF.
+  - Queda de 15%/30%, SSD/monitor/LED, cupom/moedas, menor preco e listas multiopcao (128GB/256GB/512GB/1TB/2TB) nao ativam mais o selo; aprovacao de Fone Bluetooth R$ 1,90 como bug simbolico adicionada.
+  - Validacao: py_compile OK e test_correcao_bug.py com 13 PASS / 0 FAIL (incluindo os 5 casos obrigatorios); teste temporario removido.
+  - Publicacao: commit corretivo enviado para main. PENDENTE: conferir no Render/grupo que ofertas normais saem como OFERTA ENCONTRADA.
