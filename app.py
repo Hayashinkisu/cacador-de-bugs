@@ -5614,6 +5614,8 @@ def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL):
         texto = str(item.get("texto") or "").strip()
         if not texto:
             continue
+        if somente_bugs and not PALAVRAS_BUG.search(normalizar(texto)):
+            continue
         foto = item.get("foto")
         out.append({
             "texto": texto,
@@ -5985,7 +5987,7 @@ def _pontuacao_varredura(texto, resultados):
     return (prioridade, -desconto, float(preco_atual) if preco_atual is not None else 1e12)
 
 
-def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None):
+def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, somente_bugs=False):
     inicio = time.time()
     itens, por_fonte = _coletar_ofertas_varredura_multifonte(manual=manual)
     total_analisados = 0
@@ -6000,6 +6002,8 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None):
     for ordem, item in enumerate(itens):
         texto = str(item.get("texto") or "").strip()
         if not texto:
+            continue
+        if somente_bugs and not PALAVRAS_BUG.search(normalizar(texto)):
             continue
         total_analisados += 1
         try:
@@ -7498,25 +7502,52 @@ def _obter_sessao_monitoramento(token):
 
 
 def _iniciar_busca_monitoramento(chat_id, termo, reply_to_message_id=None):
-    termo = re.sub(r"\s+", " ", str(termo or "")).strip()
-    if not termo:
-        return _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: <code>/monitorar RTX 4060</code>", reply_to_message_id=reply_to_message_id)
-    resultados = buscar_ofertas_monitoradas(termo)
+    bruto = re.sub(r"\s+", " ", str(termo or "")).strip()
+    if not bruto:
+        return _bot_enviar_mensagem(chat_id, "❌ Informe o nome do produto. Ex: <code>notebook loq até 4500</code>", reply_to_message_id=reply_to_message_id)
+    preco_max = None
+    termo_limpo = bruto
+    m_preco = re.search(r"(?i)\b(?:at[eé]|max(?:imo)?)\s*(?:r\$\s*)?(\d+(?:[.,]\d{1,3})*(?:[.,]\d{1,2})?)\s*$", bruto)
+    if m_preco:
+        termo_limpo = bruto[:m_preco.start()].strip(" -:,")
+        val_str = m_preco.group(1).replace(".", "").replace(",", ".")
+        try:
+            preco_max = float(val_str)
+        except Exception:
+            preco_max = None
+    if not termo_limpo:
+        termo_limpo = bruto
+
+    escopo = _escopo_chat_id(chat_id)
+    _adicionar_alerta_monitorado({
+        "chat_id": escopo,
+        "termo": termo_limpo,
+        "tipo": "ate" if preco_max is not None else "qualquer",
+        "preco_alvo": preco_max,
+    })
+
+    resultados = buscar_ofertas_monitoradas(termo_limpo)
+    if preco_max is not None and resultados:
+        resultados = [r for r in resultados if r.get("preco") is None or float(r.get("preco")) <= preco_max] or resultados
     melhor = melhor_resultado_monitoramento(resultados)
     if not melhor:
-        return _bot_enviar_mensagem(
+        desc_val = f"até {formatar_preco(preco_max)}" if preco_max is not None else "qualquer valor"
+        _bot_enviar_mensagem(
             chat_id,
-            f"❌ Nenhuma oferta encontrada para <b>{html.escape(termo)}</b> nas fontes monitoradas.",
+            f"🔔 Alerta salvo: <b>{html.escape(termo_limpo)}</b> ({desc_val}). Vou te avisar assim que surgir uma oferta!",
             reply_to_message_id=reply_to_message_id,
         )
-    token, sessao = _criar_sessao_monitoramento(chat_id, termo, melhor)
-    caption = _caption_card_monitoramento(termo, melhor)
+        _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
+        return None
+    token, sessao = _criar_sessao_monitoramento(chat_id, termo_limpo, melhor)
+    caption = _caption_card_monitoramento(termo_limpo, melhor)
     teclado = _teclado_monitoramento(token, sessao["preco_menor"])
     res = _enviar_card_monitoramento(chat_id, caption, melhor.get("foto"), teclado)
     if not res:
         with MONITOR_SESSOES_LOCK:
             MONITOR_SESSOES.pop(token, None)
         return None
+    _enviar_painel_atualizado(chat_id, escopo_chat=escopo)
     return res
 
 
@@ -7559,7 +7590,7 @@ def _consumir_pending_resposta(chat_id, reply_to_id):
 def _enviar_prompt_monitorar(chat_id, reply_to_message_id=None):
     payload = {
         "chat_id": str(chat_id),
-        "text": "🔔 Qual produto você quer monitorar? Envie o nome (ex: RTX 4060, Galaxy S24, Air Fryer).",
+        "text": "🔔 Qual produto você quer monitorar?\n• Com limite de preço: ex: notebook loq até 4500 ou samsung tv ate 2000\n• Sem limite (qualquer valor): ex: mesa de jantar",
         "parse_mode": "HTML",
         "reply_markup": {
             "force_reply": True,
@@ -8045,19 +8076,6 @@ def _montar_painel_comandos(chat_id=None):
     )
 
     teclado = []
-    for item in filtros:
-        teclado.append([
-            {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
-            {"text": "✏️", "callback_data": f"edit_dyn:{item['fid']}"},
-            {"text": "🗑️", "callback_data": f"del_dyn:{item['fid']}"},
-        ])
-    for alerta in alertas:
-        teclado.append([
-            {"text": f"🔔 {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
-            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
-            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
-        ])
-
     teclado.append([
         {"text": "🔔 Monitorar Produto", "callback_data": "novo_filtro_monitorar"},
         {"text": "🚨 Só Quando For Bug", "callback_data": "novo_filtro_so_bug"},
@@ -8073,6 +8091,18 @@ def _montar_painel_comandos(chat_id=None):
     teclado.append([
         {"text": "🗑 Limpar Todos os Filtros", "callback_data": "limpar_todos_filtros"},
     ])
+    for item in filtros:
+        teclado.append([
+            {"text": f"{item['icone']} {item['label']}", "callback_data": f"tog_dyn:{item['fid']}"},
+            {"text": "✏️", "callback_data": f"edit_dyn:{item['fid']}"},
+            {"text": "🗑️", "callback_data": f"del_dyn:{item['fid']}"},
+        ])
+    for alerta in alertas:
+        teclado.append([
+            {"text": f"🔔 {alerta['termo']}", "callback_data": f"info_alerta:{alerta['aid']}"},
+            {"text": "✏️", "callback_data": f"edit_alerta:{alerta['aid']}"},
+            {"text": "🗑️", "callback_data": f"del_alerta:{alerta['aid']}"},
+        ])
 
     return texto, {"inline_keyboard": teclado}, {"filtros": filtros, "alertas": alertas}
 
