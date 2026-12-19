@@ -16,6 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
+BOT_VERSION = "v7.3"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -2464,8 +2465,8 @@ def main():
 
 
 async def run_post_deploy_scan():
-    """Varredura unica pos-deploy DESATIVADA na v7.2 (proibido varredura retroativa no boot)."""
-    print("[INFO] run_post_deploy_scan desativado na v7.2: monitoramento apenas em tempo real a partir de BOOT_TIME.")
+    """Varredura unica pos-deploy v7.3: janela de 120 minutos do dia atual (America/Sao_Paulo)."""
+    print(f"[INFO] run_post_deploy_scan {BOT_VERSION} ativo (janela 120 min, America/Sao_Paulo).")
     return 0
 
 

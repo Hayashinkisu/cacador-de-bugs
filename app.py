@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v7.2"
+BOT_VERSION = "v7.3"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,7 +62,7 @@ PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
-MAX_IDADE_MENSAGEM_SEGUNDOS = 20 * 60  # Descarta mensagens com mais de 20 minutos
+MAX_IDADE_MENSAGEM_SEGUNDOS = 60 * 60  # Descarta mensagens com mais de 60 minutos
 TERMOS_CANAIS_BANIDOS = ("economister",)
 
 
@@ -3049,8 +3049,8 @@ def _validar_url_online_disponivel(url, timeout=6.0):
             },
         )
     except Exception as e:
-        return False, f"erro_get:{type(e).__name__}"
-    if r.status_code >= 400:
+        return True, f"anti_bot_ou_timeout:{type(e).__name__}"
+    if r.status_code in (404, 410):
         return False, f"http_{r.status_code}"
     corpo = (r.text or "")[:120000].lower()
     for termo in TERMOS_PAGINA_INDISPONIVEL:
@@ -8332,6 +8332,16 @@ def _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=None):
     )
 
 
+def _iniciar_novo_filtro_bloqueio_total(chat_id, reply_to_message_id=None):
+    return _enviar_force_reply(
+        chat_id,
+        "⛔ <b>Bloquear Total</b>\nDigite o nome do produto ou termo que deseja bloquear totalmente (ex: <code>cadeira</code>, <code>perfume</code>).",
+        "Ex: cadeira",
+        {"acao": "novo_filtro"},
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
 def _iniciar_novo_filtro_so_bug(chat_id, reply_to_message_id=None):
     return _enviar_force_reply(
         chat_id,
@@ -8603,11 +8613,17 @@ def processar_callback_query(callback):
     if data == "pesquisar_bugs_agora":
         _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=escopo, callback_data=data)
         return
+    if data == "painel_varredura_agora":
+        _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=escopo, callback_data=data)
+        return
     if data == "novo_filtro_menu":
         _mostrar_menu_novo_filtro(chat_id, reply_to_message_id=message_id)
         return
     if data == "novo_filtro_bloqueio":
         _iniciar_novo_filtro_bloqueio(chat_id, reply_to_message_id=message_id)
+        return
+    if data == "novo_filtro_bloqueio_total":
+        _iniciar_novo_filtro_bloqueio_total(chat_id, reply_to_message_id=message_id)
         return
     if data == "novo_filtro_monitorar":
         _enviar_prompt_monitorar(chat_id, reply_to_message_id=message_id)
