@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v7.1"
+BOT_VERSION = "v7.2"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,9 +59,24 @@ PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
 HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
-_J_HISTORICO_LOCK = threading.Lock()
+_HISTORICO_LOCK = threading.Lock()
+_J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
-_J_HISTORICO_LOCK = threading.Lock()
+MAX_IDADE_MENSAGEM_SEGUNDOS = 20 * 60  # Descarta mensagens com mais de 20 minutos
+TERMOS_CANAIS_BANIDOS = ("economister",)
+TERMOS_PAGINA_INDISPONIVEL = (
+    "indisponível",
+    "indisponivel",
+    "esgotado",
+    "não está mais disponível",
+    "nao esta mais disponivel",
+    "fora de estoque",
+)
+SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
+_TG_SENT_LOCK = threading.Lock()
+_TG_SENT_CATALOG = {}
+_TG_HYDRATED_AT = {}
+_TG_HYDRATE_TTL = 60.0
 JANELA_PRODUTO_SEGUNDOS = 12 * 60 * 60
 QUEDA_MINIMA_PRODUTO = 5.0
 MAX_PRODUTOS_MEMORIA = 3000
@@ -95,7 +110,7 @@ _CALLBACK_COOLDOWN = {}
 _CALLBACK_COOLDOWN_LOCK = threading.Lock()
 _CALLBACK_COOLDOWN_SEGUNDOS = 4.0
 
-# --------------------- TELEMETRIA v7.1-TURBO ---------------------
+# --------------------- TELEMETRIA v7.2-TURBO ---------------------
 CICLO_VARREDURA_SEGUNDOS = 8
 VARREDURA_COOLDOWN_SEGUNDOS = 10
 VARREDURA_MAX_ENVIOS = 10
@@ -170,7 +185,7 @@ def montar_status_v6():
     titulo_postada = html.escape(str(dados.get("ultima_oferta_postada_titulo") or "—"))
     hora_postada = html.escape(str(dados.get("ultima_oferta_postada_hora") or "—"))
     return (
-        "🤖 <b>Bot Online — Versão v7.1-TURBO Ativa!</b>\n"
+        "🤖 <b>Bot Online — Versão v7.2-TURBO Ativa!</b>\n"
         f"⏱️ Ciclo automático: a cada <b>{CICLO_VARREDURA_SEGUNDOS}s</b> "
         f"(última execução há {segundos}s)\n"
         f"📡 Listener Canais (Telethon): {status_tg}\n"
@@ -340,8 +355,29 @@ def _gerar_chave_canonica(titulo, preco):
     # Pega as 4 primeiras palavras significativas
     sig = significativas[:4]
     # Extrai preço inteiro
-    preco_str = str(int(round(para_numero(preco) or 0)))
+    try:
+        p_num = float(preco) if isinstance(preco, (int, float)) else (_parse_brl(preco) or 0.0)
+    except Exception:
+        p_num = 0.0
+    preco_str = str(int(round(p_num)))
     return f"{'_'.join(sig)}|{preco_str}"
+
+
+def _gerar_canonical_product_id(titulo):
+    """ID canônico do produto (sem preço) para comparar menor preço no mesmo dia."""
+    base = limpar_nome_produto(str(titulo or "")) or str(titulo or "")
+    t = _normalizar_para_termos(base)
+    stop = {
+        "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos",
+        "em", "no", "na", "nos", "nas", "para", "com", "por", "sobre",
+        "oferta", "promocao", "promo", "bug", "urgente", "alerta",
+        "prioritario", "encontrada", "preco", "cupom", "link", "canal",
+        "fonte", "era", "baixou", "off", "graca", "gratis",
+    }
+    tokens = [tok for tok in t.split() if tok not in stop and (len(tok) >= 3 or tok.isdigit())]
+    if not tokens:
+        return ""
+    return "_".join(tokens[:6])
 
 
 # carrega dedup persistente
@@ -356,7 +392,7 @@ def health():
 
 @app.get("/health")
 def health_check():
-    return {"ok": True, "status": "ok", "versao": "v7.1-TURBO"}, 200
+    return {"ok": True, "status": "ok", "versao": "v7.2-TURBO"}, 200
 
 
 def motor_keepalive_render():
@@ -462,6 +498,12 @@ def carregar_config():
             padrao.update(dados)
     except Exception as e:
         log.warning("Falha ao ler config.json, usando padrao: %s", e)
+    # TRAVA v7.2: jamais permitir @EconoMister em nenhum canal configurado
+    canais_cfg = padrao.get("canais_telegram")
+    if isinstance(canais_cfg, list):
+        padrao["canais_telegram"] = [c for c in canais_cfg if not _esta_canal_banido(c)]
+    else:
+        padrao["canais_telegram"] = []
     return padrao
 
 
@@ -2751,6 +2793,7 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         _salvar_produtos_enviados_locked()
         # Salvar histórico de dedup blindado (24h)
         try:
+            chave_canonica = _gerar_chave_canonica(texto, preco_num)
             historico_atual = _carregar_historico_enviados()
             historico_atual[chave_canonica] = agora
             _salvar_historico_enviados(historico_atual)
@@ -2923,13 +2966,451 @@ def _baixar_foto_fresca(url_foto):
     return None
 
 
-def enviar_telegram(texto=None, origem="", foto=None, caption=None, chat_id=None):
+def _dia_br_de_ts(ts=None):
+    from datetime import timedelta
+    br_tz = timezone(timedelta(hours=-3))
+    try:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc) if ts is not None else datetime.now(timezone.utc)
+    except Exception:
+        dt = datetime.now(timezone.utc)
+    return dt.astimezone(br_tz).strftime("%Y-%m-%d")
+
+
+def _normalizar_timestamp_msg(msg_date):
+    if msg_date is None or msg_date == "":
+        return None
+    if isinstance(msg_date, datetime):
+        dt = msg_date if msg_date.tzinfo is not None else msg_date.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    if isinstance(msg_date, (int, float)):
+        num = float(msg_date)
+        return num / 1000.0 if num > 1e12 else num
+    try:
+        txt = str(msg_date).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", txt):
+            num = float(txt)
+            return num / 1000.0 if num > 1e12 else num
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _msg_data_valida_para_envio(msg_date):
+    """Descarta qualquer mensagem anterior ao BOOT_TIME ou com mais de 20 minutos."""
+    ts = _normalizar_timestamp_msg(msg_date)
+    if ts is None:
+        return True, "sem_data"
+    if ts < BOOT_TIME.timestamp():
+        return False, f"anterior_ao_boot({ts:.0f}<{BOOT_TIME.timestamp():.0f})"
+    idade = time.time() - ts
+    if idade > MAX_IDADE_MENSAGEM_SEGUNDOS:
+        return False, f"mensagem_antiga({int(idade)}s>{MAX_IDADE_MENSAGEM_SEGUNDOS}s)"
+    return True, "ok"
+
+
+def _validar_url_online_disponivel(url, timeout=6.0):
+    """GET na URL da loja (follow_redirects=True, timeout=6s).
+    Descarta se retornar erro HTTP ou indicar indisponibilidade/esgotamento."""
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False, "url_invalida"
+    host = (urlparse(u).netloc or "").lower()
+    if "t.me" in host or "telegram" in host or "telesco.pe" in host:
+        return True, "url_telegram"
+    try:
+        r = requests.get(
+            u,
+            allow_redirects=True,
+            timeout=timeout,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
+        )
+    except Exception as e:
+        return False, f"erro_get:{type(e).__name__}"
+    if r.status_code >= 400:
+        return False, f"http_{r.status_code}"
+    corpo = (r.text or "")[:120000].lower()
+    for termo in TERMOS_PAGINA_INDISPONIVEL:
+        if termo in corpo:
+            return False, f"pagina_indisponivel:{termo}"
+    return True, f"http_{r.status_code}"
+
+
+def _extrair_titulo_e_preco_de_alerta(texto):
+    """Extrai (titulo, preco) de um alerta HTML formatado ou texto bruto."""
+    bruto = html.unescape(re.sub(r"<[^>]+>", " ", str(texto or "")))
+    linhas = [re.sub(r"\s+", " ", ln).strip() for ln in bruto.splitlines()]
+    linhas = [ln for ln in linhas if ln]
+    titulo = ""
+    for ln in linhas:
+        low = normalizar(ln)
+        if any(p in low for p in ("oferta encontrada", "alerta prioritario", "prioridade maxima")):
+            continue
+        if ln.startswith(("http://", "https://", "(Canal:", "(Fonte:", "Cupom:")):
+            continue
+        if re.fullmatch(r"r\$\s*[0-9.,]+(?:\s*\(.*\))?", low):
+            continue
+        if "de graca" in low:
+            continue
+        titulo = ln
+        break
+    preco = None
+    if re.search(r"(?i)\bde\s+gra[cç]a\b", bruto):
+        preco = 0.0
+    else:
+        try:
+            preco = extrair_preco(bruto)
+        except Exception:
+            preco = None
+    return titulo, preco
+
+
+def _carregar_sent_catalog_disco():
+    hoje = _dia_br_de_ts()
+    resultado = {}
+    fontes = []
+    try:
+        if SENT_CATALOG_PATH.exists():
+            raw = json.loads(SENT_CATALOG_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                fontes.append(raw)
+    except Exception as e:
+        log.debug("Falha lendo sent_catalog.json: %s", e)
+    try:
+        if CONFIG_PATH.exists():
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(cfg, dict) and isinstance(cfg.get("sent_today"), dict):
+                fontes.append(cfg["sent_today"])
+    except Exception:
+        pass
+    for src in fontes:
+        for cid, mapa in src.items():
+            if not isinstance(mapa, dict):
+                continue
+            bucket = resultado.setdefault(str(cid), {})
+            for canon, info in mapa.items():
+                if not isinstance(info, dict):
+                    continue
+                if info.get("dia") != hoje:
+                    continue
+                try:
+                    p = float(info.get("preco"))
+                    mid = int(info.get("message_id") or 0) or None
+                    ts = float(info.get("ts") or 0)
+                except Exception:
+                    continue
+                atual = bucket.get(canon)
+                if atual is None or p < float(atual["preco"]):
+                    bucket[canon] = {"preco": p, "message_id": mid, "dia": hoje, "ts": ts}
+    return resultado
+
+
+def _salvar_sent_catalog_disco_locked():
+    hoje = _dia_br_de_ts()
+    limpo = {}
+    for cid, mapa in _TG_SENT_CATALOG.items():
+        if not isinstance(mapa, dict):
+            continue
+        itens_hoje = {k: v for k, v in mapa.items() if isinstance(v, dict) and v.get("dia") == hoje}
+        if itens_hoje:
+            limpo[str(cid)] = itens_hoje
+    try:
+        SENT_CATALOG_PATH.write_text(json.dumps(limpo, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        log.debug("Falha salvando sent_catalog.json: %s", e)
+    try:
+        if CONFIG_PATH.exists():
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(cfg, dict):
+                cfg["sent_today"] = limpo
+                CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        log.debug("Falha atualizando sent_today em config.json: %s", e)
+
+
+with _TG_SENT_LOCK:
+    _TG_SENT_CATALOG.update(_carregar_sent_catalog_disco())
+
+
+async def _ler_ultimas_msgs_grupo_telethon(client, chat_id, limite=30):
+    """Lê (somente leitura) as últimas 30 mensagens enviadas no grupo de destino."""
+    registros = []
+    hoje = _dia_br_de_ts()
+    try:
+        alvo = int(str(chat_id).strip())
+    except Exception:
+        return registros
+    try:
+        ent = await client.get_entity(alvo)
+    except Exception:
+        ent = alvo
+    try:
+        async for msg in client.iter_messages(ent, limit=limite):
+            txt = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or getattr(msg, "caption", None) or "").strip()
+            if not txt:
+                continue
+            data_msg = getattr(msg, "date", None)
+            ts = _normalizar_timestamp_msg(data_msg)
+            if ts is None or _dia_br_de_ts(ts) != hoje:
+                continue
+            titulo, preco = _extrair_titulo_e_preco_de_alerta(txt)
+            if not titulo or preco is None:
+                continue
+            canon = _gerar_canonical_product_id(titulo)
+            if not canon:
+                continue
+            registros.append({
+                "canonical_id": canon,
+                "preco": float(preco),
+                "message_id": int(getattr(msg, "id", 0) or 0) or None,
+                "dia": hoje,
+                "ts": float(ts),
+            })
+    except Exception as e:
+        log.debug("Falha hidratando historico do grupo %s via Telethon: %s", chat_id, e)
+    return registros
+
+
+def _mesclar_registros_sent_catalog(chat_id, registros):
+    cid = str(chat_id).strip()
+    hoje = _dia_br_de_ts()
+    with _TG_SENT_LOCK:
+        bucket = _TG_SENT_CATALOG.setdefault(cid, {})
+        # limpa dias anteriores
+        for k in list(bucket.keys()):
+            if bucket[k].get("dia") != hoje:
+                bucket.pop(k, None)
+        for reg in registros or []:
+            canon = reg.get("canonical_id")
+            if not canon:
+                continue
+            preco = float(reg["preco"])
+            mid = reg.get("message_id")
+            atual = bucket.get(canon)
+            if atual is None or preco < float(atual["preco"]):
+                bucket[canon] = {
+                    "preco": preco,
+                    "message_id": mid,
+                    "dia": hoje,
+                    "ts": float(reg.get("ts") or time.time()),
+                }
+            elif abs(preco - float(atual["preco"])) < 0.005 and not atual.get("message_id") and mid:
+                atual["message_id"] = mid
+        _TG_HYDRATED_AT[cid] = time.time()
+        _salvar_sent_catalog_disco_locked()
+
+
+def _hidratar_sent_catalog_do_telegram(chat_id, limite=30, forcar=False):
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return
+    agora = time.time()
+    with _TG_SENT_LOCK:
+        ultimo = float(_TG_HYDRATED_AT.get(cid) or 0)
+    if not forcar and ultimo and (agora - ultimo) < _TG_HYDRATE_TTL:
+        return
+    with _TELETHON_RUNTIME_LOCK:
+        loop = _TELETHON_RUNTIME.get("loop")
+        client = _TELETHON_RUNTIME.get("client")
+    if loop is None or client is None or loop.is_closed():
+        return
+    try:
+        # Evita deadlock caso ja estejamos dentro do proprio loop do Telethon
+        try:
+            running = asyncio.get_running_loop()
+            if running is loop:
+                return
+        except RuntimeError:
+            pass
+        fut = asyncio.run_coroutine_threadsafe(
+            _ler_ultimas_msgs_grupo_telethon(client, cid, limite=limite),
+            loop,
+        )
+        registros = fut.result(timeout=6)
+        _mesclar_registros_sent_catalog(cid, registros)
+    except Exception as e:
+        log.debug("Hidratacao Telegram dedup ignorada para %s: %s", cid, e)
+
+
+def _apagar_mensagem_telegram(chat_id, message_id):
+    if not chat_id or not message_id:
+        return False
+    cid = str(chat_id).strip()
+    mid = int(message_id)
+    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    if token:
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{token}/deleteMessage",
+                json={"chat_id": cid, "message_id": mid},
+                timeout=10,
+            )
+            if r.status_code == 200 and r.json().get("ok"):
+                log.info("Mensagem anterior mais cara apagada (chat=%s msg_id=%s)", cid, mid)
+                return True
+        except Exception as e:
+            log.debug("Falha deleteMessage Bot API (%s/%s): %s", cid, mid, e)
+    with _TELETHON_RUNTIME_LOCK:
+        loop = _TELETHON_RUNTIME.get("loop")
+        client = _TELETHON_RUNTIME.get("client")
+    if loop is not None and client is not None and not loop.is_closed():
+        try:
+            try:
+                running = asyncio.get_running_loop()
+                if running is loop:
+                    asyncio.create_task(client.delete_messages(int(cid), [mid]))
+                    return True
+            except RuntimeError:
+                pass
+            fut = asyncio.run_coroutine_threadsafe(client.delete_messages(int(cid), [mid]), loop)
+            fut.result(timeout=6)
+            log.info("Mensagem anterior mais cara apagada via Telethon (chat=%s msg_id=%s)", cid, mid)
+            return True
+        except Exception as e:
+            log.debug("Falha delete_messages Telethon (%s/%s): %s", cid, mid, e)
+    return False
+
+
+def _verificar_dedup_persistente_tg(chat_id, canonical_id, preco_num):
+    """Retorna (permitido, old_msg_id_para_apagar)."""
+    if not canonical_id or preco_num is None:
+        return True, None
+    cid = str(chat_id).strip()
+    _hidratar_sent_catalog_do_telegram(cid, limite=30)
+    hoje = _dia_br_de_ts()
+    with _TG_SENT_LOCK:
+        bucket = _TG_SENT_CATALOG.setdefault(cid, {})
+        for k in list(bucket.keys()):
+            if bucket[k].get("dia") != hoje:
+                bucket.pop(k, None)
+        existente = bucket.get(canonical_id)
+        if not existente:
+            return True, None
+        preco_anterior = float(existente.get("preco"))
+        if preco_num >= preco_anterior - 1e-6:
+            log.info(
+                "TRAVA DEDUP TG: '%s' ja enviado hoje por R$ %.2f (atual R$ %.2f) -> bloqueado",
+                canonical_id, preco_anterior, preco_num,
+            )
+            return False, None
+        old_mid = existente.get("message_id")
+        log.info(
+            "TRAVA DEDUP TG: '%s' caiu de R$ %.2f para R$ %.2f -> substituindo msg_id=%s",
+            canonical_id, preco_anterior, preco_num, old_mid,
+        )
+        return True, old_mid
+
+
+def _registrar_envio_persistente_tg(chat_id, canonical_id, preco_num, message_id):
+    if not canonical_id or preco_num is None:
+        return
+    cid = str(chat_id).strip()
+    hoje = _dia_br_de_ts()
+    with _TG_SENT_LOCK:
+        bucket = _TG_SENT_CATALOG.setdefault(cid, {})
+        bucket[canonical_id] = {
+            "preco": float(preco_num),
+            "message_id": int(message_id) if message_id else None,
+            "dia": hoje,
+            "ts": time.time(),
+        }
+        _salvar_sent_catalog_disco_locked()
+
+
+def enviar_telegram(
+    texto=None,
+    origem="",
+    foto=None,
+    caption=None,
+    chat_id=None,
+    msg_date=None,
+    canal=None,
+    titulo=None,
+    link=None,
+    preco=None,
+    tipo=None,
+    validar_online=None,
+):
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = str(chat_id).strip() if chat_id else ""
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         log.warning("TELEGRAM_TOKEN/TELEGRAM_CHAT_ID vazio; alerta nao enviado (%s)", origem)
         return False
+
+    conteudo_msg = str(caption or texto or "")
+
+    # TRAVA OBRIGATORIA 1A: Bloqueio definitivo @EconoMister em qualquer campo
+    if _esta_canal_banido(origem, canal, titulo, texto, caption, link):
+        log.warning("TRAVA SAIDA: Bloqueado @EconoMister (origem=%s canal=%s)", origem, canal)
+        return False
+
+    eh_teste_manual = str(origem or "").strip().lower() == "teste-manual"
+
+    # TRAVA OBRIGATORIA 1B: Bloqueio de mensagem antiga (>20 min) ou anterior a BOOT_TIME
+    if not eh_teste_manual and msg_date is not None:
+        data_ok, motivo_data = _msg_data_valida_para_envio(msg_date)
+        if not data_ok:
+            log.info("TRAVA SAIDA: Mensagem descartada por data (%s) origem=%s", motivo_data, origem)
+            return False
+
+    # Extracao auxiliar de titulo, preco e link para travas de validacao e dedup
+    titulo_eff = str(titulo or "").strip()
+    preco_eff = preco
+    if not eh_teste_manual and (not titulo_eff or preco_eff is None):
+        t_ext, p_ext = _extrair_titulo_e_preco_de_alerta(conteudo_msg)
+        if not titulo_eff:
+            titulo_eff = t_ext
+        if preco_eff is None:
+            preco_eff = p_ext
+    try:
+        preco_num = float(preco_eff) if preco_eff is not None else None
+    except (TypeError, ValueError):
+        preco_num = None
+    link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
+
+    # TRAVA OBRIGATORIA 3: Validacao online antes de disparar bug ou preco muito baixo
+    if not eh_teste_manual and link_eff and _host_url(link_eff):
+        host_loja = _host_url(link_eff).lower()
+        if not ("t.me" in host_loja or "telegram" in host_loja or "telesco" in host_loja):
+            texto_low = normalizar(conteudo_msg)
+            eh_bug_ou_baixo = (
+                str(tipo or "").lower() == "bug"
+                or "erro de preco" in texto_low
+                or "preco errado" in texto_low
+                or "bugou" in texto_low
+                or "de graca" in texto_low
+                or (preco_num is not None and preco_num <= 150.0)
+            )
+            deve_validar = bool(validar_online) if validar_online is not None else eh_bug_ou_baixo
+            if deve_validar:
+                online_ok, online_motivo = _validar_url_online_disponivel(link_eff, timeout=6.0)
+                if not online_ok:
+                    log.info(
+                        "TRAVA ONLINE: Bug/oferta descartada (%s) url=%s origem=%s",
+                        online_motivo, link_eff[:120], origem,
+                    )
+                    return False
+
+    # TRAVA OBRIGATORIA 2: Deduplicacao persistente no proprio Telegram (ultimas 30 msgs / hoje)
+    canonical_id = ""
+    old_msg_id = None
+    if not eh_teste_manual and titulo_eff and preco_num is not None:
+        canonical_id = _gerar_canonical_product_id(titulo_eff)
+        if canonical_id:
+            permitido, old_msg_id = _verificar_dedup_persistente_tg(chat_id, canonical_id, preco_num)
+            if not permitido:
+                return False
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
     foto_bytes = None
@@ -2954,8 +3435,14 @@ def enviar_telegram(texto=None, origem="", foto=None, caption=None, chat_id=None
                 "parse_mode": "HTML",
             }
             r = requests.post(url, data=data, files=files, timeout=25)
-            if r.status_code == 200 and r.json().get("ok"):
-                log.info("Alerta enviado com foto fresca (%s)", origem)
+            resp_json = r.json() if r.status_code == 200 else {}
+            if r.status_code == 200 and resp_json.get("ok"):
+                new_mid = (resp_json.get("result") or {}).get("message_id")
+                log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
+                if old_msg_id and new_mid and int(old_msg_id) != int(new_mid):
+                    _apagar_mensagem_telegram(chat_id, old_msg_id)
+                if canonical_id and preco_num is not None:
+                    _registrar_envio_persistente_tg(chat_id, canonical_id, preco_num, new_mid)
                 _registrar_oferta_postada_telemetria(caption or texto or "")
                 return True
             log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
@@ -2979,7 +3466,12 @@ def enviar_telegram(texto=None, origem="", foto=None, caption=None, chat_id=None
         if not data.get("ok"):
             log.error("Falha Telegram: %s", data)
             return False
-        log.info("Alerta enviado (%s)", origem)
+        new_mid = (data.get("result") or {}).get("message_id")
+        log.info("Alerta enviado (%s) msg_id=%s", origem, new_mid)
+        if old_msg_id and new_mid and int(old_msg_id) != int(new_mid):
+            _apagar_mensagem_telegram(chat_id, old_msg_id)
+        if canonical_id and preco_num is not None:
+            _registrar_envio_persistente_tg(chat_id, canonical_id, preco_num, new_mid)
         _registrar_oferta_postada_telemetria(caption or texto or "")
         return True
     except Exception as e:
@@ -3122,7 +3614,11 @@ async def descobrir_canais_telegram(client):
             if chat_id_esta_em_destinos(eid, destino_ids):
                 continue
 
-            # excluir chats bloqueados por nome
+            # excluir chats bloqueados por nome ou @EconoMister
+            username_ent = (getattr(ent, "username", "") or "").strip()
+            if _esta_canal_banido(username_ent, titulo):
+                log.info("Canal/grupo BANIDO excluido: %s (@%s)", titulo, username_ent)
+                continue
             if titulo_norm in {normalizar(x) for x in bloqueados_nomes}:
                 log.info("Canal/grupo excluido por nome: %s", titulo)
                 continue
@@ -3142,6 +3638,9 @@ async def descobrir_canais_telegram(client):
             if chat_id_esta_em_destinos(eid, destino_ids):
                 continue
             titulo = (getattr(ent, "title", "") or getattr(ent, "first_name", "") or "").strip()
+            username_ent = (getattr(ent, "username", "") or "").strip()
+            if _esta_canal_banido(username_ent, titulo):
+                continue
             if normalizar(titulo) in {normalizar(x) for x in bloqueados_nomes}:
                 continue
             selecionados[eid] = ent
@@ -3168,6 +3667,9 @@ async def resolver_canais(client, canais):
         try:
             c = str(canal).strip()
             if not c:
+                continue
+            if _esta_canal_banido(c):
+                log.info("Canal BANIDO ignorado em resolver_canais: %s", c)
                 continue
             if c.startswith("https://t.me/+") or c.startswith("t.me/+") or "joinchat" in c:
                 try:
@@ -3231,6 +3733,9 @@ def _canal_telegram_permitido_para_leitura(ent, destino_ids=None):
     except Exception:
         return False
     titulo = normalizar(getattr(ent, "title", "") or getattr(ent, "first_name", "") or "")
+    username_ent = (getattr(ent, "username", "") or "").strip()
+    if _esta_canal_banido(username_ent, titulo):
+        return False
     bloqueados = {normalizar(x) for x in ("gran noticias", "gran notícias", "promo tech chat", "notebooks vip")}
     if titulo in bloqueados:
         return False
@@ -3269,6 +3774,14 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         titulo_hist = getattr(chat, "title", None) or getattr(chat, "first_name", None)
         origem_hist = f"Telegram @{username_hist}" if username_hist else f"Telegram {titulo_hist or 'canal'}"
         canal_hist = f"@{username_hist}" if username_hist else (titulo_hist or "canal")
+        if _esta_canal_banido(username_hist, titulo_hist, origem_hist, canal_hist):
+            log.info("TRAVA: mensagem de canal banido descartada (%s)", origem_hist)
+            return False
+        data_msg_entrada = getattr(msg, "date", None)
+        data_ok_entrada, motivo_entrada = _msg_data_valida_para_envio(data_msg_entrada)
+        if not data_ok_entrada:
+            log.info("TRAVA BOOT REPLAY: mensagem %s descartada (%s) de %s", getattr(msg, "id", "?"), motivo_entrada, origem_hist)
+            return False
         registro = {
             "texto": texto,
             "link": extrair_primeiro_link(texto),
@@ -3336,7 +3849,18 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 log.debug("Sem foto no Telegram MTProto: %s", e)
                 foto = None
         destino = destino_telegram_para(texto)
-        if not enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
+        if not enviar_telegram(
+            caption=alerta,
+            origem=origem,
+            foto=foto,
+            chat_id=destino,
+            msg_date=getattr(msg, "date", None),
+            canal=canal,
+            titulo=nome or "",
+            link=link_envio or link_prod or link_ext or link,
+            preco=preco,
+            tipo=tipo,
+        ):
             desfazer_reserva_produto(assinatura_prod, reserva_prod)
             return False
         return True
@@ -3363,9 +3887,15 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 titulo = getattr(ent, "title", None) or getattr(ent, "first_name", None) or "canal"
                 origem = f"Telegram @{username}" if username else f"Telegram {titulo}"
                 canal = f"@{username}" if username else titulo
+                if _esta_canal_banido(username, titulo, origem, canal):
+                    continue
+                data_msg = getattr(msg, "date", None)
+                data_ok_msg, motivo_msg = _msg_data_valida_para_envio(data_msg)
+                if not data_ok_msg:
+                    log.info("TRAVA BOOT REPLAY: msg %s de %s descartada (%s)", getattr(msg, "id", "?"), origem, motivo_msg)
+                    continue
                 link_msg = f"https://t.me/{username}/{getattr(msg, 'id', '')}" if username else ""
                 link = extrair_primeiro_link(texto) or link_msg
-                data_msg = getattr(msg, "date", None)
                 try:
                     ts_msg = float(data_msg.timestamp()) if data_msg is not None else time.time()
                 except Exception:
@@ -3381,12 +3911,7 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                     "msg_id": getattr(msg, "id", None),
                     "ts": ts_msg,
                 })
-                # Bloqueio: descarte de mensagens antigas (>60 min) ou publicadas antes do BOOT_TIME
-                hora_atual = time.time()
-                if hora_atual - ts_msg > 3600:  # mais de 1 hora
-                    continue
-                if ts_msg < BOOT_TIME.timestamp():  # antes do reboot
-                    continue
+                continue
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -3473,6 +3998,13 @@ async def motor_telegram():
 
             destino_ids = ids_chats_destino_telegram()
 
+            # Hidratar dedup persistente do grupo de destino ANTES de registrar handler
+            for cid_alvo in sorted(ids_chats_destino_telegram()):
+                try:
+                    _hidratar_sent_catalog_do_telegram(str(cid_alvo), limite=30, forcar=True)
+                except Exception as e:
+                    log.debug("Hidratacao inicial dedup falhou (%s): %s", cid_alvo, e)
+
             @client.on(events.NewMessage(chats=entidades if entidades else None))
             async def handler(event):
                 try:
@@ -3482,14 +4014,27 @@ async def motor_telegram():
                         texto = str(getattr(msg, "caption", "") or "").strip()
                     if not texto:
                         return
+                    chat_ev = await event.get_chat()
+                    username_ev = getattr(chat_ev, "username", None)
+                    titulo_ev = getattr(chat_ev, "title", None) or getattr(chat_ev, "first_name", None)
+                    origem_ev = f"Telegram @{username_ev}" if username_ev else f"Telegram {titulo_ev or 'canal'}"
+                    if _esta_canal_banido(username_ev, titulo_ev, origem_ev):
+                        log.info("TRAVA SAIDA: mensagem de canal banido descartada (%s)", origem_ev)
+                        return
+                    # TRAVA BOOT REPLAY: mensagem antiga descartada antes de processar
+                    data_msg_handler = getattr(msg, "date", None)
+                    data_ok_handler, motivo_handler = _msg_data_valida_para_envio(data_msg_handler)
+                    if not data_ok_handler:
+                        log.info("TRAVA BOOT REPLAY: mensagem recebida descartada (%s) de %s", motivo_handler, origem_ev)
+                        return
                     chat = await event.get_chat()
                     await _processar_mensagem_telegram_recebida(client, chat, msg, texto)
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
             task_scanner = asyncio.create_task(
-                loop_varredor_canais_ativos(client, entidades, limite_por_canal=25),
-                name="varredor-canais-telethon",
+                asyncio.sleep(0),
+                name="varredor-canais-telethon-desativado-v7.2",
             )
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
@@ -5143,7 +5688,20 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                     preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
                 )
                 foto = item.get("foto")
-                if enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
+                ts_item_portal = item.get("ts")
+                enviado_ok_portal = enviar_telegram(
+                    caption=alerta,
+                    origem=origem,
+                    foto=foto,
+                    chat_id=destino,
+                    msg_date=ts_item_portal,
+                    canal=canal,
+                    titulo=limpar_nome_produto(texto)[:200],
+                    link=link_destino,
+                    preco=preco,
+                    tipo=tipo,
+                )
+                if enviado_ok_portal:
                     novos += 1
                     enviados.append({"origem": origem, "preco": preco, "tipo": tipo, "link": link_prod, "link_loja": link_destino, "cupom": cupom, "trecho": limpar_nome_produto(texto)[:140], "chat_id": destino})
                     if limite_envio is not None and novos >= limite_envio:
@@ -5164,7 +5722,7 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
-    log.info("Ciclo continuo v7.1-TURBO ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).")
+    log.info("Ciclo continuo v7.2-TURBO ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).")
     while True:
         try:
             novos, total = executar_ciclo_rapido_uma_vez()
@@ -5524,7 +6082,20 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None):
                     preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod,
                 )
                 foto = item.get("foto")
-                if enviar_telegram(caption=alerta, origem=origem, foto=foto, chat_id=destino):
+                ts_item_var = item.get("_ts_varredura") or item.get("ts")
+                enviado_ok_var = enviar_telegram(
+                    caption=alerta,
+                    origem=origem,
+                    foto=foto,
+                    chat_id=destino,
+                    msg_date=ts_item_var,
+                    canal=canal,
+                    titulo=limpar_nome_produto(texto)[:200],
+                    link=link_destino,
+                    preco=preco,
+                    tipo=tipo,
+                )
+                if enviado_ok_var:
                     total_enviadas += 1
                     enviada_agora = True
                     if frente in por_fonte:
@@ -5559,7 +6130,6 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None):
                     total_falhas_envio += 1
         except Exception as e:
             log.debug("Varredura: erro processando oferta: %s", e)
-
     fora_janela = sum(
         int(d.get("fora_janela") or 0)
         for d in por_fonte.values()
@@ -5936,7 +6506,18 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
                         preco_antigo_ml = None
                 alerta = formatar_alerta_telegram(titulo, link_envio, preco, f"{origem_label}", tipo=tipo, canal=canal, preco_antigo=preco_antigo_ml, preco_anterior_produto=preco_anterior_prod)
                 foto = item.get("image")
-                if enviar_telegram(caption=alerta, origem=f"Mercado Livre {tipo}", foto=foto, chat_id=destino):
+                if enviar_telegram(
+                    caption=alerta,
+                    origem=f"Mercado Livre {tipo}",
+                    foto=foto,
+                    chat_id=destino,
+                    msg_date=None,
+                    canal="Mercado Livre",
+                    titulo=titulo,
+                    link=link_envio,
+                    preco=preco,
+                    tipo=tipo,
+                ):
                     novos += 1
                     enviados.append({"titulo": titulo, "preco": preco, "tipo": tipo, "link": link_envio, "chat_id": destino})
                     if limite_envio is not None and novos >= limite_envio:
@@ -5950,7 +6531,7 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
 
 # --------------------- MOTOR 3: TELEGRAM WEB PUBLICO (sem API_ID) ---------------------
 
-TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita", "economister", "@economister"]
+TG_WEB_CANAIS = ["bugsepromos", "leedpromocoes", "sharkdaspromo", "ofertaperfeita"]
 
 
 def extrair_foto_tg_web(wrap):
@@ -5984,6 +6565,7 @@ def extrair_foto_tg_web(wrap):
 
 def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
     canais = canais or TG_WEB_CANAIS
+    canais = [c for c in (canais or []) if not _esta_canal_banido(c)]
     encontrados = []
     session = requests.Session()
     session.headers.update({
@@ -6085,7 +6667,18 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
                     cupom=item.get("cupom"), link_cupom=item.get("link_cupom"), canal=f"@{canal}",
                     preco_antigo=preco_antigo_q, preco_anterior_produto=preco_anterior_prod
                 )
-                if enviar_telegram(caption=alerta, origem=origem, foto=item.get("foto"), chat_id=destino):
+                if enviar_telegram(
+                    caption=alerta,
+                    origem=origem,
+                    foto=item.get("foto"),
+                    chat_id=destino,
+                    msg_date=item.get("ts"),
+                    canal=f"@{canal}",
+                    titulo=limpar_nome_produto(texto)[:200],
+                    link=link_envio,
+                    preco=preco,
+                    tipo=tipo,
+                ):
                     novos += 1
                     enviados.append({"canal": canal, "preco": preco, "tipo": tipo, "link": link_envio, "trecho": limpar_nome_produto(texto)[:140], "chat_id": destino})
                     if limite_envio is not None and novos >= limite_envio:
@@ -7419,7 +8012,7 @@ def _montar_painel_comandos(chat_id=None):
         linhas_alertas = "• Nenhum alerta ativo."
 
     texto = (
-        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v7.1]</code>\n\n"
+        "⚙️ <b>PAINEL DE FILTROS E ALERTAS</b> <code>[v7.2]</code>\n\n"
         "<b>Filtros Dinâmicos:</b>\n"
         f"{linhas_filtros}\n\n"
         "<b>Travas do Sistema (12 ativas — só bug):</b>\n"
@@ -8221,7 +8814,18 @@ def verificar_alertas_monitorados():
                     titulo, link, preco, origem, tipo=melhor.get("tipo_alerta"),
                     canal=f"Fonte: {origem}", preco_antigo=alerta.get("preco_referencia"),
                 )
-                if enviar_telegram(caption=alerta_msg, origem="Monitoramento", foto=melhor.get("foto"), chat_id=chat_destino):
+                if enviar_telegram(
+                    caption=alerta_msg,
+                    origem="Monitoramento",
+                    foto=melhor.get("foto"),
+                    chat_id=chat_destino,
+                    msg_date=None,
+                    canal=f"Fonte: {origem}",
+                    titulo=titulo,
+                    link=link,
+                    preco=preco,
+                    tipo=melhor.get("tipo_alerta"),
+                ):
                     enviados += 1
                     _atualizar_alerta_monitorado(
                         alerta.get("id"),
@@ -8330,7 +8934,7 @@ def iniciar_motores():
         t_bot.start()
         t_alertas = threading.Thread(target=motor_alertas_monitorados, name="motor-alertas-monitorados", daemon=True)
         t_alertas.start()
-    log.info("Motores v7.1-TURBO iniciados (ciclo 8s + keepalive + TG MTProto + painel).")
+    log.info("Motores v7.2-TURBO iniciados (ciclo 8s + keepalive + TG MTProto + painel).")
 
 
 if __name__ == "__main__":

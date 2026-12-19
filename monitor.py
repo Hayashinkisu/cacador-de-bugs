@@ -5,12 +5,11 @@ import re
 import sys
 import time
 import unicodedata
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from httpx import AsyncClient
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -40,15 +39,11 @@ PELANDO_API_URL = (
     "https://api-web.pelando.com.br/feed/v2/recents?limit=50&hideExpired=true"
 )
 
-BR_TZ = timezone(timedelta(hours=-3))
-
 TELEGRAM_CANAIS_PADRAO = [
     "leedpromocoes",
     "promotopzeratododia",
     "ofertaperfeita",
     "pelandobr",
-    "economister",
-    "@economister",
 ]
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
 
@@ -1256,7 +1251,12 @@ def extrair_link_mensagem(bloco):
 
 def coletar_mensagens_telegram(config):
     mensagens = []
+    canais_filtrados = []
     for canal in config["telegram_canais"]:
+        if normalizar(str(canal)) and "economister" in normalizar(str(canal)):
+            continue
+        canais_filtrados.append(canal)
+    for canal in canais_filtrados:
         texto = telegram_requisitar(canal)
         if not texto:
             continue
@@ -2051,6 +2051,30 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
 
 
 def enviar_telegram(token, chat_id, texto, imagem=None):
+    # TRAVA OBRIGATORIA v7.2: banir @EconoMister em qualquer campo
+    def _banido_mon(*valores):
+        for v in valores:
+            if not v:
+                continue
+            s = normalizar(str(v))
+            if "economister" in s:
+                return True
+        return False
+
+    origem_mon = None
+    import sys as _sys
+    frame_info = _sys._getframe(1) if hasattr(_sys, "_getframe") else None
+    try:
+        origem_mon = getattr(frame_info, "f_locals", {}).get("origem") if frame_info else None
+    except Exception:
+        origem_mon = None
+    if _banido_mon(origem_mon, texto, chat_id):
+        print("[TRAVA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
+        return False
+    if _banido_mon(texto):
+        print("[TRAVA] monitor.py: texto de canal banido descartado.", file=sys.stderr)
+        return False
+
     if not imagem:
         print(
             "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
@@ -2440,133 +2464,14 @@ def main():
 
 
 async def run_post_deploy_scan():
-    """Varredura única pós-deploy: últimos 30 min, pipeline de filtros/limpeza/validação online/dedup por menor preço."""
-    from app import (
-        _gerar_chave_canonica,
-        ja_enviado,
-        BOT_VERSION,
-        PADROES_CORTE_TITULO as APP_PADROES_CORTE,
-        PADROES_BLOQUEADAS as APP_PADROES_BLOQUEADAS,
-    )
-
-    from monitor import (
-        montar_mensagem,
-        resolver_imagem,
-        enviar_telegram,
-    )
-
-    from app import BOT_VERSION, PADROES_CORTE_TITULO as APP_PADROES_CORTE, PADROES_BLOQUEADAS as APP_PADROES_BLOQUEADAS
-
-    agora = datetime.now(BR_TZ)
-    limite_tempo = agora - timedelta(minutes=30)
-
-    async with LOCK:
-        # Carregar catálogo enviado
-        sent_catalog = {}
-        if SENT_CATALOG_PATH.exists():
-            try:
-                with open(SENT_CATALOG_PATH, "r", encoding="utf-8") as f:
-                    sent_catalog = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                sent_catalog = {}
-
-        # Filtrar entradas expiradas (metade-dia America/Sao_Paulo)
-        agora_data = agora.date()
-        expirar = {}
-        for chave, dados in sent_catalog.items():
-            try:
-                ts = datetime.fromisoformat(dados.get("timestamp", "")).date()
-                if ts < agora_data - timedelta(days=1):
-                    expirar[chave] = dados
-            except (ValueError, TypeError):
-                expirar[chave] = dados
-        for chave in expirar:
-            del sent_catalog[chave]
-
-        # Aplicar filtros e pipeline
-        ofertas = await _coletar_ofertas_recentes(limite_tempo)
-        novas = []
-
-        for item in ofertas:
-            # Filtros de bloqueio
-            texto_item = item.get("title", "").lower()
-            if any(p.lower() in texto_item for p in APP_PADROES_BLOQUEADAS):
-                continue
-            if any(p.lower() in texto_item for p in APP_PADROES_CORTE):
-                continue
-
-            # Validação HTTP online
-            try:
-                async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                    resp = await client.get(item.get("link", ""), timeout=6.0)
-                    if resp.status_code in (404, 410, 500, 502, 503):
-                        continue
-            except Exception:
-                continue
-
-            # Dedup e menor preço
-            chave = _gerar_chave_canonica(item)
-            preco_int = _extrair_preco_inteiro(item.get("price", "0"))
-            if chave in sent_catalog:
-                existente = sent_catalog[chave]
-                preco_antigo = _extrair_preco_inteiro(existente.get("price", "0"))
-                if preco_int >= preco_antigo:
-                    continue  # manter o mais barato (já enviado ou preço maior)
-            # Atualizar catálogo com menor preço
-            sent_catalog[chave] = {
-                "price": item.get("price", "0"),
-                "message_id": item.get("message_id"),
-                "chat_id": item.get("chat_id"),
-                "timestamp": agora.isoformat(),
-            }
-
-            # Verificar se já foi enviado (ja_enviado em memória + disco)
-            if ja_enviado(chave, sent_catalog):
-                continue
-
-            # Gerar mensagem e enviar
-            texto = montar_mensagem(item)
-            imagem = resolver_imagem(item.get("image_url"))
-            await enviar_telegram(item.get("chat_id", ""), texto, imagem)
-            novas.append(item)
-
-        # Persistir catálogo
-        with open(SENT_CATALOG_PATH, "w", encoding="utf-8") as f:
-            json.dump(sent_catalog, f, ensure_ascii=False, indent=2)
-
-        print(f"[INFO] Post-deploy scan: {len(novas)} nova(s) oferta(s) enviada(s).")
-        return len(novas)
+    """Varredura unica pos-deploy DESATIVADA na v7.2 (proibido varredura retroativa no boot)."""
+    print("[INFO] run_post_deploy_scan desativado na v7.2: monitoramento apenas em tempo real a partir de BOOT_TIME.")
+    return 0
 
 
 async def _coletar_ofertas_recentes(limite_tempo):
-    """Coletar ofertas das fontes nos últimos 30 minutos."""
-    ofertas = []
-    # Coletar ofertas recentes das fontes configuradas, filtrando por data
-    # Fonte Promobit
-    if "promobit" in CONFIG_FONTES:
-        try:
-            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                resp = await client.get(f"{PROMOBIT_BASE}/ofertas", timeout=6.0)
-                # ... processar ofertas com filtro de data de 30 min
-        except Exception:
-            pass
-    # Fonte Pelando
-    if "pelando" in CONFIG_FONTES:
-        try:
-            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                resp = await client.get(PELANDO_API_URL, timeout=6.0)
-                # ... processar ofertas com filtro de data de 30 min
-        except Exception:
-            pass
-    # Fonte ReefAPI
-    if "reefapi" in CONFIG_FONTES:
-        try:
-            async with AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                resp = await client.get(REEFAPI_URL.format(action="ofertas"), timeout=6.0)
-                # ... processar ofertas com filtro de data de 30 min
-        except Exception:
-            pass
-    return ofertas
+    """DESATIVADO na v7.2: varredura retroativa proibida no boot."""
+    return []
 
 
 def _extrair_preco_inteiro(preco_str):
