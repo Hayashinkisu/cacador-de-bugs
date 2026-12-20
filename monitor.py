@@ -16,7 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v8.8"
+BOT_VERSION = "v8.9"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -108,7 +108,21 @@ PADRAO_MOUSE = re.compile(r"\bmouses?\b")
 PADRAO_MOUSEPAD = re.compile(r"\bmouses?\s*-?\s*pads?\b")
 TERMOS_CONTROLE = ("controle", "joystick", "gamepad")
 EXCECOES_CONTROLE = ("controle remoto", "ar condicionado", "tv")
-TERMOS_PLACA_MAE = ("placa mae", "placa-mae", "motherboard")
+TERMOS_PLACA_MAE = (
+    "placa mae", "placa-mae", "motherboard", "b450", "b550", "b650", "b850",
+    "a520", "h610", "b760", "z790", "am4", "am5", "lga 1700", "lga 1851",
+)
+TERMOS_AR_CONDICIONADO = (
+    "ar condicionado", "ar-condicionado", "split", "inverter", "btus", "maxcomfort",
+)
+TERMOS_BRINQUEDO = (
+    "brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels",
+    "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia",
+)
+TERMOS_PROCESSADOR = (
+    "processador", "cpu", "ryzen", "intel core", "core i3", "core i5",
+    "core i7", "core i9", "core ultra", "xeon",
+)
 TERMOS_RAM = ("memoria ram", "ddr4", "ddr5", "dimm")
 TERMOS_RAM_NOTEBOOK = ("notebook", "laptop", "sodimm")
 TERMOS_PECA_PC = (
@@ -426,6 +440,10 @@ def classificar_regras(titulo):
         limites.append(LIMITE_CONTROLE)
     if any(termo in normal for termo in TERMOS_PLACA_MAE):
         limites.append(LIMITE_PLACA_MAE)
+    if any(termo in normal for termo in TERMOS_AR_CONDICIONADO):
+        limites.append(650.0)
+    if any(termo in normal for termo in TERMOS_BRINQUEDO):
+        limites.append(1.50)
 
     return prioridade_notebook, (min(limites) if limites else None)
 
@@ -469,6 +487,34 @@ def aceitar_oferta(item, desconto=None):
         ):
             return None
 
+    # --- MODOS DE TRAVA "SÓ BUG" ---
+    # Verificar categorias restritas com limites de preço
+    # Ar Condicionado nunca acima de R$ 650
+    # Placa-Mãe nunca acima de R$ 220
+    # Se nao houver preco original ou desconto < 65%, bloqueia
+    
+    # Verificar Placa-Mãe com limite de R$ 220
+    if any(termo in normal for termo in TERMOS_PLACA_MAE) and preco > 220.0:
+        return None
+    
+    # Verificar Ar Condicionado com limite de R$ 650
+    if any(termo in normal for termo in TERMOS_AR_CONDICIONADO) and preco > 650.0:
+        return None
+    
+    # Verificar se tem preco original no item
+    if original is None or original <= 0:
+        return None
+    
+    # Calcular desconto real se nao foi calculado ainda
+    if calculado is None:
+        calc_desc = calcular_desconto(item)
+        if calc_desc is not None:
+            desconto = calc_desc
+    
+    # Se ainda assim o desconto for menor que 65%, bloqueia
+    if desconto is not None and desconto < 65.0:
+        return None
+    
     bug = bool(PALAVRAS_BUG.search(normal))
     prioridade, limite = classificar_regras(titulo)
 
