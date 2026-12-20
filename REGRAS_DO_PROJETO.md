@@ -1,5 +1,20 @@
 # [v9.4] Regras Invioláveis do Projeto
 
+## 0. LEIS PÉTREAS IMUTÁVEIS DO PROJETO (NUNCA ALTERAR OU SOBRESCREVER)
+- **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS):** Nenhuma oferta de nenhuma fonte (canais Telegram, Mercado Livre, KaBuM!, Gatry, Pelando, Promobit, Hardmob ou Varredura Manual) pode ser enviada sem passar antes pela validação completa de `🔒 Travas & Bloqueios` (todas as 29 travas padrão + travas dinâmicas do usuário).
+- **LEI PÉTREA 2 (ZERO REPETIÇÃO — SÓ REENVIA SE PREÇO NUMÉRICO BAIXAR, APAGANDO A ANTERIOR):** É estritamente proibido repetir qualquer promoção já enviada no mesmo dia (por ID da loja, URL limpa ou título normalizado), especialmente se vier sem preço (`Preço no link` / `preco <= 0`). A ÚNICA exceção permitida é quando o mesmo produto voltar com **preço numérico confirmado menor** (`preco_atual > 0` e `preco_atual <= preco_anterior * 0.95`), caso em que o bot **DEVE apagar a mensagem anterior (`delete_message`)** antes de enviar a nova com o valor atualizado.
+- **LEI PÉTREA 3 (NUNCA LER O PRÓPRIO GRUPO NEM MENSAGENS DO BOT):** O bot nunca lê mensagens dos grupos de destino (`Promos`, `Promos doida`, `@Promos`, `CHAT_ID`) nem mensagens próprias, e nunca exibe `(Canal: @Promos)`.
+- **LEI PÉTREA 4 (DESIGN PADRÃO IMUTÁVEL):** Nunca altere o layout acordado das notificações: **Foto do produto** + legenda limpa exatamente neste padrão:
+  `🔥 OFERTA ENCONTRADA`
+  `<Título limpo do produto>`
+  
+  `R$ <Valor>`
+  
+  `<Link direto da loja>`
+  
+  `(Canal: @...)` ou `(Fonte: ...)`
+- **LEI PÉTREA 5 (SEMPRE LINK DIRETO DA LOJA — ZERO AGREGADOR OU ENCURTADOR):** Nunca envie links de Pelando, Gatry, Promobit, Hardmob, encurtadores (`encurtos.com`, `amzlink.to`, `bit.ly`, `meli.la`, `amzn.to`, `s.click.*`, `shope.ee`) ou `t.me/`. Sempre resolva até a URL oficial e direta da loja vendedora (`mercadolivre.com.br`, `amazon.com.br`, `kabum.com.br`, `magazineluiza.com.br`, `shopee.com.br`, `aliexpress.com`, `pichau.com.br`, `terabyteshop.com.br`, etc.); se não resolver até a loja oficial, **descarte a oferta imediatamente**.
+
 ## [v9.4] AUDITORIA DE EMERGÊNCIA — AUTO-LEITURA, ANTI-REPETIÇÃO, TRAVAS, LINKS E COLETORES
 
 - **Auto-leitura zero:** o listener Telethon (`events.NewMessage`), o varredor de canais e o processamento de mensagens ignoram imediatamente mensagens de qualquer grupo/chat de destino (`TELEGRAM_CHAT_ID`, `TELEGRAM_CHAT_ID_NOTEBOOKS`, `DESTINO_CHAT_IDS`, grupos ativos e chats `Promos` / `Promos doida` / `@Promos`), mensagens do próprio bot (`event.out`, `msg.out`, remetente = conta logada) e textos com marcadores próprios (`OFERTA ENCONTRADA`, `Preço no link`, `Fonte:`, `(Canal:`, `BACKUP_FILTROS_DINAMICOS`).

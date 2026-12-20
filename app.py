@@ -4685,7 +4685,7 @@ def _obter_tg_dedup_async_lock():
 
 def enviar_telegram(*args, **kwargs):
     with _TG_SEND_DECISION_LOCK:
-        return _enviar_telegram_locked(*args, **kwargs)
+        return enviar_oferta_blindada(*args, **kwargs)
 
 
 async def enviar_telegram_async(*args, **kwargs):
@@ -4694,7 +4694,7 @@ async def enviar_telegram_async(*args, **kwargs):
         return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
 
 
-def _enviar_telegram_locked(
+def enviar_oferta_blindada(
     texto=None,
     origem="",
     foto=None,
@@ -4716,6 +4716,14 @@ def _enviar_telegram_locked(
         return False
 
     conteudo_msg = str(caption or texto or "")
+
+    # TRAVA v9.4: bloqueio de origem propria / loop (@Promos e grupos de destino)
+    if _nome_eh_destino_bot(origem, canal):
+        log.info("TRAVA AUTO-LEITURA (enviar_oferta_blindada): origem de grupo de destino ignorada (%s)", origem or canal)
+        return False
+    if "(canal: @promos)" in normalizar(conteudo_msg):
+        log.info("TRAVA AUTO-LEITURA (enviar_oferta_blindada): legenda de grupo de destino ignorada")
+        return False
 
     # TRAVA OBRIGATORIA 1A: Bloqueio definitivo @EconoMister em qualquer campo
     if _esta_canal_banido(origem, canal, titulo, texto, caption, link):

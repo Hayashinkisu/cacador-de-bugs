@@ -775,24 +775,10 @@ def registrar_alertado(item, alertados):
 
 
 def enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
-    with _ENVIO_LOCK:
-        if ja_alertado(item, alertados):
-            return False
-        snapshot = set(alertados)
-        registrar_alertado(item, alertados)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
-        if enviar_telegram(token, chat_id, mensagem, imagem):
-            return True
-        alertados.clear()
-        alertados.update(snapshot)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
-        return False
+    mid = enviar_oferta_blindada(
+        token, chat_id, mensagem, imagem, item=item, alertados=alertados
+    )
+    return bool(mid)
 
 
 def converter_preco_br(valor):
@@ -2291,16 +2277,19 @@ def enviar_telegram_api(token, metodo, payload):
         dados = resposta.json()
     except (requests.RequestException, ValueError) as erro:
         print(f"[ERRO] Telegram {metodo}: {erro}", file=sys.stderr)
-        return False
+        return 0
 
     if resposta.status_code != 200 or not isinstance(dados, dict) or not dados.get("ok"):
         print(
             f"[ERRO] Telegram {metodo}: HTTP {resposta.status_code} {dados}",
             file=sys.stderr,
         )
-        return False
+        return 0
 
-    return True
+    try:
+        return int(((dados.get("result") or {}).get("message_id")) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def baixar_imagem(imagem):
@@ -2358,99 +2347,185 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
         dados = resposta.json()
     except (requests.RequestException, ValueError, OSError) as erro:
         print(f"[ERRO] Telegram sendPhoto upload: {erro}", file=sys.stderr)
-        return False
+        return 0
 
     if resposta.status_code != 200 or not isinstance(dados, dict) or not dados.get("ok"):
         print(
             f"[ERRO] Telegram sendPhoto upload: HTTP {resposta.status_code} {dados}",
             file=sys.stderr,
         )
-        return False
+        return 0
 
-    return True
+    try:
+        return int(((dados.get("result") or {}).get("message_id")) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+_NOMES_DESTINO_BLOQUEADOS_MON = {
+    "promos", "promos doida", "promos doidas", "promosdoida", "promosdoidas",
+    "promo", "promos ofertas", "promos e ofertas",
+}
+
+
+def _nome_eh_destino_bot_mon(*valores):
+    for v in valores:
+        if not v:
+            continue
+        s = normalizar(str(v)).replace("@", " ").replace("_", " ")
+        s = re.sub(r"https?://t\.me/(?:s/)?", " ", s)
+        s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+        if not s:
+            continue
+        if s in _NOMES_DESTINO_BLOQUEADOS_MON:
+            return True
+        if re.fullmatch(r"promos(?: doidas?)?(?:\s+\d+)?", s):
+            return True
+    return False
 
 
 def enviar_telegram(token, chat_id, texto, imagem=None):
+    return bool(enviar_oferta_blindada(token, chat_id, texto, imagem))
+
+
+def enviar_oferta_blindada(
+    token,
+    chat_id,
+    texto,
+    imagem=None,
+    item=None,
+    alertados=None,
+    origem="",
+    permitir_texto=False,
+):
+    """v9.4: PORTao OBRIGATORIO DE ENVIO de toda promocao no monitor.py."""
     with _ENVIO_LOCK:
+        def _banido_mon(*valores):
+            for v in valores:
+                if not v:
+                    continue
+                s = normalizar(str(v))
+                if "economister" in s:
+                    return True
+            return False
+
+        if _banido_mon(origem, texto, chat_id):
+            print("[TRAVA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
+            return 0
+        if _nome_eh_destino_bot_mon(origem):
+            print("[TRAVA AUTO-LEITURA] monitor.py: origem de grupo de destino ignorada.", file=sys.stderr)
+            return 0
+        texto_norm = normalizar(limpar_html(texto))
+        if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
+            print("[TRAVA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
+            return 0
+
+        texto_puro = limpar_html(texto)
+        links = re.findall(r"https?://[^\s<>\"']+", texto_puro)
+        if not links:
+            print("[BLOQUEADO] monitor.py: oferta sem link de loja direto.", file=sys.stderr)
+            return 0
+        link_bruto = html.unescape(links[0]).rstrip(".,;)")
+        link_direto = resolver_url_loja(link_bruto)
+        if not link_direto:
+            direto_simples = url_loja_direta(limpar_url(link_bruto))
+            if direto_simples:
+                link_direto = _limpar_params_rastreio(direto_simples)
+        if not link_direto or not eh_link_loja(link_direto):
+            print(
+                f"[BLOQUEADO] monitor.py: bloqueado_link_nao_resolvido {link_bruto}",
+                file=sys.stderr,
+            )
+            return 0
+        if link_direto != link_bruto:
+            escapado = escapar_html(link_direto)
+            texto = str(texto).replace(links[0], escapado)
+            texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
+
+        try:
+            titulo_val = titulo_da_mensagem(texto_puro, 200)
+            preco_val, preco_orig_val = preco_e_original(texto_puro)
+            if preco_val is None:
+                valores_preco = precos_texto(texto_puro)
+                preco_val = min(valores_preco) if valores_preco else None
+            bloq_trava, motivo_trava = validar_travas_e_bloqueios(
+                titulo_val, preco_val, preco_orig_val
+            )
+            if bloq_trava:
+                print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+                return 0
+        except Exception as erro_trava:
+            print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
+
+        snapshot = None
+        if alertados is not None and item is not None:
+            if ja_alertado(item, alertados):
+                return 0
+            snapshot = set(alertados)
+            registrar_alertado(item, alertados)
+            try:
+                salvar_alertados(alertados)
+            except OSError as erro:
+                print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+
         espera = _RATE_LIMITE_ENVIO_SEGUNDOS - (time.monotonic() - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
         if espera > 0:
             time.sleep(min(espera, _RATE_LIMITE_ENVIO_SEGUNDOS))
         _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
-        return _enviar_telegram_impl(token, chat_id, texto, imagem)
+
+        mid = _enviar_telegram_impl(token, chat_id, texto, imagem, permitir_texto=permitir_texto)
+        if not mid and snapshot is not None:
+            alertados.clear()
+            alertados.update(snapshot)
+            try:
+                salvar_alertados(alertados)
+            except OSError as erro:
+                print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+        return int(mid or 0)
 
 
-def _enviar_telegram_impl(token, chat_id, texto, imagem=None):
-    # TRAVA OBRIGATORIA v7.2: banir @EconoMister em qualquer campo
-    def _banido_mon(*valores):
-        for v in valores:
-            if not v:
-                continue
-            s = normalizar(str(v))
-            if "economister" in s:
-                return True
-        return False
-
-    origem_mon = None
-    import sys as _sys
-    frame_info = _sys._getframe(1) if hasattr(_sys, "_getframe") else None
-    try:
-        origem_mon = getattr(frame_info, "f_locals", {}).get("origem") if frame_info else None
-    except Exception:
-        origem_mon = None
-    if _banido_mon(origem_mon, texto, chat_id):
-        print("[TRAVA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
-        return False
-    if _banido_mon(texto):
-        print("[TRAVA] monitor.py: texto de canal banido descartado.", file=sys.stderr)
-        return False
-
-    try:
-        texto_puro = limpar_html(texto)
-        titulo_val = titulo_da_mensagem(texto_puro, 200)
-        valores_preco = precos_texto(texto_puro)
-        preco_val = min(valores_preco) if valores_preco else None
-        bloq_trava, motivo_trava = validar_travas_e_bloqueios(titulo_val, preco_val)
-        if bloq_trava:
-            print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
-            return False
-    except Exception as erro_trava:
-        print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
-
-    if not imagem:
+def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
+    if imagem:
+        mid = enviar_telegram_api(
+            token,
+            "sendPhoto",
+            {
+                "chat_id": chat_id,
+                "photo": imagem,
+                "caption": texto,
+                "parse_mode": "HTML",
+            },
+        )
+        if mid:
+            return mid
         print(
-            "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
+            "[AVISO] Falha ao enviar foto por URL; tentando upload da imagem.",
             file=sys.stderr,
         )
-        return False
+        baixada = baixar_imagem(imagem)
+        if baixada:
+            conteudo, nome = baixada
+            mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
+            if mid:
+                return mid
 
-    enviado = enviar_telegram_api(
-        token,
-        "sendPhoto",
-        {
-            "chat_id": chat_id,
-            "photo": imagem,
-            "caption": texto,
-            "parse_mode": "HTML",
-        },
-    )
-    if enviado:
-        return True
-
-    print(
-        "[AVISO] Falha ao enviar foto por URL; tentando upload da imagem.",
-        file=sys.stderr,
-    )
-    baixada = baixar_imagem(imagem)
-    if baixada:
-        conteudo, nome = baixada
-        if enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
-            return True
+    if permitir_texto:
+        return enviar_telegram_api(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": texto[:4000],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": False,
+            },
+        )
 
     print(
-        "[AVISO] Falha ao enviar foto; oferta descartada (sem fallback de texto).",
+        "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
         file=sys.stderr,
     )
-    return False
+    return 0
 
 
 def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
@@ -3218,31 +3293,17 @@ def _kabum_apagar_mensagem(token, chat_id, message_id):
 
 
 def _kabum_enviar_mensagem(token, chat_id, texto, imagem=None):
-    if imagem:
-        try:
-            resposta = TELEGRAM_SESSION.post(
-                TELEGRAM_API_URL.format(token=token, metodo="sendPhoto"),
-                json={"chat_id": str(chat_id), "photo": imagem, "caption": texto[:1024], "parse_mode": "HTML"},
-                timeout=TIMEOUT,
-            )
-            dados = resposta.json()
-            if resposta.status_code == 200 and isinstance(dados, dict) and dados.get("ok"):
-                return int(((dados.get("result") or {}).get("message_id")) or 0)
-        except Exception:
-            pass
-    try:
-        resposta = TELEGRAM_SESSION.post(
-            TELEGRAM_API_URL.format(token=token, metodo="sendMessage"),
-            json={"chat_id": str(chat_id), "text": texto[:4000], "parse_mode": "HTML",
-                  "disable_web_page_preview": False},
-            timeout=TIMEOUT,
+    return int(
+        enviar_oferta_blindada(
+            token,
+            chat_id,
+            texto,
+            imagem,
+            origem="KaBuM!",
+            permitir_texto=True,
         )
-        dados = resposta.json()
-        if resposta.status_code == 200 and isinstance(dados, dict) and dados.get("ok"):
-            return int(((dados.get("result") or {}).get("message_id")) or 0)
-    except Exception:
-        pass
-    return 0
+        or 0
+    )
 
 
 async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS, timeout=KABUM_TIMEOUT):
