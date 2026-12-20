@@ -1,4 +1,5 @@
 {
+  "bot_version": "v9.3",
   "preco_maximo": 4000,
   "preco_minimo": 1,
   "desconto_minimo_percentual": 0,
@@ -143,5 +144,73 @@
     "MLB1002",
     "MLB1055",
     "MLB5726"
-  ]
+  ],
+  "ml_categorias_cobertura": [
+    {
+      "id": "MLB1000",
+      "nome": "Eletrônicos"
+    },
+    {
+      "id": "MLB1648",
+      "nome": "Informática/Hardware"
+    },
+    {
+      "id": "MLB1051",
+      "nome": "Celulares"
+    },
+    {
+      "id": "MLB5726",
+      "nome": "Eletrodomésticos"
+    },
+    {
+      "id": "MLB1574",
+      "nome": "Casa/Decoração"
+    },
+    {
+      "id": "MLB1367",
+      "nome": "Ferramentas/Construção"
+    },
+    {
+      "id": "MLB1144",
+      "nome": "Games"
+    },
+    {
+      "id": "MLB1276",
+      "nome": "Esportes"
+    }
+  ],
+  "ml_ofertas_filtro": "10-100",
+  "ml_offset_max": 1000,
+  "kabum_categorias_cobertura": [
+    {
+      "nome": "Hardware",
+      "slug": "hardware"
+    },
+    {
+      "nome": "Periféricos",
+      "slug": "perifericos"
+    },
+    {
+      "nome": "Monitores",
+      "slug": "computadores/monitores"
+    },
+    {
+      "nome": "Gamer",
+      "slug": "espaco-gamer"
+    },
+    {
+      "nome": "Smart Home",
+      "slug": "smart-home"
+    },
+    {
+      "nome": "Open Box",
+      "slug": "hardware",
+      "open_box": true,
+      "facet_filters": "eyJoYXNfb3Blbl9ib3giOlsidHJ1ZSJdfQ%3D%3D"
+    }
+  ],
+  "kabum_categorias_por_ciclo": 2,
+  "kabum_page_size": 20,
+  "kabum_pagina_max": 6,
+  "queda_original_price_ratio_min": 1.15
 }
