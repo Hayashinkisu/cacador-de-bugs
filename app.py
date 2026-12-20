@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.0"
+BOT_VERSION = "v9.1"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -465,7 +465,7 @@ def _categoria_para_so_bug(texto):
     return None
 
 
-def _check_trava_so_bug(titulo, preco):
+def _check_trava_so_bug(titulo, preco, chat_id=None):
     """Verifica travas absolutas do modo Só Bug.
     Retorna (bloqueado, motivo) - se bloqueado, motivo é o tipo do bloqueio.
     Se não bloqueado, retorna (False, None).
@@ -475,6 +475,13 @@ def _check_trava_so_bug(titulo, preco):
     - Desconto real comprovado >= 65% sobre preço original válido => libera
     - Nunca liberar Ar Condicionado acima de R$ 650 nem Placa-Mãe acima de R$ 220
     """
+    try:
+        if _filtro_em_override(titulo, chat_id=chat_id):
+            return False, None
+        if _texto_tem_regra_dinamica(titulo, chat_id=chat_id):
+            return False, None
+    except Exception:
+        pass
     if preco is None:
         return True, "sem_preco"
 
@@ -526,7 +533,7 @@ def _aplicar_trava_so_bug_antes_enviar(texto, preco, chat_id=None):
     """Função utilitária para aplicar travas Só Bug antes de enviar oferta.
     Retorna True se a oferta deve ser bloqueada, False se pode enviar.
     """
-    bloqueado, motivo = _check_trava_so_bug(texto, preco)
+    bloqueado, motivo = _check_trava_so_bug(texto, preco, chat_id=chat_id)
     if bloqueado:
         log.info("TRAVA Só Bug bloqueada: %s - %s", motivo, texto[:80] if texto else "")
     return bloqueado
@@ -887,6 +894,48 @@ def _contem_termo(texto, termos):
     return False
 
 
+_TRAVAS_SISTEMA_PADRAO = [
+    {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
+    {"termo": "Liquidificador", "modo": "ate", "valor": 100.0},
+    {"termo": "Parfum", "modo": "ate", "valor": 100.0},
+    {"termo": "perfume", "modo": "ate", "valor": 100.0},
+    {"termo": "Relógio", "modo": "ate", "valor": 100.0},
+    {"termo": "Fone de Ouvido", "modo": "ate", "valor": 40.0},
+    {"termo": "Jogos de pc", "modo": "bug"},
+    {"termo": "Microfone", "modo": "bug"},
+    {"termo": "Nintendo Switch", "modo": "bug"},
+    {"termo": "Ar Condicionado", "modo": "bug"},
+    {"termo": "Gabinete", "modo": "bug"},
+    {"termo": "Frigobar", "modo": "bug"},
+    {"termo": "iPhone", "modo": "bug"},
+    {"termo": "Fechadura Digital", "modo": "bug"},
+    {"termo": "Cafeteira", "modo": "bug"},
+    {"termo": "Livro", "modo": "bug"},
+    {"termo": "Brinquedo", "modo": "bug"},
+    {"termo": "Comida/Limpeza", "modo": "bug"},
+    {"termo": "Ventoinha", "modo": "bug"},
+    {"termo": "Ventilador", "modo": "bug"},
+    {"termo": "Headset", "modo": "bug"},
+    {"termo": "Teclado", "modo": "bug"},
+    {"termo": "Pneu", "modo": "bug"},
+    {"termo": "Processador", "modo": "bug"},
+    {"termo": "Monitor", "modo": "bug"},
+    {"termo": "Peças Auto", "modo": "bug"},
+    {"termo": "Jogos / Mídia Física", "modo": "bug"},
+    {"termo": "Placa-Mãe", "modo": "bug"},
+    {"termo": "Acessório / Peça", "modo": "bug"},
+]
+
+
+def _travas_padrao_por_termo():
+    return {_normalizar_para_termos(d.get("termo")): d for d in _TRAVAS_SISTEMA_PADRAO}
+
+
+def _e_termo_trava_padrao(termo):
+    tn = _normalizar_para_termos(termo)
+    return bool(tn) and tn in _travas_padrao_por_termo()
+
+
 FILTROS_DINAMICOS_PATH = BASE_DIR / "filtros_dinamicos.json"
 FILTROS_LOCK = threading.RLock()
 _BACKUP_AUTOMATICO_ATIVO = threading.Event()
@@ -901,6 +950,7 @@ def _filtros_escopo_vazios():
         "desativados_temporarios": {},
         "liberados_override": [],
         "alertas_monitorados": [],
+        "travas_so_bug": [],
     }
 
 
@@ -1010,6 +1060,7 @@ def _normalizar_filtros_escopo(dados):
     base["bloqueados_acima"] = _normalizar_lista_limites(dados.get("bloqueados_acima"))
     base["desativados_temporarios"] = _normalizar_desativados(dados.get("desativados_temporarios"))
     base["liberados_override"] = _normalizar_lista_termos(dados.get("liberados_override"))
+    base["travas_so_bug"] = _normalizar_lista_termos(dados.get("travas_so_bug"))
     alertas = dados.get("alertas_monitorados")
     if isinstance(alertas, list):
         base["alertas_monitorados"] = [dict(a) for a in alertas if isinstance(a, dict)]
@@ -1110,9 +1161,26 @@ FILTROS_DINAMICOS = _carregar_filtros_dinamicos()
 
 CATEGORIAS_LIBERAVEIS_TERMOS = {
     "perfume": [
-        "perfume", "perfumes", "cosmetico", "cosmeticos", "perfumaria", "maquiagem",
+        "perfume", "perfumes", "parfum", "parfuns", "cosmetico", "cosmeticos", "perfumaria", "maquiagem",
         "batom", "creme", "shampoo", "condicionador", "sabonete", "desodorante",
-        "hidratante", "esmalte", "beleza", "colonia", "colonia",
+        "hidratante", "esmalte", "beleza", "colonia",
+    ],
+    "micro ondas": [
+        "micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas",
+    ],
+    "liquidificador": ["liquidificador", "liquidificadores", "mixer", "blender"],
+    "relogio": ["relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"],
+    "fone": ["fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones"],
+    "microfone": ["microfone", "microfones"],
+    "nintendo switch": ["nintendo switch", "nintendo", "switch"],
+    "ar condicionado": ["ar condicionado", "ar-condicionado", "split", "inverter", "btus", "maxcomfort"],
+    "gabinete": ["gabinete", "gabinetes", "gabinete gamer"],
+    "frigobar": ["frigobar", "frigobares", "minibar", "mini bar"],
+    "iphone": ["iphone", "iphones", "apple"],
+    "fechadura digital": ["fechadura digital", "fechadura", "fechaduras"],
+    "acessorio_peca": [
+        "acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo",
+        "adaptador", "fonte", "carregador",
     ],
     "roupa": [
         "roupa", "roupas", "camiseta", "camisa", "calca", "vestido", "blusa", "blusinha",
@@ -1199,6 +1267,23 @@ _ALIASES_CATEGORIAS_OVERRIDE = {
     "pneu": "pneu", "pneus": "pneu",
     "pecas automotivas": "pecas_automotivas", "peca automotiva": "pecas_automotivas",
     "automotivo": "pecas_automotivas", "pecas": "pecas_automotivas",
+    "pecas auto": "pecas_automotivas", "peca auto": "pecas_automotivas",
+    "micro ondas": "micro ondas", "microondas": "micro ondas",
+    "liquidificador": "liquidificador", "liquidificadores": "liquidificador",
+    "parfum": "perfume", "parfuns": "perfume",
+    "relogio": "relogio", "relogios": "relogio",
+    "fone": "fone", "fones": "fone", "fone de ouvido": "fone",
+    "jogos": "jogos", "jogo": "jogos", "jogos de pc": "jogos", "jogos pc": "jogos",
+    "jogos midia fisica": "jogos", "midia fisica": "jogos",
+    "microfone": "microfone", "microfones": "microfone",
+    "nintendo switch": "nintendo switch", "nintendo": "nintendo switch",
+    "ar condicionado": "ar condicionado", "split": "ar condicionado",
+    "gabinete": "gabinete", "gabinetes": "gabinete",
+    "frigobar": "frigobar", "frigobares": "frigobar",
+    "iphone": "iphone", "iphones": "iphone",
+    "fechadura digital": "fechadura digital", "fechadura": "fechadura digital",
+    "comida limpeza": "comida_lixo_limpeza",
+    "acessorio peca": "acessorio_peca", "acessorios pecas": "acessorio_peca",
 }
 
 CATEGORIAS_FIXAS_PAINEL = [
@@ -1269,6 +1354,7 @@ def _ler_escopo_filtros(chat_id=None):
             "desativados_temporarios": dict(escopo.get("desativados_temporarios") or {}),
             "liberados_override": list(escopo.get("liberados_override") or []),
             "alertas_monitorados": [dict(x) for x in (escopo.get("alertas_monitorados") or []) if isinstance(x, dict)],
+            "travas_so_bug": list(escopo.get("travas_so_bug") or []),
         }
 
 
@@ -1361,6 +1447,7 @@ _TERMOS_JOGO_PLATAFORMAS_DYN = [
     "nintendo switch", "game pass", "eshop", "dlc", "gift card",
     "helldivers", "ea fc", "fifa", "gta", "resident evil",
 ]
+CATEGORIAS_LIBERAVEIS_TERMOS["jogos"] = list(_TERMOS_JOGO_PLATAFORMAS_DYN) + ["jogos de pc", "jogos pc"]
 
 
 def _termo_dyn_e_jogo(termo):
@@ -1387,6 +1474,23 @@ def _termo_dyn_combina(termo, texto):
         except Exception:
             pass
         return True
+    return False
+
+
+def _texto_tem_regra_dinamica(texto, chat_id=None):
+    if not texto:
+        return False
+    escopo = _ler_escopo_filtros(chat_id)
+    termos = list(escopo.get("bloqueados_total") or [])
+    for entrada in list(escopo.get("bloqueados_ate") or []) + list(escopo.get("bloqueados_acima") or []):
+        if isinstance(entrada, dict) and entrada.get("termo"):
+            termos.append(entrada.get("termo"))
+    for termo in termos:
+        try:
+            if _termo_dyn_combina(termo, texto):
+                return True
+        except Exception:
+            continue
     return False
 
 
@@ -1466,6 +1570,11 @@ def _remover_termo_dos_filtros(termo, chat_id=None):
         if len(nova_override) != len(overrides):
             escopo["liberados_override"] = nova_override
             removeu = True
+        so_bug = escopo.get("travas_so_bug") or []
+        nova_so_bug = [t for t in so_bug if not mesmo(t)]
+        if len(nova_so_bug) != len(so_bug):
+            escopo["travas_so_bug"] = nova_so_bug
+            removeu = True
     return removeu
 
 
@@ -1528,6 +1637,8 @@ def _limpar_filtros_escopo(chat_id=None):
         escopo["bloqueados_acima"] = []
         escopo["desativados_temporarios"] = {}
         escopo["liberados_override"] = []
+        escopo["travas_so_bug"] = []
+        _sincronizar_travas_padrao_escopo(escopo)
     salvar_filtros_dinamicos()
     return True
 
@@ -1548,6 +1659,28 @@ def _adicionar_liberacao_override(termo, chat_id=None, remover_bloqueios=True):
         if not any(_normalizar_para_termos(t) == _normalizar_para_termos(termo) for t in override):
             override.append(termo)
         escopo["liberados_override"] = override
+    salvar_filtros_dinamicos()
+    return True
+
+
+def _definir_trava_so_bug(termo, chat_id=None):
+    termo = str(termo or "").strip()
+    if not termo or _obter_escopo_filtros(chat_id) is None:
+        return False
+    _remover_termo_dos_filtros(termo, chat_id=chat_id)
+    with FILTROS_LOCK:
+        escopo = _obter_escopo_filtros_locked(chat_id)
+        if escopo is None:
+            return False
+        alvo = _normalizar_para_termos(termo)
+        override = escopo.get("liberados_override") or []
+        escopo["liberados_override"] = [
+            t for t in override if _normalizar_para_termos(t) != alvo
+        ]
+        so_bug = escopo.get("travas_so_bug") or []
+        if not any(_normalizar_para_termos(t) == alvo for t in so_bug):
+            so_bug.append(termo)
+        escopo["travas_so_bug"] = so_bug
     salvar_filtros_dinamicos()
     return True
 
@@ -2799,7 +2932,7 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     if "headset" in t_norm:
         preco_h = extrair_preco(t)
         if preco_h is not None and preco_h > 30.0:
-            if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id):
+            if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id) and not _texto_tem_regra_dinamica(t, chat_id=chat_id):
                 return False, preco_h, "headset_bloqueado_alto", None
     # 2. Livros, Aquabook, Activities: bloqueia se nao for notebook e preco > 1.99
     if not eh_notebook_vip(texto) and not contem_palavra_chave_notebook(texto):
@@ -2809,7 +2942,7 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         if any(pal in lower for pal in keywords):
             preco_l = extrair_preco(t)
             if preco_l is not None and preco_l > 1.99:
-                if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id):
+                if not tem_sinal_bug_explicito(t) and not _filtro_em_override(t, chat_id=chat_id) and not _texto_tem_regra_dinamica(t, chat_id=chat_id):
                     return False, preco_l, "livro_bloqueado_alto", None
     # ------------------------------------------------
     preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(t)
@@ -2865,7 +2998,9 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     if bloqueado_din:
         return False, preco, motivo_din or "bloqueado_dinamico", None
 
-    categoria_bloqueada = categoria_produto_bloqueado(nome_limpo) or categoria_produto_bloqueado(t)
+    categoria_bloqueada = None
+    if not _texto_tem_regra_dinamica(nome_limpo or t, chat_id=chat_id) and not _texto_tem_regra_dinamica(t, chat_id=chat_id):
+        categoria_bloqueada = categoria_produto_bloqueado(nome_limpo) or categoria_produto_bloqueado(t)
     if categoria_bloqueada:
         categoria, limite = categoria_bloqueada
         if categoria == "processador_usado":
@@ -2908,7 +3043,10 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         return False, preco, "sem_preco", None
 
     # Superfluos baratos (respeita liberacao na aba Travas & Bloqueios)
-    if eh_superfluo(nome_limpo) and not _filtro_em_override("superfluo", chat_id=chat_id):
+    if eh_superfluo(nome_limpo) and not (
+        _filtro_em_override("superfluo", chat_id=chat_id)
+        or _filtro_em_override("acessorio / peca", chat_id=chat_id)
+    ):
         return False, preco, "superfluo", None
 
     # Acessorios/pecas (respeita liberacao na aba Travas & Bloqueios)
@@ -4041,7 +4179,7 @@ def _enviar_telegram_locked(
     # v8.9: PRIORIDADE ABSOLUTA - TRAVA & BLOQUEIOS
     # Verifica travas antes de enviar qualquer oferta (modo Só Bug)
     if not eh_teste_manual:
-        bloqueado, motivo = _check_trava_so_bug(titulo_eff, preco_num)
+        bloqueado, motivo = _check_trava_so_bug(titulo_eff, preco_num, chat_id=chat_id)
         if bloqueado:
             log.info("TRAVA Só Bot bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
             return False
@@ -8655,7 +8793,8 @@ def _backup_filtros_fixado():
                 },
                 timeout=15,
             )
-            return True
+            if res:
+                return True
         if not res:
             anterior = _BACKUP_MSG_ID
             res = _bot_api(
@@ -8712,6 +8851,146 @@ def _filtros_precisam_restaurar():
         return True
 
 
+def _unir_lista_termos(base_lista, remota_lista):
+    saida = []
+    vistos = set()
+    for termo in list(base_lista or []) + list(remota_lista or []):
+        tn = _normalizar_para_termos(termo)
+        if not tn or tn in vistos:
+            continue
+        vistos.add(tn)
+        saida.append(str(termo))
+    return saida
+
+
+def _unir_lista_limites(base_lista, remota_lista):
+    saida = [dict(x) for x in (base_lista or []) if isinstance(x, dict)]
+    vistos = {_normalizar_para_termos(x.get("termo")) for x in saida}
+    for entrada in remota_lista or []:
+        if not isinstance(entrada, dict):
+            continue
+        tn = _normalizar_para_termos(entrada.get("termo"))
+        if not tn or tn in vistos:
+            continue
+        vistos.add(tn)
+        saida.append(dict(entrada))
+    return saida
+
+
+def _chave_alerta_uniao(alerta):
+    aid = str(alerta.get("id") or "").strip()
+    if aid:
+        return "id:" + aid
+    return "termo:" + _normalizar_para_termos(alerta.get("termo"))
+
+
+def _unir_escopo_filtros(base, remota):
+    base = _normalizar_filtros_escopo(base)
+    remota = _normalizar_filtros_escopo(remota)
+    desativados = dict(remota.get("desativados_temporarios") or {})
+    desativados.update(base.get("desativados_temporarios") or {})
+    alertas = []
+    vistos = set()
+    for alerta in list(base.get("alertas_monitorados") or []) + list(remota.get("alertas_monitorados") or []):
+        chave = _chave_alerta_uniao(alerta)
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        alertas.append(dict(alerta))
+    return {
+        "bloqueados_total": _unir_lista_termos(base.get("bloqueados_total"), remota.get("bloqueados_total")),
+        "bloqueados_ate": _unir_lista_limites(base.get("bloqueados_ate"), remota.get("bloqueados_ate")),
+        "bloqueados_acima": _unir_lista_limites(base.get("bloqueados_acima"), remota.get("bloqueados_acima")),
+        "desativados_temporarios": desativados,
+        "liberados_override": _unir_lista_termos(base.get("liberados_override"), remota.get("liberados_override")),
+        "alertas_monitorados": alertas,
+        "travas_so_bug": _unir_lista_termos(base.get("travas_so_bug"), remota.get("travas_so_bug")),
+    }
+
+
+def _unir_filtros_dinamicos(base, remota):
+    base_n = _normalizar_filtros_dinamicos(base)
+    remota_n = _normalizar_filtros_dinamicos(remota)
+    saida = _unir_escopo_filtros(base_n, remota_n)
+    saida["grupos_ativos"] = _unir_lista_termos(base_n.get("grupos_ativos"), remota_n.get("grupos_ativos"))
+    grupos = {}
+    base_grupos = base_n.get("grupos") or {}
+    remotos_grupos = remota_n.get("grupos") or {}
+    for cid in list(base_grupos.keys()) + list(remotos_grupos.keys()):
+        if cid in grupos:
+            continue
+        if cid in base_grupos and cid in remotos_grupos:
+            grupos[cid] = _unir_escopo_filtros(base_grupos[cid], remotos_grupos[cid])
+        else:
+            grupos[cid] = json.loads(json.dumps(base_grupos.get(cid) or remotos_grupos.get(cid) or _filtros_escopo_vazios()))
+    saida["grupos"] = grupos
+    return saida
+
+
+def _sincronizar_travas_padrao_escopo(escopo):
+    if not isinstance(escopo, dict):
+        return False
+    escopo.setdefault("bloqueados_total", [])
+    escopo.setdefault("bloqueados_ate", [])
+    escopo.setdefault("bloqueados_acima", [])
+    escopo.setdefault("desativados_temporarios", {})
+    escopo.setdefault("liberados_override", [])
+    escopo.setdefault("alertas_monitorados", [])
+    escopo.setdefault("travas_so_bug", [])
+    liberados = {_normalizar_para_termos(t) for t in (escopo.get("liberados_override") or [])}
+    dyn = {_normalizar_para_termos(t) for t in (escopo.get("bloqueados_total") or [])}
+    for chave in ("bloqueados_ate", "bloqueados_acima"):
+        for entrada in escopo.get(chave) or []:
+            if isinstance(entrada, dict):
+                dyn.add(_normalizar_para_termos(entrada.get("termo")))
+    so_bug = [str(x) for x in (escopo.get("travas_so_bug") or []) if str(x or "").strip()]
+    so_bug_norm = {_normalizar_para_termos(x) for x in so_bug}
+    alterou = False
+    for padrao in _TRAVAS_SISTEMA_PADRAO:
+        termo = str(padrao.get("termo") or "").strip()
+        tn = _normalizar_para_termos(termo)
+        if not tn or tn in liberados or tn in dyn or tn in so_bug_norm:
+            continue
+        if padrao.get("modo") == "ate":
+            escopo.setdefault("bloqueados_ate", []).append({
+                "termo": termo,
+                "valor": float(padrao.get("valor") or 0),
+                "ativo": True,
+            })
+            dyn.add(tn)
+            alterou = True
+        elif padrao.get("modo") == "bug":
+            so_bug.append(termo)
+            so_bug_norm.add(tn)
+            alterou = True
+    escopo["travas_so_bug"] = so_bug
+    return alterou
+
+
+def _sincronizar_filtros_ao_iniciar():
+    token = _token_bot_telegram()
+    chat_id = _backup_chat_id()
+    if token and chat_id:
+        try:
+            _restaurar_filtros_do_backup()
+        except Exception as e:
+            log.warning("Falha ao mesclar backup fixado de filtros: %s", e)
+    alterou = False
+    try:
+        with FILTROS_LOCK:
+            alterou = _sincronizar_travas_padrao_escopo(FILTROS_DINAMICOS)
+        _gravar_filtros_dinamicos_arquivo()
+    except Exception as e:
+        log.warning("Falha ao sincronizar travas padrao: %s", e)
+    if token and chat_id:
+        try:
+            _backup_filtros_fixado()
+        except Exception as e:
+            log.warning("Falha ao atualizar backup fixado: %s", e)
+    log.info("Travas padrao sincronizadas (%d itens; alterou=%s).", len(_TRAVAS_SISTEMA_PADRAO), alterou)
+    return alterou
+
+
 def _restaurar_filtros_do_backup():
     global _BACKUP_MSG_ID
     token = _token_bot_telegram()
@@ -8728,19 +9007,23 @@ def _restaurar_filtros_do_backup():
     chaves_validas = {
         "bloqueados_total", "bloqueados_ate", "bloqueados_acima",
         "desativados_temporarios", "liberados_override", "alertas_monitorados",
+        "travas_so_bug",
         "grupos_ativos", "grupos", "grupos_config", "configuracoes_grupos", "filtros_grupos",
     }
     if not isinstance(dados, dict) or not (set(dados.keys()) & chaves_validas):
         return False
     with FILTROS_LOCK:
+        atual = _normalizar_filtros_dinamicos(FILTROS_DINAMICOS)
+        remoto = _normalizar_filtros_dinamicos(dados)
+        unido = _unir_filtros_dinamicos(atual, remoto)
         FILTROS_DINAMICOS.clear()
-        FILTROS_DINAMICOS.update(_normalizar_filtros_dinamicos(dados))
+        FILTROS_DINAMICOS.update(unido)
     try:
         _gravar_filtros_dinamicos_arquivo()
     except Exception as e:
         log.warning("Falha ao gravar filtros restaurados: %s", e)
     _BACKUP_MSG_ID = int(pinned.get("message_id") or 0) or None
-    log.info("Filtros dinamicos restaurados do backup fixado no Telegram.")
+    log.info("Filtros dinamicos mesclados (uniao) com o backup fixado no Telegram.")
     return True
 
 
@@ -9827,26 +10110,24 @@ def _montar_itens_alertas_painel(chat_id=None):
     return alertas
 
 
-_TRAVAS_SISTEMA_PADRAO = [
-    "cafeteira", "livro", "brinquedo", "comida/limpeza",
-    "ventoinha", "ventilador", "headset", "teclado",
-    "pneu", "processador", "placa-mãe", "monitor", "peças auto",
-    "jogos / mídia física", "acessório / peça", "supérfluo",
-]
-
-
 def _montar_itens_travas_e_bloqueios(chat_id=None):
     escopo = _escopo_chat_id(chat_id)
     filtros = _montar_itens_filtros_painel(escopo)
     alertas_bug = [a for a in _montar_itens_alertas_painel(escopo) if a.get("apenas_bug")]
     dados = _ler_escopo_filtros(escopo)
-    liberados = {normalizar(t) for t in (dados.get("liberados_override") or [])}
-    termos_dyn = {normalizar(f.get("termo")) for f in filtros}
+    mapa_padrao = _travas_padrao_por_termo()
+    liberados = {_normalizar_para_termos(t) for t in (dados.get("liberados_override") or [])}
+    termos_dyn = {_normalizar_para_termos(f.get("termo")) for f in filtros}
     itens = []
+    vistos = set()
     for f in filtros:
         if f.get("modo") == "liberar":
             continue
         termo = f.get("termo") or ""
+        tn = _normalizar_para_termos(termo)
+        if not tn or tn in vistos:
+            continue
+        vistos.add(tn)
         if f.get("modo") == "ate" and f.get("valor") is not None:
             icone, regra = "🚫", f"Máx. R$ {_valor_formatado_simples(f.get('valor'))}"
         elif f.get("modo") == "acima" and f.get("valor") is not None:
@@ -9863,6 +10144,10 @@ def _montar_itens_travas_e_bloqueios(chat_id=None):
             "del_cb": f"del_dyn:{f['fid']}",
         })
     for a in alertas_bug:
+        tn = _normalizar_para_termos(a.get("termo"))
+        if tn in liberados or tn in termos_dyn or tn in vistos:
+            continue
+        vistos.add(tn)
         itens.append({
             "origem": "alerta_bug",
             "id": a["aid"],
@@ -9872,19 +10157,42 @@ def _montar_itens_travas_e_bloqueios(chat_id=None):
             "edit_cb": f"edit_alerta:{a['aid']}",
             "del_cb": f"del_alerta:{a['aid']}",
         })
-    for t in _TRAVAS_SISTEMA_PADRAO:
-        tn = normalizar(t)
-        if tn in liberados or tn in termos_dyn:
+    for termo_so_bug in dados.get("travas_so_bug") or []:
+        tn = _normalizar_para_termos(termo_so_bug)
+        if not tn or tn in liberados or tn in termos_dyn or tn in vistos:
             continue
-        termo_exibicao = "Placa-Mãe" if tn == "placa mae" else t.title()
+        vistos.add(tn)
+        padrao = mapa_padrao.get(tn)
+        termo_exibicao = str((padrao or {}).get("termo") or termo_so_bug).strip()
         itens.append({
-            "origem": "sistema",
-            "id": t,
+            "origem": "so_bug",
+            "id": termo_exibicao,
             "termo": termo_exibicao,
             "icone": "🚨",
             "regra": "Só Bug",
-            "edit_cb": f"edit_trava:{t}",
-            "del_cb": f"del_trava:{t}",
+            "edit_cb": f"edit_trava:{termo_exibicao}",
+            "del_cb": f"del_trava:{termo_exibicao}",
+        })
+    for padrao in _TRAVAS_SISTEMA_PADRAO:
+        termo = str(padrao.get("termo") or "").strip()
+        tn = _normalizar_para_termos(termo)
+        if not tn or tn in liberados or tn in termos_dyn or tn in vistos:
+            continue
+        vistos.add(tn)
+        if padrao.get("modo") == "ate":
+            icone = "🚫"
+            regra = f"Máx. R$ {_valor_formatado_simples(padrao.get('valor'))}"
+        else:
+            icone = "🚨"
+            regra = "Só Bug"
+        itens.append({
+            "origem": "sistema",
+            "id": termo,
+            "termo": termo,
+            "icone": icone,
+            "regra": regra,
+            "edit_cb": f"edit_trava:{termo}",
+            "del_cb": f"del_trava:{termo}",
         })
     return itens
 
@@ -10022,7 +10330,10 @@ def _remover_filtro_painel(chat_id, fid):
     escopo = _escopo_chat_id(chat_id)
     removeu = _remover_termo_dos_filtros(item["termo"], chat_id=escopo)
     if removeu:
-        salvar_filtros_dinamicos()
+        if _e_termo_trava_padrao(item["termo"]):
+            _adicionar_liberacao_override(item["termo"], chat_id=escopo, remover_bloqueios=False)
+        else:
+            salvar_filtros_dinamicos()
     return removeu
 
 
@@ -10038,8 +10349,7 @@ def _editar_filtro_painel_por_fid(chat_id, fid, texto):
     escopo = _escopo_chat_id(chat_id)
     termo, modo, valor = _parse_faixa_texto(texto, termo_padrao=item["termo"])
     if normalizar(texto) in ("bug", "so bug", "só bug"):
-        _criar_filtro_por_modo("liberar", item["termo"], None, chat_id=escopo)
-        _adicionar_alerta_monitorado({"chat_id": escopo, "termo": item["termo"], "tipo": "apenas_bug", "apenas_bug": True, "so_bug": True})
+        _definir_trava_so_bug(item["termo"], chat_id=escopo)
         return True, f"🚨 {html.escape(item['termo'])} convertido para Só Bug"
     if re.fullmatch(r"(?:r\$\s*)?\d+(?:[.,]\d{1,2})?", str(texto or "").strip().lower()):
         val_direto = _parse_valor_monitorado(texto)
@@ -10394,9 +10704,14 @@ def processar_resposta_pendente(chat_id, reply_to_id, texto, message):
         bruto_trava = str(texto or "").strip()
         low_trava = normalizar(bruto_trava)
         if low_trava in ("bug", "so bug", "só bug"):
-            _criar_filtro_por_modo("liberar", termo_trava, None, chat_id=escopo)
-            _adicionar_alerta_monitorado({"chat_id": escopo, "termo": termo_trava, "tipo": "apenas_bug", "apenas_bug": True, "so_bug": True})
+            _definir_trava_so_bug(termo_trava, chat_id=escopo)
             _bot_enviar_mensagem(chat_id, f"🚨 <b>{html.escape(termo_trava)}</b> definido como Só Bug.", reply_to_message_id=msg_id)
+        elif low_trava in ("liberar", "liberado", "override"):
+            _criar_filtro_por_modo("liberar", termo_trava, None, chat_id=escopo)
+            _bot_enviar_mensagem(chat_id, f"✅ <b>{html.escape(termo_trava)}</b> liberado.", reply_to_message_id=msg_id)
+        elif low_trava in ("total", "bloquear", "bloqueado"):
+            _criar_filtro_por_modo("total", termo_trava, None, chat_id=escopo)
+            _bot_enviar_mensagem(chat_id, f"⛔ <b>{html.escape(termo_trava)}</b> bloqueado em qualquer preço.", reply_to_message_id=msg_id)
         elif re.fullmatch(r"(?:at[eé]\s*)?(?:r\$\s*)?\d+(?:[.,]\d{1,2})?", low_trava):
             val_num = _parse_valor_monitorado(bruto_trava)
             if val_num is not None:
@@ -10853,11 +11168,10 @@ def motor_comandos_telegram():
     if not token:
         log.warning("Motor de comandos Telegram desativado: TELEGRAM_TOKEN vazio.")
         return
-    if _filtros_precisam_restaurar():
-        try:
-            _restaurar_filtros_do_backup()
-        except Exception as e:
-            log.warning("Falha ao restaurar backup de filtros: %s", e)
+    try:
+        _sincronizar_filtros_ao_iniciar()
+    except Exception as e:
+        log.warning("Falha ao sincronizar filtros no boot: %s", e)
     _BACKUP_AUTOMATICO_ATIVO.set()
     log.info("Motor de comandos Telegram ATIVO (Bot API getUpdates).")
     offset = 0

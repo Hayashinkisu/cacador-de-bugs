@@ -1,4 +1,4 @@
-# [v9.0] Regras Invioláveis do Projeto
+# [v9.1] Regras Invioláveis do Projeto
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.
@@ -76,6 +76,28 @@ As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no web
 ## [v9.0] TRAVA FONE DE OUVIDO
 
 - `Fone`, `Earbuds` e `TWS` respeitam a trava ativa `Fone de Ouvido (Máx. R$ 40,00)` (sinônimos reconhecidos pela trava e limite padrão R$ 40,00 no `app.py` e `monitor.py`).
+
+## [v9.1] TRAVAS PADRÃO RESTAURADAS + MERGE COM BACKUP FIXADO
+
+- `app.py` e `monitor.py` mantêm `_TRAVAS_SISTEMA_PADRAO` / `TRAVAS_SISTEMA_PADRAO` com as 29 travas padrão restauradas.
+- **Máx. R$ (bloqueia acima do limite):** `Micro-ondas` R$ 100,00, `Liquidificador` R$ 100,00, `Parfum` R$ 100,00, `perfume` R$ 100,00, `Relógio` R$ 100,00, `Fone de Ouvido` R$ 40,00.
+- **Só Bug:** `Jogos de pc`, `Microfone`, `Nintendo Switch`, `Ar Condicionado`, `Gabinete`, `Frigobar`, `iPhone`, `Fechadura Digital`, `Cafeteira`, `Livro`, `Brinquedo`, `Comida/Limpeza`, `Ventoinha`, `Ventilador`, `Headset`, `Teclado`, `Pneu`, `Processador`, `Monitor`, `Peças Auto`, `Jogos / Mídia Física`, `Placa-Mãe` e `Acessório / Peça`.
+- Todas aparecem em `🔒 Travas & Bloqueios` no `/comandos`, com `✏️` para editar (valor, `bug`, `total`, `liberar`) e `🗑️` para remover; nenhuma trava ativa pode ficar oculta fora dessa lista.
+- No boot do Render, `_sincronizar_filtros_ao_iniciar()` faz união (merge) entre as travas padrão do código e as travas salvas na mensagem fixada `BACKUP_FILTROS_DINAMICOS` no Telegram: nunca apaga itens existentes, apenas completa os que faltarem, grava `filtros_dinamicos.json` e atualiza a mensagem fixada.
+- Remoções/liberações usam `liberados_override` como tombstone para a trava padrão não voltar no próximo boot; o `monitor.py` lê `filtros_dinamicos.json` (`bloqueados_ate`, `bloqueados_acima`, `bloqueados_total` e `travas_so_bug`) e aplica as travas também no coletor KaBuM.
+
+## DEPLOY [v9.1]
+
+### Atualizações necessárias
+- `BOT_VERSION = "v9.1"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`
+- Subir commit único com mensagem: `v9.1: Restaura a lista completa das 29 travas padrao em app.py e monitor.py, todas visiveis/editaveis/removiveis em Travas & Bloqueios sem filtro oculto, merge uniao no boot entre padrao e mensagem fixada BACKUP_FILTROS_DINAMICOS atualizando o pinned`
+
+### Passos de deploy
+1. Atualizar versão em todos os arquivos
+2. `powershell -ExecutionPolicy Bypass -File .\subir.ps1`
+3. Monitorar até confirmar `status: live` no Render (`srv-dchkk16q1p3s73cssi00`)
+4. Conferir logs reais na dashboard do Render
+5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.1.zip`
 
 ## DEPLOY [v9.0]
 

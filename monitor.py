@@ -17,7 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v9.0"
+BOT_VERSION = "v9.1"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -145,6 +145,43 @@ LIMITE_RAM_DESKTOP = 50.0
 LIMITE_PECA_PC = 50.0
 LIMITE_CONTROLE = 20.0
 LIMITE_PLACA_MAE = 30.0
+LIMITE_MICROONDAS = 100.0
+LIMITE_LIQUIDIFICADOR = 100.0
+LIMITE_PARFUM = 100.0
+TERMOS_MICROONDAS = ("micro-ondas", "microondas", "micro ondas", "forno de microondas")
+TERMOS_LIQUIDIFICADOR = ("liquidificador", "liquidificadores", "mixer", "blender")
+TERMOS_PARFUM = ("parfum", "parfuns", "perfume", "perfumes")
+TRAVAS_SISTEMA_PADRAO = [
+    {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
+    {"termo": "Liquidificador", "modo": "ate", "valor": 100.0},
+    {"termo": "Parfum", "modo": "ate", "valor": 100.0},
+    {"termo": "perfume", "modo": "ate", "valor": 100.0},
+    {"termo": "Relógio", "modo": "ate", "valor": 100.0},
+    {"termo": "Fone de Ouvido", "modo": "ate", "valor": 40.0},
+    {"termo": "Jogos de pc", "modo": "bug"},
+    {"termo": "Microfone", "modo": "bug"},
+    {"termo": "Nintendo Switch", "modo": "bug"},
+    {"termo": "Ar Condicionado", "modo": "bug"},
+    {"termo": "Gabinete", "modo": "bug"},
+    {"termo": "Frigobar", "modo": "bug"},
+    {"termo": "iPhone", "modo": "bug"},
+    {"termo": "Fechadura Digital", "modo": "bug"},
+    {"termo": "Cafeteira", "modo": "bug"},
+    {"termo": "Livro", "modo": "bug"},
+    {"termo": "Brinquedo", "modo": "bug"},
+    {"termo": "Comida/Limpeza", "modo": "bug"},
+    {"termo": "Ventoinha", "modo": "bug"},
+    {"termo": "Ventilador", "modo": "bug"},
+    {"termo": "Headset", "modo": "bug"},
+    {"termo": "Teclado", "modo": "bug"},
+    {"termo": "Pneu", "modo": "bug"},
+    {"termo": "Processador", "modo": "bug"},
+    {"termo": "Monitor", "modo": "bug"},
+    {"termo": "Peças Auto", "modo": "bug"},
+    {"termo": "Jogos / Mídia Física", "modo": "bug"},
+    {"termo": "Placa-Mãe", "modo": "bug"},
+    {"termo": "Acessório / Peça", "modo": "bug"},
+]
 
 PALAVRAS_VAZIAS = {
     "a",
@@ -447,6 +484,12 @@ def classificar_regras(titulo):
         limites.append(650.0)
     if any(termo in normal for termo in TERMOS_BRINQUEDO):
         limites.append(1.50)
+    if any(termo in normal for termo in TERMOS_MICROONDAS):
+        limites.append(LIMITE_MICROONDAS)
+    if any(termo in normal for termo in TERMOS_LIQUIDIFICADOR):
+        limites.append(LIMITE_LIQUIDIFICADOR)
+    if any(termo in normal for termo in TERMOS_PARFUM):
+        limites.append(LIMITE_PARFUM)
 
     return prioridade_notebook, (min(limites) if limites else None)
 
@@ -2772,11 +2815,17 @@ async def coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT):
 
 
 def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
-    saida = saida if saida is not None else {"total": [], "ate": [], "acima": []}
+    saida = saida if saida is not None else {"total": [], "ate": [], "acima": [], "bug": []}
     if objeto is None:
         try:
             caminho = BASE_DIR / "filtros_dinamicos.json"
             if not caminho.exists():
+                for padrao in TRAVAS_SISTEMA_PADRAO:
+                    termo = padrao.get("termo")
+                    if padrao.get("modo") == "ate":
+                        saida["ate"].append({"termo": termo, "valor": padrao.get("valor"), "ativo": True})
+                    else:
+                        saida["bug"].append(termo)
                 return saida
             objeto = json.loads(caminho.read_text(encoding="utf-8"))
         except Exception:
@@ -2789,6 +2838,8 @@ def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
                 saida["ate"].extend(valor)
             elif chave == "bloqueados_acima" and isinstance(valor, list):
                 saida["acima"].extend(valor)
+            elif chave == "travas_so_bug" and isinstance(valor, list):
+                saida["bug"].extend(valor)
             else:
                 _kabum_listas_filtros_dinamicos(valor, saida)
     elif isinstance(objeto, list):
@@ -2833,6 +2884,15 @@ def _kabum_passa_travas(item):
         limite = _kabum_float(entrada.get("valor"))
         if limite is None or preco > limite + 1e-9:
             return False, "bloqueado_ate_atingir_valor"
+    for termo in filtros.get("bug") or []:
+        if not _kabum_termo_combina(termo, texto_norm):
+            continue
+        original = para_numero(item.get("original_price"))
+        desconto = para_numero(item.get("discount"))
+        if desconto is None and original is not None and original > preco > 0:
+            desconto = (original - preco) / original * 100.0
+        if desconto is None or desconto < 65.0:
+            return False, "bloqueado_trava_so_bug"
     return True, None
 
 
