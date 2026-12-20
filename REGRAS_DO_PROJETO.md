@@ -1,4 +1,4 @@
-# [v9.1] Regras Invioláveis do Projeto
+# [v9.2] Regras Invioláveis do Projeto
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.
@@ -85,6 +85,26 @@ As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no web
 - Todas aparecem em `🔒 Travas & Bloqueios` no `/comandos`, com `✏️` para editar (valor, `bug`, `total`, `liberar`) e `🗑️` para remover; nenhuma trava ativa pode ficar oculta fora dessa lista.
 - No boot do Render, `_sincronizar_filtros_ao_iniciar()` faz união (merge) entre as travas padrão do código e as travas salvas na mensagem fixada `BACKUP_FILTROS_DINAMICOS` no Telegram: nunca apaga itens existentes, apenas completa os que faltarem, grava `filtros_dinamicos.json` e atualiza a mensagem fixada.
 - Remoções/liberações usam `liberados_override` como tombstone para a trava padrão não voltar no próximo boot; o `monitor.py` lê `filtros_dinamicos.json` (`bloqueados_ate`, `bloqueados_acima`, `bloqueados_total` e `travas_so_bug`) e aplica as travas também no coletor KaBuM.
+
+## [v9.2] SEM PERCENTUAL MÍNIMO FIXO PARA OFERTAS GERAIS LIVRES
+
+- `config.json`, `app.py` e `monitor.py` usam `"desconto_minimo_percentual": 0`, `"preco_original_minimo": 0` e `"preco_minimo_seguranca": 10`.
+- Ofertas ou quedas de preço de produtos que **não** caem em nenhuma trava de `🔒 Travas & Bloqueios` são enviadas imediatamente, sem exigir desconto percentual ou preço original mínimos.
+- As 29 travas de `🔒 Travas & Bloqueios`, seus modos (`Bloqueio Total`, `Máx. R$ X`, `Só Bug`) e a sincronização de `BACKUP_FILTROS_DINAMICOS` permanecem inalterados.
+- Continua valendo a deduplicação: oferta repetida no mesmo dia pelo mesmo preço ou mais caro não é reenviada.
+
+## DEPLOY [v9.2]
+
+### Atualizações necessárias
+- `BOT_VERSION = "v9.2"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`
+- Subir commit único com mensagem: `v9.2: Remove percentual minimo fixo das ofertas gerais livres (desconto_minimo_percentual=0, preco_original_minimo=0, preco_minimo_seguranca=10 em config.json, app.py e monitor.py), mantendo intactas as 29 travas e a sincronizacao BACKUP_FILTROS_DINAMICOS`
+
+### Passos de deploy
+1. Atualizar versão em todos os arquivos
+2. `powershell -ExecutionPolicy Bypass -File .\subir.ps1`
+3. Monitorar até confirmar `status: live` no Render (`srv-dchkk16q1p3s73cssi00`)
+4. Conferir logs reais na dashboard do Render
+5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.2.zip`
 
 ## DEPLOY [v9.1]
 

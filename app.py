@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.1"
+BOT_VERSION = "v9.2"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -780,6 +780,9 @@ def carregar_config():
     padrao = {
         "preco_maximo": 4000,
         "preco_minimo": 1,
+        "desconto_minimo_percentual": 0,
+        "preco_original_minimo": 0,
+        "preco_minimo_seguranca": 10,
         "preco_maximo_loq": 4300,
         "bug_extremo_preco_min": 1,
         "bug_extremo_preco_max": 150,
@@ -1491,6 +1494,26 @@ def _texto_tem_regra_dinamica(texto, chat_id=None):
                 return True
         except Exception:
             continue
+    return False
+
+
+def _texto_casa_trava_configurada(texto, chat_id=None):
+    if not texto:
+        return False
+    escopo = _ler_escopo_filtros(chat_id)
+    for termo in escopo.get("bloqueados_total") or []:
+        if _termo_dyn_combina(termo, texto):
+            return True
+    for chave in ("bloqueados_ate", "bloqueados_acima"):
+        for entrada in escopo.get(chave) or []:
+            if not isinstance(entrada, dict) or entrada.get("ativo") is False:
+                continue
+            termo = entrada.get("termo") or ""
+            if termo and _termo_dyn_combina(termo, texto):
+                return True
+    for termo in escopo.get("travas_so_bug") or []:
+        if _termo_dyn_combina(termo, texto):
+            return True
     return False
 
 
@@ -2914,6 +2937,40 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
     return _desconto_real_bug_percentual(texto_original, preco, preco_antigo=preco_antigo) >= 80.0
 
 
+def _promocao_geral_livre_ok(preco, preco_antigo):
+    if preco is None:
+        return False, "sem_preco"
+    desconto_min = float(CONFIG.get("desconto_minimo_percentual", 0) or 0)
+    original_min = float(CONFIG.get("preco_original_minimo", 0) or 0)
+    try:
+        atual = float(preco)
+        original = float(preco_antigo) if preco_antigo is not None else 0.0
+    except (TypeError, ValueError):
+        if desconto_min > 0 or original_min > 0:
+            return False, "promocao_geral_sem_preco_original"
+        return True, "promocao_geral"
+    if atual < 0:
+        return False, "sem_preco"
+    if original_min > 0 and (original <= 0 or original < original_min):
+        return False, "promocao_geral_original_abaixo_minimo"
+    if desconto_min > 0:
+        if original <= atual:
+            return False, "promocao_geral_sem_desconto"
+        desconto_pct = (original - atual) / original * 100.0
+        if desconto_pct + 1e-9 < desconto_min:
+            return False, "promocao_geral_desconto_abaixo_minimo"
+    return True, "promocao_geral"
+
+
+def _resultado_promocao_geral_livre(nome_limpo, texto, preco, preco_antigo, chat_id=None):
+    if _texto_casa_trava_configurada(nome_limpo, chat_id=chat_id) or _texto_casa_trava_configurada(texto, chat_id=chat_id):
+        return True, preco, "promocao_geral", None
+    ok_geral, motivo_geral = _promocao_geral_livre_ok(preco, preco_antigo)
+    if ok_geral:
+        return True, preco, "promocao_geral", None
+    return False, preco, motivo_geral, None
+
+
 def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     """Avaliacao unica usada pelo Telegram e pelo Mercado Livre.
 
@@ -3039,7 +3096,7 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         if eh_superfluo(nome_limpo) or eh_acessorio_ou_peca(nome_limpo) or eh_acessorio_barato(nome_limpo):
             return False, preco, "acessorio_ou_peca", None
         if preco is not None and preco >= 0:
-            return True, preco, "promocao_geral", None
+            return _resultado_promocao_geral_livre(nome_limpo, t, preco, preco_antigo, chat_id=chat_id)
         return False, preco, "sem_preco", None
 
     # Superfluos baratos (respeita liberacao na aba Travas & Bloqueios)
@@ -3094,7 +3151,7 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         return False, None, "sem_preco", tipo
 
     if preco is not None and preco >= 0:
-        return True, preco, "promocao_geral", None
+        return _resultado_promocao_geral_livre(nome_limpo, t, preco, preco_antigo, chat_id=chat_id)
 
     return False, preco, "sem_preco", None
 

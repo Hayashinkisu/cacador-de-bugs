@@ -17,7 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v9.1"
+BOT_VERSION = "v9.2"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -59,7 +59,8 @@ CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
 PALAVRAS_BUG = re.compile(
     r"\b(?:bug|erro|relampago|imperdivel|menor preco)\b"
 )
-DESCONTO_GERAL_MINIMO = 60.0
+DESCONTO_GERAL_MINIMO = 0.0
+PRECO_ORIGINAL_MINIMO = 0.0
 DESCONTO_PRIORIDADE_NOTEBOOK = 50.0
 ECONOMIA_PRIORIDADE_NOTEBOOK = 1500.0
 
@@ -69,9 +70,9 @@ PAGINA_TIMEOUT = 6
 PROMOBIT_LINK_TIMEOUT = 4
 
 PADROES_CONFIG = {
-    "desconto_minimo_percentual": 65.0,
-    "preco_original_minimo": 250.0,
-    "preco_minimo_seguranca": 40.0,
+    "desconto_minimo_percentual": 0.0,
+    "preco_original_minimo": 0.0,
+    "preco_minimo_seguranca": 10.0,
     "nota_minima_produto": 4.5,
     "avaliacoes_minimas": 50.0,
     "reefapi_max_pages": 5.0,
@@ -320,6 +321,7 @@ def carregar_json(caminho, padrao):
 
 
 def carregar_config():
+    global DESCONTO_GERAL_MINIMO, PRECO_ORIGINAL_MINIMO
     dados = carregar_json(CONFIG_PATH, {})
     if not isinstance(dados, dict):
         raise ValueError("config.json deve conter um objeto com as categorias")
@@ -409,6 +411,8 @@ def carregar_config():
     if config["avaliacoes_minimas"] < 0:
         raise ValueError("avaliacoes_minimas não pode ser negativo")
 
+    DESCONTO_GERAL_MINIMO = float(config["desconto_minimo_percentual"])
+    PRECO_ORIGINAL_MINIMO = float(config["preco_original_minimo"])
     return config
 
 
@@ -494,6 +498,17 @@ def classificar_regras(titulo):
     return prioridade_notebook, (min(limites) if limites else None)
 
 
+def _titulo_casa_trava_sistema(titulo, normal=None):
+    tnorm = re.sub(r"[^a-z0-9]+", " ", normal if normal is not None else normalizar(titulo)).strip()
+    if not tnorm:
+        return False
+    for padrao in TRAVAS_SISTEMA_PADRAO:
+        termo = re.sub(r"[^a-z0-9]+", " ", normalizar(str(padrao.get("termo") or ""))).strip()
+        if termo and termo in tnorm:
+            return True
+    return False
+
+
 def preco_dentro_limite(titulo, preco):
     _, limite = classificar_regras(titulo)
     if limite is None:
@@ -547,22 +562,28 @@ def aceitar_oferta(item, desconto=None):
     if any(termo in normal for termo in TERMOS_AR_CONDICIONADO) and preco > 650.0:
         return None
     
-    # Verificar se tem preco original no item
-    if original is None or original <= 0:
-        return None
-    
     # Calcular desconto real se nao foi calculado ainda
     if calculado is None:
         calc_desc = calcular_desconto(item)
         if calc_desc is not None:
             desconto = calc_desc
-    
-    # Se ainda assim o desconto for menor que 65%, bloqueia
-    if desconto is not None and desconto < 65.0:
-        return None
-    
+
     bug = bool(PALAVRAS_BUG.search(normal))
     prioridade, limite = classificar_regras(titulo)
+    trava_sistema = _titulo_casa_trava_sistema(titulo, normal)
+    promocao_geral_livre = not (prioridade or limite is not None or trava_sistema)
+
+    if promocao_geral_livre:
+        if PRECO_ORIGINAL_MINIMO > 0 and (original is None or original < PRECO_ORIGINAL_MINIMO):
+            return None
+        if DESCONTO_GERAL_MINIMO > 0 and (desconto is None or desconto + 1e-9 < DESCONTO_GERAL_MINIMO):
+            return None
+    else:
+        # Travas e regras especificas mantem o patamar antigo de 65%.
+        if original is None or original <= 0:
+            return None
+        if desconto is not None and desconto < 65.0:
+            return None
 
     if prioridade:
         if (
@@ -582,7 +603,7 @@ def aceitar_oferta(item, desconto=None):
             return item
         return None
 
-    if bug or (desconto is not None and desconto >= DESCONTO_GERAL_MINIMO):
+    if promocao_geral_livre or bug or (desconto is not None and desconto >= DESCONTO_GERAL_MINIMO):
         item["prioridade_maxima"] = False
         item["desconto_real"] = desconto
         return item
