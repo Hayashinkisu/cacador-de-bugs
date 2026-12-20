@@ -1,4 +1,4 @@
-# [v8.9] Regras Invioláveis do Projeto
+# [v9.0] Regras Invioláveis do Projeto
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.
@@ -48,15 +48,44 @@ As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no web
 - Usar chave canônica `titulo_sem_acentos_minusculas_stopwords|preço_inteiro` para matching blindado
 - Persistir em `alertados.json` e `sent_catalog.json` por canal
 
-## DEPLOY [v8.9]
+## [v9.0] LINKS DIRETOS DA LOJA VENDEDORA
+
+- Toda oferta (agregadores conhecidos como Gatry `/ir/...`, Pelando, Promobit, Hardmob e canais Telegram) deve ter o link resolvido até a **página direta da loja vendedora** via HTTP `allow_redirects=True` com User-Agent real.
+- Encurtadores a resolver: `s.click.aliexpress.com`, `a.aliexpress.com`, `meli.la`, `mercadolivre.com/sec/...`, `amzn.to`, `amzn.xetlinks.com`, `s.shopee.com.br`, `shope.ee`, `divulgador.magalu.com`, `bit.ly`.
+- Limpar parâmetros de rastreamento: `tag=`, `utm_*`, `aff_*`, `pd_rd_*`, `pf_rd_*`.
+- Se após resolver o domínio ainda for agregador, encurtador não resolvido ou `t.me/` → **descartar** a oferta com motivo `bloqueado_link_nao_resolvido`.
+- Nunca enviar link de agregador, encurtador não resolvido ou `t.me/`.
+
+## [v9.0] COLETOR KABUM (API PÚBLICA, ASSÍNCRONO LEVE)
+
+- Coletor no `monitor.py` consultando a API pública `servicespub.prod.api.aws.grupokabum.com.br` (ofertas/home e open-box), rodando a cada **4 minutos** com `timeout=10s`, sem bloquear o loop principal (`asyncio.to_thread`).
+- Passa obrigatoriamente pelas mesmas travas (`🔒 Travas & Bloqueios` / filtros dinâmicos + limites por categoria).
+- Gera link direto `https://www.kabum.com.br/produto/<codigo>`.
+- **Não** fazer scraping direto na Pichau (Cloudflare); capturar Pichau via agregadores/canais.
+
+## [v9.0] ANTI-REPETIÇÃO DUPLA + ASSINATURA DE MODELO
+
+- Deduplicar simultaneamente por:
+  1. ID canônico da loja: `amazon:<ASIN>`, `ml:<MLB>`, `ali:<ITEM_ID>`, `shopee:<ID>`, `kabum:<CODIGO>`.
+  2. Assinatura do modelo (marca + código, ex.: `lenovo xt53`, `lenovo gm2 pro`), ignorando ruído como `2x`, `kit`, `com moedas`, `no app`, `fone bluetooth`.
+- Usar `asyncio.Lock` no caminho assíncrono de decisão/envio.
+- Se ID ou modelo já foi enviado hoje:
+  - `novo_preco >= preco_anterior` → bloquear com `bloqueado_repetido_hoje`.
+  - `novo_preco < preco_anterior` → apagar a mensagem anterior (`bot.delete_message` / `deleteMessage`) **ANTES** de postar a nova oferta, somente se a queda real for **> 5%** (queda <= 5% também bloqueia).
+
+## [v9.0] TRAVA FONE DE OUVIDO
+
+- `Fone`, `Earbuds` e `TWS` respeitam a trava ativa `Fone de Ouvido (Máx. R$ 40,00)` (sinônimos reconhecidos pela trava e limite padrão R$ 40,00 no `app.py` e `monitor.py`).
+
+## DEPLOY [v9.0]
 
 ### Atualizações necessárias
-- `BOT_VERSION = "v8.9"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`
-- Subir commit único com mensagem: `v8.9: Links diretos obrigatorios para loja oficial (resolve Gatry/encurtadores/ML social, bloqueia agregadores e loga bloqueado_link_agregador), dedup global por ID canonico com aliases e substituicao em queda de preco, sinonimos ampliados de Brinquedo/CPU e trava Placa-Mae editavel/removivel`
+- `BOT_VERSION = "v9.0"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`
+- Subir commit único com mensagem: `v9.0: Links diretos obrigatorios da loja vendedora (resolve agregadores Gatry/Pelando/Promobit/Hardmob e encurtadores incl. s.click.aliexpress.com/amzn.xetlinks.com, limpa rastreio, descarta bloqueado_link_nao_resolvido), coletor assincrono leve KaBuM via API publica a cada 4min, anti-repeticao dupla por ID canonico + assinatura de modelo com asyncio.Lock, apaga mensagem anterior antes da nova e so reenvia em queda >5%, trava Fone/Earbuds/TWS Max R$ 40,00`
 
 ### Passos de deploy
 1. Atualizar versão em todos os arquivos
 2. `powershell -ExecutionPolicy Bypass -File .\subir.ps1`
 3. Monitorar até confirmar `status: live` no Render (`srv-dchkk16q1p3s73cssi00`)
 4. Conferir logs reais na dashboard do Render
-5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v8.9.zip`
+5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.0.zip`

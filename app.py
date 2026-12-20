@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v8.9"
+BOT_VERSION = "v9.0"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -93,6 +93,8 @@ _TG_HYDRATE_TTL = 60.0
 _TG_SEND_DECISION_LOCK = threading.RLock()
 _TG_SEND_ASYNC_LOCK = None
 _TG_SEND_ASYNC_LOCK_CRIACAO = threading.Lock()
+_TG_DEDUP_ASYNC_LOCK = None
+_TG_DEDUP_ASYNC_LOCK_CRIACAO = threading.Lock()
 JANELA_PRODUTO_SEGUNDOS = 12 * 60 * 60
 QUEDA_MINIMA_PRODUTO = 5.0
 MAX_PRODUTOS_MEMORIA = 3000
@@ -574,10 +576,15 @@ def _extrair_identificador_link(link):
         if "shopee" in host:
             m = re.search(r"/product/(\d+)/(\d+)", path)
             if m:
-                return f"shopee:{m.group(1)}:{m.group(2)}"
+                return f"shopee:{m.group(2)}"
             m = re.search(r"-i\.(\d+)\.(\d+)", path)
             if m:
-                return f"shopee:{m.group(1)}:{m.group(2)}"
+                return f"shopee:{m.group(2)}"
+
+        if "kabum.com.br" in host:
+            m = re.search(r"/produto/(\d+)", path)
+            if m:
+                return f"kabum:{m.group(1)}"
 
         if "aliexpress" in host:
             m = re.search(r"/item/(?:[^/]*?-)?(\d+)\.html", path, flags=re.IGNORECASE)
@@ -653,6 +660,44 @@ def _aliases_canonical_titulo(titulo):
         if alias and alias not in aliases:
             aliases.append(alias)
     return aliases
+
+
+_RUIDO_ASSINATURA_MODELO = {
+    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "no", "na",
+    "com", "sem", "para", "por", "ao", "aos", "unidade", "unidades", "kit", "2x", "3x",
+    "4x", "5x", "moedas", "moeda", "app", "fone", "fones", "ouvido", "bluetooth",
+    "sem", "fio", "headset", "headsets", "earbud", "earbuds", "tws", "earphone",
+    "earphones", "original", "lacrado", "novo", "nova", "promocao", "oferta", "bug",
+}
+
+
+def _assinatura_modelo_dedup(texto):
+    """v9.0: assinatura marca + codigo do modelo, ignorando ruido de anuncio."""
+    base = _normalizar_para_termos(texto)
+    if not base:
+        return ""
+    tokens = [t for t in base.split() if t and t not in _RUIDO_ASSINATURA_MODELO]
+    if not tokens:
+        return ""
+    codigos = [
+        t for t in tokens
+        if len(t) >= 2 and re.search(r"[a-z]", t) and re.search(r"\d", t)
+    ]
+    if not codigos:
+        codigos = [t for t in tokens if re.fullmatch(r"\d{2,5}", t)]
+    if not codigos:
+        return ""
+    codigo = codigos[0]
+    marca = ""
+    for t in tokens:
+        if t == codigo:
+            continue
+        if re.fullmatch(r"[a-z]{2,}", t):
+            marca = t
+            break
+    if not marca:
+        return ""
+    return f"modelo:{marca}_{codigo}"
 
 
 # carrega dedup persistente
@@ -1323,9 +1368,17 @@ def _termo_dyn_e_jogo(termo):
     return ("jogo" in tn) or ("midia fisica" in tn)
 
 
+def _termo_dyn_e_fone(termo):
+    tn = _normalizar_para_termos(termo)
+    return ("fone" in tn) or ("ouvido" in tn and "fone" in tn)
+
+
 def _termo_dyn_combina(termo, texto):
-    """v8.7: travas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas/titulos."""
+    """v8.7: travas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas/titulos.
+    v9.0: trava 'Fone de Ouvido' casa com fone/earbuds/tws."""
     if _contem_termo(texto, [termo]):
+        return True
+    if _termo_dyn_e_fone(termo) and _contem_termo(texto, TERMOS_FONE_BLOQUEIO):
         return True
     if _termo_dyn_e_jogo(termo) and _contem_termo(texto, _TERMOS_JOGO_PLATAFORMAS_DYN):
         try:
@@ -1914,6 +1967,9 @@ TERMOS_VENTILADOR_BLOQUEIO = [
 TERMOS_HEADSET_BLOQUEIO = [
     "headset", "headsets",
 ]
+TERMOS_FONE_BLOQUEIO = [
+    "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+]
 TERMOS_COMIDA_LIXO_LIMPEZA = [
     "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
     "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja",
@@ -2050,6 +2106,10 @@ def categoria_produto_bloqueado(texto):
         if _eh_acessorio_headset(texto):
             return "headset_acessorio", -1.0
         return "headset", 30.0
+    if _contem_termo(texto, TERMOS_FONE_BLOQUEIO):
+        if eh_acessorio_ou_peca(texto):
+            return "fone_acessorio", -1.0
+        return "fone", 40.0
     if _contem_termo(texto, TERMOS_COMIDA_LIXO_LIMPEZA):
         return "comida_lixo_limpeza", 1.50
     if _contem_termo(texto, TERMOS_PECAS_AUTOMOTIVAS):
@@ -2086,6 +2146,7 @@ def _acessorio_mascara_categoria(texto, categoria):
         "ventoinha_fan": TERMOS_VENTOINHA_FAN + ["base refrigerada", "base de refrigeracao", "suporte cooler"],
         "ventilador": TERMOS_VENTILADOR_BLOQUEIO,
         "headset": TERMOS_HEADSET_BLOQUEIO,
+        "fone": TERMOS_FONE_BLOQUEIO,
         "comida_lixo_limpeza": TERMOS_COMIDA_LIXO_LIMPEZA,
         "pecas_automotivas": TERMOS_PECAS_AUTOMOTIVAS,
         "pneu": TERMOS_PNEU_BLOQUEIO,
@@ -2811,6 +2872,8 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
             return False, preco, "processador_usado", None
         if categoria == "headset_acessorio":
             return False, preco, "acessorio_ou_peca", None
+        if categoria == "fone_acessorio":
+            return False, preco, "acessorio_ou_peca", None
         if _acessorio_mascara_categoria(nome_limpo or t, categoria):
             return False, preco, "acessorio_ou_peca", None
         if categoria in {"processador", "placa_mae", "monitor", "teclado"}:
@@ -2995,7 +3058,10 @@ def normalizar_link_produto(link):
         else:
             host = host_sem_www
         q = []
-        drop_prefixes = ("utm_", "matt_", "gclid_", "fbclid_", "mc_")
+        drop_prefixes = (
+            "utm_", "matt_", "gclid_", "fbclid_", "mc_",
+            "aff_", "pd_rd_", "pf_rd_",
+        )
         drop_exact = {
             "tag","ref","ref_","aff","affiliate","afid","campanha","campaign","src","source",
             "mkt","mc_cid","mc_eid","fbclid","gclid","igshid","si","_encoding","scm","spm",
@@ -3748,6 +3814,9 @@ def _aliases_dedup_para_titulos(*titulos):
         for alias in _aliases_canonical_titulo(titulo):
             if alias and alias not in saida:
                 saida.append(alias)
+        assinatura_modelo = _assinatura_modelo_dedup(titulo)
+        if assinatura_modelo and assinatura_modelo not in saida:
+            saida.append(assinatura_modelo)
     return saida
 
 
@@ -3790,10 +3859,14 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
         if not precos:
             return True, [], []
         preco_anterior = min(precos)
-        if float(preco_num) >= preco_anterior - 1e-6:
+        if preco_anterior > 0:
+            queda_pct = (preco_anterior - float(preco_num)) / preco_anterior * 100.0
+        else:
+            queda_pct = 0.0
+        if float(preco_num) >= preco_anterior - 1e-6 or queda_pct <= QUEDA_MINIMA_PRODUTO + 1e-9:
             log.info(
-                "TRAVA DEDUP TG: '%s' ja enviado hoje por R$ %.2f (atual R$ %.2f) -> bloqueado",
-                canonical_id, preco_anterior, preco_num,
+                "TRAVA DEDUP TG: bloqueado_repetido_hoje '%s' ja enviado hoje por R$ %.2f (atual R$ %.2f, queda %.2f%%) -> bloqueado",
+                canonical_id, preco_anterior, preco_num, queda_pct,
             )
             return False, [], [k for k, _ in encontrados]
         ids_antigos = []
@@ -3866,6 +3939,15 @@ def _obter_tg_send_async_lock():
     return _TG_SEND_ASYNC_LOCK
 
 
+def _obter_tg_dedup_async_lock():
+    global _TG_DEDUP_ASYNC_LOCK
+    if _TG_DEDUP_ASYNC_LOCK is None:
+        with _TG_DEDUP_ASYNC_LOCK_CRIACAO:
+            if _TG_DEDUP_ASYNC_LOCK is None:
+                _TG_DEDUP_ASYNC_LOCK = asyncio.Lock()
+    return _TG_DEDUP_ASYNC_LOCK
+
+
 def enviar_telegram(*args, **kwargs):
     with _TG_SEND_DECISION_LOCK:
         return _enviar_telegram_locked(*args, **kwargs)
@@ -3873,8 +3955,10 @@ def enviar_telegram(*args, **kwargs):
 
 async def enviar_telegram_async(*args, **kwargs):
     lock = _obter_tg_send_async_lock()
+    dedup_lock = _obter_tg_dedup_async_lock()
     async with lock:
-        return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
+        async with dedup_lock:
+            return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
 
 
 def _enviar_telegram_locked(
@@ -3932,8 +4016,14 @@ def _enviar_telegram_locked(
     # v8.9: trava global de link - somente URL direta de produto em loja oficial
     titulo_antes_link = titulo_eff
     if not eh_teste_manual:
-        if not link_eff or _eh_url_telegram(link_eff) or not _host_url(link_eff):
-            _registrar_link_bloqueado(origem, link_eff or conteudo_msg, "sem_link_produto")
+        if not link_eff:
+            _registrar_link_bloqueado(origem, conteudo_msg, "sem_link_produto")
+            return False
+        if _eh_url_telegram(link_eff):
+            _registrar_link_bloqueado(origem, link_eff, "bloqueado_link_nao_resolvido")
+            return False
+        if not _host_url(link_eff):
+            _registrar_link_bloqueado(origem, link_eff, "sem_link_produto")
             return False
         link_direto = _limpar_link_para_envio(link_eff, origem=origem)
         if not link_direto or not _eh_link_produto_direto(link_direto):
@@ -4006,6 +4096,11 @@ def _enviar_telegram_locked(
             )
             if not permitido:
                 return False
+        # v9.0: apaga a mensagem anterior ANTES de postar a oferta mais barata
+        if old_msg_ids:
+            for old_id in old_msg_ids:
+                if old_id:
+                    _apagar_mensagem_telegram(chat_id, old_id)
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
     foto_bytes = None
@@ -4034,9 +4129,6 @@ def _enviar_telegram_locked(
             if r.status_code == 200 and resp_json.get("ok"):
                 new_mid = (resp_json.get("result") or {}).get("message_id")
                 log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
-                for old_id in old_msg_ids:
-                    if new_mid and old_id and int(old_id) != int(new_mid):
-                        _apagar_mensagem_telegram(chat_id, old_id)
                 if canonical_id and preco_num is not None:
                     _registrar_envio_persistente_tg(
                         chat_id, canonical_id, preco_num, new_mid,
@@ -4075,9 +4167,6 @@ def _enviar_telegram_locked(
             return False
         new_mid = (data.get("result") or {}).get("message_id")
         log.info("Alerta enviado (%s) msg_id=%s", origem, new_mid)
-        for old_id in old_msg_ids:
-            if new_mid and old_id and int(old_id) != int(new_mid):
-                _apagar_mensagem_telegram(chat_id, old_id)
         if canonical_id and preco_num is not None:
             _registrar_envio_persistente_tg(
                 chat_id, canonical_id, preco_num, new_mid,
@@ -4596,6 +4685,90 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         return False
 
 
+KABUM_INTERVALO_SEGUNDOS = 240
+KABUM_TIMEOUT = 10.0
+
+
+async def _processar_item_kabum_app(item):
+    """v9.0: processa oferta KaBuM pelo mesmo pipeline de travas/dedup do app."""
+    try:
+        titulo = str(item.get("title") or "").strip()
+        if not titulo:
+            return False
+        try:
+            preco = float(item.get("price"))
+        except (TypeError, ValueError):
+            return False
+        try:
+            preco_antigo = float(item.get("original_price"))
+        except (TypeError, ValueError):
+            preco_antigo = None
+        link = str(item.get("url") or "").strip() or f"https://www.kabum.com.br/produto/{item.get('codigo')}"
+        origem = "KaBuM!"
+        canal = "Fonte: KaBuM!"
+        ok, preco_aval, motivo, tipo = avaliar_oferta(
+            titulo, preco=preco, preco_antigo=preco_antigo, chat_id=None
+        )
+        if not ok:
+            log.debug("Oferta KaBuM descartada (%s): %s", motivo, titulo[:90])
+            return False
+        link_envio = await asyncio.to_thread(_limpar_link_para_envio, link, origem=origem)
+        if not link_envio:
+            return False
+        texto_chave = f"{titulo} R$ {preco:.2f}"
+        async with _get_produtos_async_lock():
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = await asyncio.to_thread(
+                reservar_envio_produto, texto_chave, preco_aval, link_envio
+            )
+            if not deve_enviar:
+                return False
+            alerta = formatar_alerta_telegram(
+                titulo, link_envio, preco_aval, origem, tipo=tipo, canal=canal,
+                preco_antigo=preco_antigo, preco_anterior_produto=preco_anterior_prod,
+            )
+        foto = item.get("foto") or item.get("image")
+        destino = destino_telegram_para(titulo)
+        if not await enviar_telegram_async(
+            caption=alerta,
+            origem=origem,
+            foto=foto,
+            chat_id=destino,
+            canal=canal,
+            titulo=titulo[:200],
+            link=link_envio,
+            preco=preco_aval,
+            tipo=tipo,
+        ):
+            desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            return False
+        return True
+    except Exception as e:
+        log.debug("Erro processando oferta KaBuM: %s", e)
+        return False
+
+
+async def _loop_coletor_kabum_app():
+    """v9.0: coletor KaBuM assincrono leve (4 min, timeout 10s, nao bloqueia loop)."""
+    try:
+        import monitor as _monitor_legado
+    except Exception as e:
+        log.warning("Coletor KaBuM desativado (falha import monitor): %s", e)
+        return
+    while True:
+        try:
+            await asyncio.sleep(KABUM_INTERVALO_SEGUNDOS)
+            itens = await _monitor_legado.coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT)
+            for item in itens or []:
+                try:
+                    await _processar_item_kabum_app(item)
+                except Exception as e_item:
+                    log.debug("Erro item KaBuM: %s", e_item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("Coletor KaBuM falhou no ciclo: %s", e)
+
+
 async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=25, janela_segundos=None):
     out = []
     destino_ids = ids_chats_destino_telegram()
@@ -4833,6 +5006,12 @@ async def motor_telegram():
                                             name="keepalive-render-async",
                                         )
                                         log.warning("[WATCHDOG] Reiniciando keep-alive Render...")
+                                    elif nome_tarefa == "kabum":
+                                        tarefas[nome_tarefa] = asyncio.create_task(
+                                            _loop_coletor_kabum_app(),
+                                            name="coletor-kabum-4min",
+                                        )
+                                        log.warning("[WATCHDOG] Reiniciando coletor KaBuM...")
                             except Exception as e_restart:
                                 log.error("[WATCHDOG] Falha reiniciando task %s: %s", nome_tarefa, e_restart)
                     except asyncio.CancelledError:
@@ -4847,6 +5026,10 @@ async def motor_telegram():
             tarefas["keepalive"] = asyncio.create_task(
                 _loop_keepalive_render(),
                 name="keepalive-render-async",
+            )
+            tarefas["kabum"] = asyncio.create_task(
+                _loop_coletor_kabum_app(),
+                name="coletor-kabum-4min",
             )
             task_watchdog = asyncio.create_task(
                 _watchdog_monitoramento_24_7(),
@@ -4914,7 +5097,7 @@ DOMINIOS_IGNORADOS_OFERTA = {
 }
 HOSTS_AGREGADORES_OFERTA = {
     "gatry.com", "pelando.com.br", "promobit.com.br", "promoby.me",
-    "pelando.com", "promobit.com",
+    "pelando.com", "promobit.com", "hardmob.com.br",
 }
 HOSTS_TELEGRAM_BLOQUEADOS = {"t.me", "telegram.me", "telegram.dog", "telesco.pe", "telegram.org"}
 HOSTS_SOCIAIS_BLOQUEADOS = HOSTS_TELEGRAM_BLOQUEADOS | {
@@ -4922,9 +5105,10 @@ HOSTS_SOCIAIS_BLOQUEADOS = HOSTS_TELEGRAM_BLOQUEADOS | {
     "x.com", "youtube.com", "tiktok.com", "linkedin.com", "pinterest.com",
 }
 HOSTS_ENCURTADORES_LOJA = {
-    "amzn.to", "xetlinks.com", "meli.la", "bit.ly", "t.co", "tinyurl.com",
+    "amzn.to", "amzn.xetlinks.com", "xetlinks.com", "meli.la", "bit.ly", "t.co", "tinyurl.com",
     "encurtador.com.br", "cutt.ly", "shope.ee", "s.shopee.com.br",
     "divulgador.magalu.com", "link.amazon", "a.co", "amzn.com",
+    "s.click.aliexpress.com", "a.aliexpress.com",
 }
 _RESOLUCAO_LINK_CACHE = {}
 _RESOLUCAO_LINK_CACHE_LOCK = threading.Lock()
@@ -5678,11 +5862,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
 
         if _eh_url_gatry(limpo):
             destino = _resolver_link_gatry(limpo, session=session, timeout=timeout)
-            if not destino:
-                return ""
-            return _resolver_link_direto_global_impl(
-                destino, origem=origem, session=session, timeout=timeout, visited=vistos
-            )
+            if destino:
+                return _resolver_link_direto_global_impl(
+                    destino, origem=origem, session=session, timeout=timeout, visited=vistos
+                )
 
         if _eh_url_portal(limpo) and not _eh_link_redirecionamento_portal(limpo):
             sessao = session
@@ -5708,14 +5891,15 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
             return ""
 
         if (
-            _eh_host_agregador_ou_social(host)
+            _host_em_lista(host, HOSTS_SOCIAIS_BLOQUEADOS)
             and not _eh_link_social_intermediario(limpo)
-            and not _eh_link_redirecionamento_portal(limpo)
         ):
             return ""
 
         precisa_http = (
             _eh_host_encurtador_loja(host)
+            or _host_em_lista(host, HOSTS_AGREGADORES_OFERTA)
+            or _eh_url_gatry(limpo)
             or _eh_link_social_intermediario(limpo)
             or _eh_link_redirecionamento_portal(limpo)
         )
@@ -5767,6 +5951,7 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
 
             if final and final != limpo and (
                 _eh_url_gatry(final) or _eh_url_portal(final)
+                or _host_em_lista(_host_url(final), HOSTS_AGREGADORES_OFERTA)
                 or _eh_host_encurtador_loja(_host_url(final))
                 or _eh_link_social_intermediario(final)
             ):
@@ -5857,7 +6042,16 @@ def _limpar_link_para_envio(url, origem=""):
         direto = normalizar_link_produto(direto) or direto
         if _eh_link_produto_direto(direto):
             return direto
-    _registrar_link_bloqueado(origem, u, "sem_url_direta_de_loja")
+    host_orig = _host_url(u)
+    if (
+        _eh_host_encurtador_loja(host_orig)
+        or _eh_host_agregador_ou_social(host_orig)
+        or _eh_link_redirecionamento_portal(u)
+        or _eh_link_social_intermediario(u)
+    ):
+        _registrar_link_bloqueado(origem, u, "bloqueado_link_nao_resolvido")
+    else:
+        _registrar_link_bloqueado(origem, u, "sem_url_direta_de_loja")
     return ""
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import html
 import json
 import os
@@ -7,7 +8,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -16,7 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v8.9"
+BOT_VERSION = "v9.0"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -48,13 +49,12 @@ TELEGRAM_CANAIS_PADRAO = [
 ]
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
 
-TELEGRAM_SESSION = AsyncClient(follow_redirects=True, timeout=6.0)
 TIMEOUT = 6.0
 PAGINA_TIMEOUT = 10.0
 
 LOCK = asyncio.Lock()
 
-CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram"]
+CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
 
 PALAVRAS_BUG = re.compile(
     r"\b(?:bug|erro|relampago|imperdivel|menor preco)\b"
@@ -103,7 +103,7 @@ TERMOS_RELOGIO = (
     "mi band",
 )
 TERMOS_AUDIO = ("headset", "headphone")
-PADRAO_FONE = re.compile(r"\bfones?\b")
+PADRAO_FONE = re.compile(r"\b(?:fones?|earbuds?|tws)\b")
 PADRAO_MOUSE = re.compile(r"\bmouses?\b")
 PADRAO_MOUSEPAD = re.compile(r"\bmouses?\s*-?\s*pads?\b")
 TERMOS_CONTROLE = ("controle", "joystick", "gamepad")
@@ -139,6 +139,7 @@ TERMOS_PECA_PC = (
 LIMITE_TECLADO = 50.0
 LIMITE_RELOGIO = 100.0
 LIMITE_AUDIO = 50.0
+LIMITE_FONE = 40.0
 LIMITE_MOUSE = 50.0
 LIMITE_RAM_DESKTOP = 50.0
 LIMITE_PECA_PC = 50.0
@@ -426,8 +427,10 @@ def classificar_regras(titulo):
         limites.append(LIMITE_TECLADO)
     if any(termo in normal for termo in TERMOS_RELOGIO):
         limites.append(LIMITE_RELOGIO)
-    if any(termo in normal for termo in TERMOS_AUDIO) or PADRAO_FONE.search(normal):
+    if any(termo in normal for termo in TERMOS_AUDIO):
         limites.append(LIMITE_AUDIO)
+    if PADRAO_FONE.search(normal):
+        limites.append(LIMITE_FONE)
     if PADRAO_MOUSE.search(normal) and not PADRAO_MOUSEPAD.search(normal):
         limites.append(LIMITE_MOUSE)
     if any(termo in normal for termo in TERMOS_RAM) and not prioridade_notebook:
@@ -1685,11 +1688,76 @@ def eh_link_loja(url):
     return host_loja_permitida(partes.netloc)
 
 
+HOSTS_CURTOS_LOJA = {
+    "amzn.to", "a.co", "amzn.com", "link.amazon", "amzn.xetlinks.com", "xetlinks.com",
+    "shope.ee", "shp.ee", "s.shopee.com.br", "meli.la", "bit.ly", "t.co",
+    "tinyurl.com", "encurtador.com.br", "cutt.ly", "divulgador.magalu.com",
+    "s.click.aliexpress.com", "a.aliexpress.com",
+}
+HOSTS_AGREGADORES_LINK = {
+    "gatry.com", "pelando.com.br", "pelando.com", "promobit.com",
+    "promobit.com.br", "promoby.me", "hardmob.com.br",
+}
+
+
+def _limpar_params_rastreio(url):
+    url = limpar_url(url)
+    if not url:
+        return ""
+    try:
+        partes = urlparse(url)
+        from urllib.parse import parse_qsl, urlencode, urlunsplit
+        drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_")
+        drop_exact = {
+            "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
+            "src", "source", "mkt", "mc_cid", "mc_eid", "fbclid", "gclid", "igshid",
+            "si", "_encoding", "scm", "spm", "psc", "coupon", "cupom",
+        }
+        query = []
+        for k, v in parse_qsl(partes.query, keep_blank_values=True):
+            kl = k.lower()
+            if kl.startswith(drop_prefixes) or kl in drop_exact:
+                continue
+            query.append((k, v))
+        caminho = partes.path or "/"
+        if caminho != "/" and caminho.endswith("/"):
+            caminho = caminho[:-1]
+        return urlunsplit((partes.scheme or "https", partes.netloc, caminho, urlencode(query, doseq=True), ""))
+    except Exception:
+        return url.split("#")[0]
+
+
+def _host_redirecionador(url):
+    try:
+        p = urlparse(limpar_url(url))
+        host = (p.netloc or "").lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        if not host:
+            return False
+        if host in HOSTS_CURTOS_LOJA or host.endswith(".xetlinks.com"):
+            return True
+        if any(host == d or host.endswith("." + d) for d in HOSTS_AGREGADORES_LINK):
+            return True
+        path = (p.path or "").lower()
+        if ("mercadolivre" in host or "mercadolibre" in host) and (
+            path.startswith("/social") or path.startswith("/sec") or "/social/" in path or "/sec/" in path
+        ):
+            return True
+        if host == "promoby.me" or host.endswith(".promoby.me"):
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def url_loja_direta(url):
     url = limpar_url(url)
     if not url.startswith(("http://", "https://")):
         return ""
     if "promobit.com.br" in url.lower() or "promoby.me" in url.lower():
+        return ""
+    if _host_redirecionador(url):
         return ""
     partes = urlparse(url)
     host = partes.netloc.lower()
@@ -1702,19 +1770,73 @@ def url_loja_direta(url):
     return url
 
 
-HOSTS_CURTOS_LOJA = {"amzn.to", "a.co", "shope.ee", "shp.ee", "s.shopee.com.br"}
+def _candidatos_links_html(texto, base):
+    saida = []
+    for funcao in (extrair_meta_refresh, extrair_js_redirect, urls_cta_loja, urls_html):
+        try:
+            for bruto in funcao(texto):
+                candidato = limpar_url(bruto)
+                if not candidato:
+                    continue
+                if candidato.startswith("//"):
+                    candidato = "https:" + candidato
+                elif not candidato.lower().startswith(("http://", "https://")):
+                    candidato = urljoin(base or "", candidato)
+                if candidato not in saida:
+                    saida.append(candidato)
+        except Exception:
+            continue
+    for achado in re.findall(r"https?://[^\s\"'<>\\]+", str(texto or "")):
+        candidato = limpar_url(achado)
+        if candidato and candidato not in saida:
+            saida.append(candidato)
+    return saida
 
 
-def resolver_url_loja(url):
-    direto = url_loja_direta(url)
-    if not direto:
+def resolver_url_loja(url, timeout=PAGINA_TIMEOUT, _visited=None, _depth=0):
+    """v9.0: resolve agregadores e encurtadores ate URL direta de loja."""
+    alvo = limpar_url(url)
+    if not alvo or not alvo.startswith(("http://", "https://")):
         return ""
-    host = urlparse(direto).netloc.lower()
-    if host in HOSTS_CURTOS_LOJA:
-        final = url_loja_direta(extrair_link_direto(direto))
-        if final:
-            return final
-    return direto
+    visitados = set(_visited or ())
+    if alvo in visitados or _depth > 4:
+        return ""
+    visitados.add(alvo)
+    direto = url_loja_direta(alvo)
+    if direto:
+        return _limpar_params_rastreio(direto)
+    if not _host_redirecionador(alvo):
+        return ""
+    try:
+        resposta = PAGE_SESSION.get(
+            alvo,
+            timeout=min(float(timeout or PAGINA_TIMEOUT), 10.0),
+            allow_redirects=True,
+        )
+    except (requests.RequestException, OSError):
+        return ""
+    final = _limpar_params_rastreio(limpar_url(resposta.url or ""))
+    if final and final != alvo:
+        direto = url_loja_direta(final)
+        if direto:
+            return _limpar_params_rastreio(direto)
+        if _host_redirecionador(final):
+            achou = resolver_url_loja(final, timeout=timeout, _visited=visitados, _depth=_depth + 1)
+            if achou:
+                return achou
+    if getattr(resposta, "status_code", 0) == 200:
+        for candidato in _candidatos_links_html(getattr(resposta, "text", ""), final or alvo):
+            limpo = _limpar_params_rastreio(candidato)
+            if not limpo.startswith(("http://", "https://")):
+                continue
+            direto = url_loja_direta(limpo)
+            if direto:
+                return _limpar_params_rastreio(direto)
+            if _host_redirecionador(limpo):
+                achou = resolver_url_loja(limpo, timeout=timeout, _visited=visitados, _depth=_depth + 1)
+                if achou:
+                    return achou
+    return ""
 
 
 def extrair_meta_refresh(texto):
@@ -1941,7 +2063,7 @@ def resolver_link_item(item):
     if "promobit" in host or "promoby" in host:
         return promobit_link_destino(link)
 
-    direto = resolver_url_loja(extrair_link_direto(link))
+    direto = resolver_url_loja(link)
     if direto:
         return direto
     print(
@@ -1955,18 +2077,18 @@ def extrair_link_direto(link):
     if not link:
         return ""
     try:
-        resposta = requests.get(
-            link,
+        resposta = PAGE_SESSION.get(
+            limpar_url(link),
             timeout=PROMOBIT_LINK_TIMEOUT,
             allow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")},
         )
         final = limpar_url(resposta.url or "")
         if final.startswith(("http://", "https://")):
-            return final
+            return _limpar_params_rastreio(final)
     except requests.RequestException:
         pass
-    return link
+    return limpar_url(link)
 
 
 def montar_mensagem(item, categoria=None, desconto=None):
@@ -2508,6 +2630,397 @@ def main():
 
     print(f"[INFO] Finalizado: {total_alertas} alerta(s) enviado(s).")
     return 0
+
+
+# --------------------- v9.0 COLETOR KABUM (API PUBLICA) ---------------------
+KABUM_API_HOME = "https://servicespub.prod.api.aws.grupokabum.com.br/home/v1/home/produto"
+KABUM_API_OPENBOX = (
+    "https://servicespub.prod.api.aws.grupokabum.com.br/catalog/v2/products-by-category/hardware"
+    "?page_number=1&page_size=20&sort=most_searched"
+    "&facet_filters=eyJoYXNfb3Blbl9ib3giOlsidHJ1ZSJdfQ%3D%3D"
+)
+KABUM_INTERVALO_SEGUNDOS = 240
+KABUM_TIMEOUT = 10.0
+KABUM_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "pt-BR,pt;q=0.9",
+}
+KABUM_RUIDO_MODELO = {
+    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "no", "na",
+    "com", "sem", "para", "por", "kit", "2x", "3x", "4x", "5x", "moedas", "moeda",
+    "app", "fone", "fones", "ouvido", "bluetooth", "fio", "headset", "headsets",
+    "earbud", "earbuds", "tws", "earphone", "earphones", "original", "lacrado",
+    "novo", "nova", "promocao", "oferta", "bug", "unidade", "unidades",
+}
+
+
+def _kabum_float(valor):
+    try:
+        texto = str(valor if valor is not None else "").strip().replace("R$", "").strip()
+        if not texto:
+            return None
+        if "," in texto:
+            texto = texto.replace(".", "").replace(",", ".")
+        return float(texto)
+    except (TypeError, ValueError):
+        return None
+
+
+def _kabum_item_home(produto):
+    codigo = str(produto.get("codigo") or produto.get("id") or "").strip()
+    titulo = str(produto.get("nome") or produto.get("title") or "").strip()
+    if not codigo or not titulo:
+        return None
+    preco = _kabum_float(produto.get("preco_desconto"))
+    preco = preco if preco and preco > 0 else _kabum_float(produto.get("preco"))
+    preco_antigo = _kabum_float(produto.get("preco_antigo"))
+    if preco is None or preco <= 0:
+        return None
+    return {
+        "source": "kabum",
+        "id": f"kabum:{codigo}",
+        "item_id": f"kabum:{codigo}",
+        "codigo": codigo,
+        "title": titulo,
+        "price": round(float(preco), 2),
+        "original_price": round(float(preco_antigo), 2) if preco_antigo and preco_antigo > preco else round(float(preco), 2),
+        "url": f"https://www.kabum.com.br/produto/{codigo}",
+        "permalink": f"https://www.kabum.com.br/produto/{codigo}",
+        "image": str(produto.get("img") or "").strip() or None,
+        "is_openbox": bool(produto.get("is_openbox")),
+    }
+
+
+def _kabum_item_openbox(produto):
+    atributos = (produto or {}).get("attributes") or {}
+    codigo = str((produto or {}).get("id") or atributos.get("id") or "").strip()
+    titulo = str(atributos.get("title") or atributos.get("name") or "").strip()
+    if not codigo or not titulo:
+        return None
+    preco = _kabum_float(atributos.get("price_with_discount"))
+    preco = preco if preco and preco > 0 else _kabum_float(atributos.get("price"))
+    preco_antigo = _kabum_float(atributos.get("old_price"))
+    if preco is None or preco <= 0:
+        return None
+    fotos = atributos.get("photos") or {}
+    imagem = ""
+    for chave in ("g", "m", "p"):
+        lista = fotos.get(chave) if isinstance(fotos, dict) else None
+        if isinstance(lista, list) and lista:
+            imagem = str(lista[0] or "").strip()
+            if imagem:
+                break
+    if not imagem:
+        imagens = atributos.get("images") or []
+        if isinstance(imagens, list) and imagens:
+            imagem = str(imagens[0] or "").strip()
+    return {
+        "source": "kabum",
+        "id": f"kabum:{codigo}",
+        "item_id": f"kabum:{codigo}",
+        "codigo": codigo,
+        "title": titulo,
+        "price": round(float(preco), 2),
+        "original_price": round(float(preco_antigo), 2) if preco_antigo and preco_antigo > preco else round(float(preco), 2),
+        "url": f"https://www.kabum.com.br/produto/{codigo}",
+        "permalink": f"https://www.kabum.com.br/produto/{codigo}",
+        "image": imagem or None,
+        "is_openbox": bool(atributos.get("is_openbox", True)),
+    }
+
+
+def _coletar_ofertas_kabum_sync(timeout=KABUM_TIMEOUT):
+    itens = []
+    vistos = set()
+    sessao = requests.Session()
+    sessao.headers.update(KABUM_HEADERS)
+    limite = min(float(timeout or KABUM_TIMEOUT), 10.0)
+    fontes = (
+        (KABUM_API_HOME, lambda dados: dados.get("produtos") if isinstance(dados, dict) else [], _kabum_item_home),
+        (KABUM_API_OPENBOX, lambda dados: dados.get("data") if isinstance(dados, dict) else [], _kabum_item_openbox),
+    )
+    try:
+        for url, extrator, parser in fontes:
+            try:
+                resposta = sessao.get(url, headers=KABUM_HEADERS, timeout=limite, allow_redirects=True)
+                if resposta.status_code != 200:
+                    continue
+                dados = resposta.json()
+                for bruto in extrator(dados) or []:
+                    item = parser(bruto)
+                    if not item or item["item_id"] in vistos:
+                        continue
+                    vistos.add(item["item_id"])
+                    itens.append(item)
+            except (requests.RequestException, ValueError, OSError):
+                continue
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return itens
+
+
+async def coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT):
+    """v9.0: coleta leve na API publica KaBuM! sem bloquear o loop (timeout 10s)."""
+    return await asyncio.to_thread(_coletar_ofertas_kabum_sync, timeout)
+
+
+def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
+    saida = saida if saida is not None else {"total": [], "ate": [], "acima": []}
+    if objeto is None:
+        try:
+            caminho = BASE_DIR / "filtros_dinamicos.json"
+            if not caminho.exists():
+                return saida
+            objeto = json.loads(caminho.read_text(encoding="utf-8"))
+        except Exception:
+            return saida
+    if isinstance(objeto, dict):
+        for chave, valor in objeto.items():
+            if chave == "bloqueados_total" and isinstance(valor, list):
+                saida["total"].extend(valor)
+            elif chave == "bloqueados_ate" and isinstance(valor, list):
+                saida["ate"].extend(valor)
+            elif chave == "bloqueados_acima" and isinstance(valor, list):
+                saida["acima"].extend(valor)
+            else:
+                _kabum_listas_filtros_dinamicos(valor, saida)
+    elif isinstance(objeto, list):
+        for valor in objeto:
+            _kabum_listas_filtros_dinamicos(valor, saida)
+    return saida
+
+
+def _kabum_termo_combina(termo, texto_norm):
+    tn = re.sub(r"[^a-z0-9]+", " ", normalizar(str(termo or ""))).strip()
+    if not tn:
+        return False
+    if tn in texto_norm:
+        return True
+    if "fone" in tn and any(t in texto_norm for t in ("fone", "earbud", "tws")):
+        return True
+    return False
+
+
+def _kabum_passa_travas(item):
+    titulo = str(item.get("title") or "").strip()
+    preco = para_numero(item.get("price"))
+    if not titulo or preco is None or preco <= 0:
+        return False, "sem_preco"
+    if titulo_ignorado(titulo) or titulo_generico(titulo):
+        return False, "titulo_ignorado"
+    if not preco_dentro_limite(titulo, preco):
+        return False, "limite_categoria"
+    texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
+    filtros = _kabum_listas_filtros_dinamicos()
+    for termo in filtros.get("total") or []:
+        if _kabum_termo_combina(termo, texto_norm):
+            return False, "bloqueado_total"
+    for entrada in list(filtros.get("ate") or []) + list(filtros.get("acima") or []):
+        if not isinstance(entrada, dict):
+            continue
+        if entrada.get("ativo") is False:
+            continue
+        termo = entrada.get("termo") or ""
+        if not _kabum_termo_combina(termo, texto_norm):
+            continue
+        limite = _kabum_float(entrada.get("valor"))
+        if limite is None or preco > limite + 1e-9:
+            return False, "bloqueado_ate_atingir_valor"
+    return True, None
+
+
+def _kabum_assinatura_modelo(titulo):
+    tokens = re.findall(r"[a-z0-9]+", normalizar(titulo or ""))
+    tokens = [t for t in tokens if t not in KABUM_RUIDO_MODELO]
+    if not tokens:
+        return ""
+    codigos = [t for t in tokens if len(t) >= 2 and re.search(r"[a-z]", t) and re.search(r"\d", t)]
+    if not codigos:
+        codigos = [t for t in tokens if re.fullmatch(r"\d{2,5}", t)]
+    if not codigos:
+        return ""
+    codigo = codigos[0]
+    marca = next((t for t in tokens if t != codigo and re.fullmatch(r"[a-z]{2,}", t)), "")
+    if not marca:
+        return ""
+    return f"modelo:{marca}_{codigo}"
+
+
+def _kabum_catalogo_carregar():
+    try:
+        if SENT_CATALOG_PATH.exists():
+            dados = json.loads(SENT_CATALOG_PATH.read_text(encoding="utf-8"))
+            if isinstance(dados, dict):
+                return dados
+    except Exception:
+        pass
+    return {}
+
+
+def _kabum_catalogo_salvar(catalogo):
+    try:
+        SENT_CATALOG_PATH.write_text(json.dumps(catalogo, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _kabum_consultar_dedup(catalogo, chat_id, canonical_id, aliases, preco):
+    bucket = catalogo.setdefault(str(chat_id), {})
+    if not isinstance(bucket, dict):
+        bucket = {}
+        catalogo[str(chat_id)] = bucket
+    hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for chave in list(bucket.keys()):
+        info = bucket.get(chave)
+        if not isinstance(info, dict) or info.get("dia") != hoje:
+            bucket.pop(chave, None)
+    busca = {str(canonical_id)}
+    busca.update(str(a) for a in aliases or [] if a)
+    encontrados = []
+    for chave, info in bucket.items():
+        if not isinstance(info, dict):
+            continue
+        aliases_info = {str(a) for a in (info.get("aliases") or []) if a}
+        if str(chave) in busca or aliases_info.intersection(busca):
+            encontrados.append((str(chave), info))
+    if not encontrados:
+        return True, [], []
+    precos = [para_numero(info.get("preco")) for _, info in encontrados]
+    precos = [p for p in precos if p is not None]
+    if not precos:
+        return True, [], []
+    preco_anterior = min(precos)
+    queda_pct = ((preco_anterior - preco) / preco_anterior * 100.0) if preco_anterior > 0 else 0.0
+    if preco >= preco_anterior - 1e-6 or queda_pct <= 5.0 + 1e-9:
+        print(f"[TRAVA] bloqueado_repetido_hoje {canonical_id} (R$ {preco_anterior:.2f} -> R$ {preco:.2f})", file=sys.stderr)
+        return False, [], [k for k, _ in encontrados]
+    ids = []
+    for _, info in encontrados:
+        try:
+            mid = int(info.get("message_id") or 0)
+        except (TypeError, ValueError):
+            mid = 0
+        if mid and mid not in ids:
+            ids.append(mid)
+    return True, ids, [k for k, _ in encontrados]
+
+
+def _kabum_registrar_envio(catalogo, chat_id, canonical_id, preco, message_id, aliases, remover_chaves):
+    bucket = catalogo.setdefault(str(chat_id), {})
+    if not isinstance(bucket, dict):
+        bucket = {}
+        catalogo[str(chat_id)] = bucket
+    universo = {str(canonical_id), *[str(a) for a in aliases or [] if a]}
+    alvos = {str(k) for k in remover_chaves or [] if k}
+    for chave in list(bucket.keys()):
+        info = bucket.get(chave)
+        aliases_info = {str(a) for a in (info.get("aliases") or []) if a} if isinstance(info, dict) else set()
+        if str(chave) in universo or str(chave) in alvos or aliases_info.intersection(universo):
+            bucket.pop(chave, None)
+    bucket[str(canonical_id)] = {
+        "preco": float(preco),
+        "message_id": int(message_id) if message_id else None,
+        "dia": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "ts": time.time(),
+        "aliases": [str(a) for a in aliases or [] if a and a != canonical_id],
+    }
+
+
+def _kabum_montar_mensagem(item):
+    titulo = escapar_html(str(item.get("title") or "Sem titulo"))
+    preco = formatar_moeda(para_numero(item.get("price")))
+    original = para_numero(item.get("original_price"))
+    linhas = [f"🚨 <b>{titulo}</b>", f"💰 <b>Preço Atual:</b> {escapar_html(preco)}"]
+    if original is not None and para_numero(item.get("price")) is not None and original > para_numero(item.get("price")):
+        linhas.append(f"🏷️ <b>De:</b> {escapar_html(formatar_moeda(original))}")
+    linhas.append(f"🔗 <b>Link:</b> {escapar_html(item.get('url') or '')}")
+    return "\n\n".join(linhas)
+
+
+def _kabum_apagar_mensagem(token, chat_id, message_id):
+    try:
+        TELEGRAM_SESSION.post(
+            TELEGRAM_API_URL.format(token=token, metodo="deleteMessage"),
+            json={"chat_id": str(chat_id), "message_id": int(message_id)},
+            timeout=TIMEOUT,
+        )
+    except Exception:
+        pass
+
+
+def _kabum_enviar_mensagem(token, chat_id, texto, imagem=None):
+    if imagem:
+        try:
+            resposta = TELEGRAM_SESSION.post(
+                TELEGRAM_API_URL.format(token=token, metodo="sendPhoto"),
+                json={"chat_id": str(chat_id), "photo": imagem, "caption": texto[:1024], "parse_mode": "HTML"},
+                timeout=TIMEOUT,
+            )
+            dados = resposta.json()
+            if resposta.status_code == 200 and isinstance(dados, dict) and dados.get("ok"):
+                return int(((dados.get("result") or {}).get("message_id")) or 0)
+        except Exception:
+            pass
+    try:
+        resposta = TELEGRAM_SESSION.post(
+            TELEGRAM_API_URL.format(token=token, metodo="sendMessage"),
+            json={"chat_id": str(chat_id), "text": texto[:4000], "parse_mode": "HTML",
+                  "disable_web_page_preview": False},
+            timeout=TIMEOUT,
+        )
+        dados = resposta.json()
+        if resposta.status_code == 200 and isinstance(dados, dict) and dados.get("ok"):
+            return int(((dados.get("result") or {}).get("message_id")) or 0)
+    except Exception:
+        pass
+    return 0
+
+
+async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS, timeout=KABUM_TIMEOUT):
+    """v9.0: coletor KaBuM assincrono leve a cada 4 min (timeout 10s) com travas e dedup duplo."""
+    while True:
+        try:
+            itens = await coletar_ofertas_kabum_async(timeout=timeout)
+            async with LOCK:
+                catalogo = _kabum_catalogo_carregar()
+                for item in itens or []:
+                    passa, _motivo = _kabum_passa_travas(item)
+                    if not passa:
+                        continue
+                    canonical_id = str(item.get("item_id") or item.get("id") or "")
+                    if not canonical_id:
+                        continue
+                    modelo = _kabum_assinatura_modelo(item.get("title"))
+                    aliases = [modelo] if modelo else []
+                    preco = para_numero(item.get("price"))
+                    permitido, old_ids, chaves_antigas = _kabum_consultar_dedup(
+                        catalogo, chat_id, canonical_id, aliases, preco
+                    )
+                    if not permitido:
+                        continue
+                    for old_id in old_ids:
+                        await asyncio.to_thread(_kabum_apagar_mensagem, token, chat_id, old_id)
+                    texto = _kabum_montar_mensagem(item)
+                    novo_id = await asyncio.to_thread(
+                        _kabum_enviar_mensagem, token, chat_id, texto, item.get("image")
+                    )
+                    if novo_id:
+                        _kabum_registrar_envio(
+                            catalogo, chat_id, canonical_id, preco, novo_id, aliases, chaves_antigas
+                        )
+                _kabum_catalogo_salvar(catalogo)
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro:
+            print(f"[AVISO] Coletor KaBuM: {erro}", file=sys.stderr)
+        await asyncio.sleep(max(1.0, float(intervalo)))
 
 
 async def run_post_deploy_scan():
