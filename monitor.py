@@ -9,7 +9,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -18,6 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
+ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
 BOT_VERSION = "v9.4"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
@@ -436,6 +437,68 @@ def salvar_alertados(ids):
     temporario.replace(ALERTADOS_PATH)
 
 
+def _carregar_enviados_hoje_mon():
+    hoje = time.strftime("%Y-%m-%d")
+    dados = carregar_json(ENVIADOS_HOJE_MON_PATH, {})
+    if not isinstance(dados, dict) or dados.get("data") != hoje:
+        return {"data": hoje, "itens": {}}
+    if not isinstance(dados.get("itens"), dict):
+        return {"data": hoje, "itens": {}}
+    return dados
+
+
+def _salvar_enviados_hoje_mon(dados):
+    try:
+        temporario = ENVIADOS_HOJE_MON_PATH.with_name(ENVIADOS_HOJE_MON_PATH.name + ".tmp")
+        with temporario.open("w", encoding="utf-8") as arquivo:
+            json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+            arquivo.write("\n")
+        temporario.replace(ENVIADOS_HOJE_MON_PATH)
+    except OSError as erro:
+        print(f"[ERRO] Salvar enviados_hoje_monitor.json: {erro}", file=sys.stderr)
+
+
+def _apagar_mensagem_monitor(token, chat_id, message_id):
+    if not message_id:
+        return False
+    try:
+        url = TELEGRAM_API_URL.format(token=token, metodo="deleteMessage")
+        r = TELEGRAM_SESSION.post(
+            url,
+            json={"chat_id": chat_id, "message_id": int(message_id)},
+            timeout=TIMEOUT,
+        )
+        dados = r.json() if r.status_code == 200 else {}
+        return bool(dados.get("ok"))
+    except Exception as erro:
+        print(f"[AVISO] deleteMessage monitor: {erro}", file=sys.stderr)
+        return False
+
+
+def _chaves_envio_monitor(titulo_val, link_direto):
+    chaves = []
+    try:
+        cid = chave_id_canonico_loja(link_direto)
+        if cid:
+            chaves.append(cid)
+    except Exception:
+        pass
+    try:
+        cu = chave_link(link_direto)
+        if cu:
+            chaves.append(cu)
+    except Exception:
+        pass
+    try:
+        norm_titulo = normalizar(titulo_val)
+        norm_titulo = re.sub(r"[^a-z0-9]+", " ", norm_titulo).strip()
+        if norm_titulo:
+            chaves.append("titulo:" + norm_titulo[:120])
+    except Exception:
+        pass
+    return chaves
+
+
 def titulo_ignorado(titulo):
     normal = normalizar(titulo)
     if not normal:
@@ -631,7 +694,13 @@ def chave_link(link):
     link = str(link or "").strip()
     if not link:
         return None
-    partes = urlparse(link)
+    try:
+        norm = normalizar_link_canonico_loja(link)
+    except Exception:
+        norm = link
+    if not norm:
+        return None
+    partes = urlparse(norm)
     host = partes.netloc.lower()
     if host.startswith("www."):
         host = host[4:]
@@ -639,6 +708,47 @@ def chave_link(link):
     if not host:
         return None
     return f"url:{host}{caminho}"
+
+
+def chave_id_canonico_loja(link):
+    link = str(link or "").strip()
+    if not link:
+        return None
+    try:
+        norm = normalizar_link_canonico_loja(link) or link
+        p = urlparse(norm)
+        host = (p.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = unquote(p.path or "")
+        if "amazon." in host or host == "amzn.to":
+            m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})", path, re.IGNORECASE)
+            if m:
+                return f"amazon:{m.group(1).upper()}"
+        if "shopee" in host:
+            m = re.search(r"/product/(\d+)/(\d+)", path) or re.search(r"-i\.(\d+)\.(\d+)", path)
+            if m:
+                return f"shopee:{m.group(1)}_{m.group(2)}"
+        if "mercadolivre" in host or "mercadolibre" in host or "meli.la" in host:
+            m = re.search(r"(MLB-?\d+)", path, re.IGNORECASE)
+            if m:
+                uid = "MLB" + re.sub(r"\D", "", m.group(1))
+                return f"ml:{uid}"
+        if "aliexpress" in host:
+            m = re.search(r"/item/(?:[^/]*?-)?(\d+)\.html", path, re.IGNORECASE) or re.search(r"/item/(\d+)", path)
+            if m:
+                return f"ali:{m.group(1)}"
+        if "kabum.com.br" in host:
+            m = re.search(r"/produto/(\d+)", path)
+            if m:
+                return f"kabum:{m.group(1)}"
+        if "magazineluiza" in host or "magazinevoce" in host or "magalu" in host:
+            m = re.search(r"/p/([A-Za-z0-9_-]+)", path) or re.search(r"/produto/([A-Za-z0-9_-]+)", path)
+            if m:
+                return f"magalu:{m.group(1)}"
+    except Exception:
+        pass
+    return None
 
 
 def chave_cupom_preco(item):
@@ -746,7 +856,10 @@ def produto_similar(item, alertados):
 
 def assinaturas_item(item):
     chaves = []
-    for chave in (chave_cupom_preco(item), chave_produto_item(item), assinatura_titulo_item(item)):
+    for chave in (
+        chave_id_canonico_loja(item.get("permalink")),
+        chave_cupom_preco(item), chave_produto_item(item), assinatura_titulo_item(item),
+    ):
         if chave:
             chaves.append(chave)
     return chaves
@@ -1758,6 +1871,8 @@ def host_loja_permitida(host):
     )
     if any(termo in host for termo in bloqueados):
         return False
+    if "shopeemobile" in host or "trackingsdk" in host:
+        return False
     return (
         host.endswith("amazon.com.br")
         or host.endswith("amazon.com")
@@ -1825,6 +1940,10 @@ HOSTS_AGREGADORES_LINK = {
 }
 
 
+def normalizar_link_canonico_loja(url):
+    return _limpar_params_rastreio(url)
+
+
 def _limpar_params_rastreio(url):
     url = limpar_url(url)
     if not url:
@@ -1832,11 +1951,37 @@ def _limpar_params_rastreio(url):
     try:
         partes = urlparse(url)
         from urllib.parse import parse_qsl, urlencode, urlunsplit
-        drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_")
+        host = (partes.netloc or "").lower().split("@")[-1].split(":")[0]
+        host_sem_www = host[4:] if host.startswith("www.") else host
+        caminho = partes.path or "/"
+        if "shopeemobile" in host_sem_www or "trackingsdk" in host_sem_www:
+            return ""
+        if "shopee" in host_sem_www:
+            m = re.search(r"/product/(\d+)/(\d+)", caminho) or re.search(r"-i\.(\d+)\.(\d+)", caminho)
+            if m:
+                return f"https://shopee.com.br/product/{m.group(1)}/{m.group(2)}"
+            return ""
+        if host_sem_www.endswith("amazon.com.br") or host_sem_www == "amazon.com" or host_sem_www.endswith(".amazon.com"):
+            m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:/|$)", caminho, flags=re.IGNORECASE)
+            if m_asin:
+                return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
+        if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
+            m_ml = re.search(r"/p/(MLB-?\d+)", caminho, flags=re.IGNORECASE)
+            if m_ml:
+                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
+                return f"https://www.mercadolivre.com.br/p/{mid}"
+            if re.search(r"/MLB-?\d+", caminho, flags=re.IGNORECASE):
+                limpo = re.sub(r"/+$", "", caminho) or "/"
+                if "produto." in host_sem_www:
+                    return f"https://produto.mercadolivre.com.br{limpo}"
+                return f"https://www.mercadolivre.com.br{limpo}"
+        drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_", "gads_", "mmp_", "uls_")
         drop_exact = {
             "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
             "src", "source", "mkt", "mc_cid", "mc_eid", "fbclid", "gclid", "igshid",
             "si", "_encoding", "scm", "spm", "psc", "coupon", "cupom",
+            "gads_t_sig", "mmp_pid", "uls_trackid", "xptdk", "sp_atk", "srsltid", "smtt",
+            "is_from_login", "sh", "spm_id_from",
         }
         query = []
         for k, v in parse_qsl(partes.query, keep_blank_values=True):
@@ -1844,10 +1989,9 @@ def _limpar_params_rastreio(url):
             if kl.startswith(drop_prefixes) or kl in drop_exact:
                 continue
             query.append((k, v))
-        caminho = partes.path or "/"
         if caminho != "/" and caminho.endswith("/"):
             caminho = caminho[:-1]
-        return urlunsplit((partes.scheme or "https", partes.netloc, caminho, urlencode(query, doseq=True), ""))
+        return urlunsplit((partes.scheme or "https", host_sem_www, caminho, urlencode(query, doseq=True), ""))
     except Exception:
         return url.split("#")[0]
 
@@ -1884,15 +2028,41 @@ def url_loja_direta(url):
         return ""
     if _host_redirecionador(url):
         return ""
-    partes = urlparse(url)
-    host = partes.netloc.lower()
+    normalizada = _limpar_params_rastreio(url)
+    if not normalizada:
+        return ""
+    partes = urlparse(normalizada)
+    host = (partes.netloc or "").lower()
     if not host or "promobit" in host or "promoby" in host:
         return ""
-    if not eh_link_loja(url):
+    if not host_loja_permitida(host):
         return ""
-    if not partes.path.strip("/"):
+    if not eh_link_loja(normalizada):
         return ""
-    return url
+    path_low = (partes.path or "").lower()
+    if not path_low.strip("/"):
+        return ""
+    if any(x in path_low for x in ("/busca", "/search", "/pesquisa", "/categoria", "/categorias", "/login", "/cadastro", "/carrinho", "/cart")):
+        return ""
+    if host.endswith("amazon.com.br") or host == "amazon.com" or host.endswith(".amazon.com"):
+        if not re.search(r"/(?:dp|gp/product|gp/aw/d)/[a-z0-9]{10}(?:/|$)", path_low):
+            return ""
+    elif "mercadolivre" in host or "mercadolibre" in host:
+        if not (re.search(r"/p/mlb-?\d+", path_low) or re.search(r"/mlb-?\d+", path_low)):
+            return ""
+    elif "shopee" in host:
+        if not re.search(r"/product/\d+/\d+", path_low):
+            return ""
+    elif "aliexpress" in host:
+        if not re.search(r"/item/", path_low):
+            return ""
+    elif host.endswith("kabum.com.br") or host.endswith("terabyteshop.com.br") or host.endswith("pichau.com.br"):
+        if "/produto/" not in path_low:
+            return ""
+    elif host.endswith("magazineluiza.com.br") or host.endswith("magazinevoce.com.br") or host.endswith("magalu.com"):
+        if not (path_low.startswith("/p/") or "/produto/" in path_low or "/p/" in path_low):
+            return ""
+    return normalizada
 
 
 def _candidatos_links_html(texto, base):
@@ -2457,9 +2627,64 @@ def enviar_oferta_blindada(
         except Exception as erro_trava:
             print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
 
+        if not imagem:
+            try:
+                imagem = extrair_imagem_pagina(link_direto)
+            except Exception as erro_img:
+                print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
+                imagem = None
+
+        chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje = dados_hoje.get("itens") or {}
+        chaves_antigas_mon = [c for c in chaves_mon if c in itens_hoje]
+        msg_antigas_mon = []
+        if chaves_antigas_mon:
+            registro_antigo = itens_hoje.get(chaves_antigas_mon[0]) or {}
+            preco_antigo = registro_antigo.get("preco")
+            try:
+                preco_antigo_num = float(preco_antigo) if preco_antigo is not None else None
+            except (TypeError, ValueError):
+                preco_antigo_num = None
+            pode_reenviar = (
+                preco_val is not None and preco_val > 0
+                and preco_antigo_num is not None and preco_antigo_num > 0
+                and preco_val <= preco_antigo_num * 0.95
+            )
+            if not pode_reenviar:
+                print(
+                    f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
+                    file=sys.stderr,
+                )
+                return 0
+            vistos_del = set()
+            for chave_ant in chaves_antigas_mon:
+                reg_ant = itens_hoje.get(chave_ant) or {}
+                par = (str(reg_ant.get("chat_id") or chat_id), reg_ant.get("message_id"))
+                if par[1] and par not in vistos_del:
+                    vistos_del.add(par)
+                    _apagar_mensagem_monitor(token, par[0], par[1])
+                msg_antigas_mon.append(par[1])
+
+        chaves_tocadas = list(dict.fromkeys(
+            list(chaves_mon) + [k for k, v in itens_hoje.items() if v in [itens_hoje.get(c) for c in chaves_antigas_mon]]
+        ))
+        snapshot_hoje = {k: (json.loads(json.dumps(itens_hoje[k])) if k in itens_hoje else None) for k in chaves_tocadas}
+        registro_reserva = {"chat_id": str(chat_id), "preco": preco_val, "message_id": 0}
+        for chave_res in chaves_tocadas:
+            itens_hoje[chave_res] = dict(registro_reserva)
+        dados_hoje["itens"] = itens_hoje
+        _salvar_enviados_hoje_mon(dados_hoje)
+
         snapshot = None
         if alertados is not None and item is not None:
             if ja_alertado(item, alertados):
+                for chave_res in chaves_tocadas:
+                    if snapshot_hoje.get(chave_res) is None:
+                        itens_hoje.pop(chave_res, None)
+                    else:
+                        itens_hoje[chave_res] = snapshot_hoje[chave_res]
+                _salvar_enviados_hoje_mon(dados_hoje)
                 return 0
             snapshot = set(alertados)
             registrar_alertado(item, alertados)
@@ -2474,13 +2699,25 @@ def enviar_oferta_blindada(
         _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
 
         mid = _enviar_telegram_impl(token, chat_id, texto, imagem, permitir_texto=permitir_texto)
-        if not mid and snapshot is not None:
-            alertados.clear()
-            alertados.update(snapshot)
-            try:
-                salvar_alertados(alertados)
-            except OSError as erro:
-                print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+        if mid:
+            registro_final = {"chat_id": str(chat_id), "preco": preco_val, "message_id": int(mid)}
+            for chave_res in chaves_tocadas:
+                itens_hoje[chave_res] = dict(registro_final)
+            _salvar_enviados_hoje_mon(dados_hoje)
+        else:
+            for chave_res in chaves_tocadas:
+                if snapshot_hoje.get(chave_res) is None:
+                    itens_hoje.pop(chave_res, None)
+                else:
+                    itens_hoje[chave_res] = snapshot_hoje[chave_res]
+            _salvar_enviados_hoje_mon(dados_hoje)
+            if snapshot is not None:
+                alertados.clear()
+                alertados.update(snapshot)
+                try:
+                    salvar_alertados(alertados)
+                except OSError as erro:
+                    print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
         return int(mid or 0)
 
 

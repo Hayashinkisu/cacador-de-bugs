@@ -814,10 +814,10 @@ def _extrair_identificador_link(link):
         if "shopee" in host:
             m = re.search(r"/product/(\d+)/(\d+)", path)
             if m:
-                return f"shopee:{m.group(2)}"
+                return f"shopee:{m.group(1)}_{m.group(2)}"
             m = re.search(r"-i\.(\d+)\.(\d+)", path)
             if m:
-                return f"shopee:{m.group(2)}"
+                return f"shopee:{m.group(1)}_{m.group(2)}"
 
         if "kabum.com.br" in host:
             m = re.search(r"/produto/(\d+)", path)
@@ -3524,27 +3524,48 @@ def normalizar_link_produto(link):
         link_limpo = link.split("#")[0].strip()
         from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
         parts = urlsplit(link_limpo)
-        host = (parts.netloc or "").lower()
+        host = (parts.netloc or "").lower().split("@")[-1].split(":")[0]
         host_sem_www = host[4:] if host.startswith("www.") else host
         path = parts.path or "/"
+        if "shopeemobile" in host_sem_www or "trackingsdk" in host_sem_www:
+            return ""
+        if "shopee" in host_sem_www:
+            m = re.search(r"/product/(\d+)/(\d+)", path)
+            if not m:
+                m = re.search(r"-i\.(\d+)\.(\d+)", path)
+            if m:
+                return f"https://shopee.com.br/product/{m.group(1)}/{m.group(2)}"
+            return ""
         if host_sem_www.endswith("amazon.com.br") or host_sem_www == "amazon.com" or host_sem_www.endswith(".amazon.com"):
             path_amz = re.split(r"/ref=", path, maxsplit=1, flags=re.IGNORECASE)[0]
             m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:/|$)", path_amz, flags=re.IGNORECASE)
             if m_asin:
                 return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
             path = path_amz
-            host = "www.amazon.com.br"
-        else:
-            host = host_sem_www
+            host_sem_www = "amazon.com.br"
+        if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
+            m_ml = re.search(r"/p/(MLB-?\d+)", path, flags=re.IGNORECASE)
+            if m_ml:
+                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
+                return f"https://www.mercadolivre.com.br/p/{mid}"
+            m_ml_path = re.search(r"/(MLB-?\d+)", path, flags=re.IGNORECASE)
+            if m_ml_path:
+                mid_path = m_ml_path.group(1).upper()
+                clean_path = re.sub(r"/+$", "", path) or "/"
+                if host_sem_www.startswith("produto.") or "produto." in host_sem_www:
+                    return f"https://produto.mercadolivre.com.br{clean_path}"
+                return f"https://www.mercadolivre.com.br{clean_path}"
         q = []
         drop_prefixes = (
             "utm_", "matt_", "gclid_", "fbclid_", "mc_",
-            "aff_", "pd_rd_", "pf_rd_",
+            "aff_", "pd_rd_", "pf_rd_", "gads_", "mmp_", "uls_",
         )
         drop_exact = {
             "tag","ref","ref_","aff","affiliate","afid","campanha","campaign","src","source",
             "mkt","mc_cid","mc_eid","fbclid","gclid","igshid","si","_encoding","scm","spm",
-            "pd_rd_r","pd_rd_w","pd_rd_wg","pf_rd_p","pf_rd_r","psc","coupon","cupom"
+            "pd_rd_r","pd_rd_w","pd_rd_wg","pf_rd_p","pf_rd_r","psc","coupon","cupom",
+            "gads_t_sig","mmp_pid","uls_trackid","xptdk","sp_atk","srsltid","smtt",
+            "is_from_login","sh","spm_id_from",
         }
         for k, v in parse_qsl(parts.query, keep_blank_values=True):
             kl = k.lower()
@@ -3555,7 +3576,7 @@ def normalizar_link_produto(link):
         if path != "/" and path.endswith("/"):
             path = path[:-1]
         scheme = (parts.scheme or "https").lower()
-        return urlunsplit((scheme, host, path, query, ""))
+        return urlunsplit((scheme, host_sem_www, path, query, ""))
     except Exception:
         return link.split("?")[0].split("#")[0].strip()
 
@@ -3927,6 +3948,48 @@ def _imagem_bytes_valida(dados, content_type=""):
     if ct and not ct.startswith("image/"):
         return False
     return _formato_imagem_bytes(dados) is not None
+
+
+def _extrair_imagem_og_pagina(url, timeout=6):
+    if not url or not str(url).startswith(("http://", "https://")):
+        return None
+    try:
+        from urllib.parse import urljoin
+        r = requests.get(
+            str(url),
+            timeout=timeout,
+            allow_redirects=True,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+            },
+        )
+        if getattr(r, "status_code", 0) != 200:
+            return None
+        html_txt = str(getattr(r, "text", "") or "")
+        padrao = r'<meta\b[^>]*(?:property|name)\s*=\s*["\'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["\'][^>]*>'
+        candidatos = []
+        for tag in re.findall(padrao, html_txt, flags=re.IGNORECASE):
+            m = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            if m:
+                candidatos.append(m.group(1))
+        for tag in re.findall(r'<meta\b[^>]*>', html_txt, flags=re.IGNORECASE):
+            if re.search(r'(?:property|name)\s*=\s*["\'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["\']', tag, flags=re.IGNORECASE):
+                m = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+                if m:
+                    candidatos.append(m.group(1))
+        base = getattr(r, "url", None) or str(url)
+        for cand in candidatos:
+            img = html.unescape(str(cand or "")).strip().replace("\\/", "/")
+            if not img or img.startswith("data:"):
+                continue
+            img = urljoin(base, img)
+            if img.startswith(("http://", "https://")):
+                return img
+    except Exception as e:
+        log.debug("Falha ao extrair og:image de %s: %s", url, e)
+    return None
 
 
 def _baixar_foto_fresca(url_foto):
@@ -4830,6 +4893,28 @@ def enviar_oferta_blindada(
                 )
                 return False
 
+    # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
+    foto_bytes = None
+    if foto:
+        if isinstance(foto, (bytes, bytearray)):
+            dados = bytes(foto)
+            if _imagem_bytes_valida(dados):
+                foto_bytes = dados
+            else:
+                log.debug("Foto bytes ignorada por formato invalido (%s)", origem)
+        else:
+            foto_bytes = _baixar_foto_fresca(foto)
+
+    if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
+        og_img = _extrair_imagem_og_pagina(link_eff)
+        if og_img:
+            foto_bytes = _baixar_foto_fresca(og_img)
+            if foto_bytes:
+                log.info("Foto recuperada via og:image (%s): %s", origem, og_img[:120])
+    if not foto_bytes and not eh_teste_manual:
+        log.info("TRAVA FOTO OBRIGATORIA v9.4: oferta descartada sem imagem valida (%s)", origem)
+        return False
+
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
     old_msg_ids = []
@@ -4870,18 +4955,6 @@ def enviar_oferta_blindada(
         for cid_antigo, mid_antigo in msgs_hoje:
             if mid_antigo:
                 _apagar_mensagem_telegram(cid_antigo or chat_id, mid_antigo)
-
-    # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
-    foto_bytes = None
-    if foto:
-        if isinstance(foto, (bytes, bytearray)):
-            dados = bytes(foto)
-            if _imagem_bytes_valida(dados):
-                foto_bytes = dados
-            else:
-                log.debug("Foto bytes ignorada por formato invalido (%s)", origem)
-        else:
-            foto_bytes = _baixar_foto_fresca(foto)
 
     if canonical_id:
         reserva_persistente_tg = _reservar_envio_persistente_tg(
@@ -6029,6 +6102,32 @@ def _host_url(url):
         return ""
 
 
+def _host_loja_permitida(host):
+    host = (host or "").lower().strip()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    if any(t in host for t in ("shopeemobile", "trackingsdk", "pelando", "promobit", "gatry", "hardmob", "promoby", "encurt", "telegram", "telesco")):
+        return False
+    if host in {"t.me", "wa.me", "whatsapp.com", "facebook.com", "instagram.com", "bit.ly", "tinyurl.com", "cutt.ly", "linktr.ee", "s.click.aliexpress.com", "a.aliexpress.com", "amzn.to", "meli.la", "shope.ee", "s.shopee.com.br", "divulgador.magalu.com"} or _eh_host_encurtador_loja(host):
+        return False
+    return any(
+        host == d or host.endswith("." + d)
+        for d in (
+            "amazon.com.br", "amazon.com", "mercadolivre.com.br", "mercadolivre.com",
+            "mercadolibre.com", "shopee.com.br", "shopee.com", "kabum.com.br",
+            "aliexpress.com", "magazineluiza.com.br", "magazinevoce.com.br", "magalu.com",
+            "casasbahia.com.br", "extra.com.br", "pontofrio.com.br", "americanas.com.br",
+            "carrefour.com.br", "fastshop.com.br", "terabyteshop.com.br", "pichau.com.br",
+            "samsung.com", "lg.com", "dell.com", "lenovo.com", "acer.com", "hp.com",
+            "positivo.com.br", "motorola.com.br", "motorola.com", "xiaomi.com", "mi.com",
+            "netshoes.com.br", "centauro.com.br", "nike.com.br", "adidas.com.br",
+            "renner.com.br", "riachuelo.com.br", "shein.com",
+        )
+    )
+
+
 def _dominio_ignorado_oferta(host):
     host = (host or "").lower()
     for d in DOMINIOS_IGNORADOS_OFERTA:
@@ -6107,7 +6206,9 @@ def _eh_link_produto_direto(url):
         if _eh_link_social_intermediario(url):
             return False
         host = _host_url(url)
-        if not host or _dominio_ignorado_oferta(host):
+        if not host or _dominio_ignorado_oferta(host) or not _host_loja_permitida(host):
+            return False
+        if "shopeemobile" in host or "trackingsdk" in host:
             return False
         if _eh_host_agregador_ou_social(host) or _eh_host_encurtador_loja(host):
             return False
@@ -6889,8 +6990,8 @@ def _limpar_link_para_envio(url, origem=""):
         u = "https://" + u.lstrip("/")
     direto = _resolver_link_direto_global(u, origem=origem)
     if direto:
-        direto = normalizar_link_produto(direto) or direto
-        if _eh_link_produto_direto(direto):
+        direto = normalizar_link_produto(direto)
+        if direto and _eh_link_produto_direto(direto):
             return direto
     host_orig = _host_url(u)
     if _eh_host_encurtador_loja(host_orig):
