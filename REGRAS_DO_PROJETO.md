@@ -1,4 +1,4 @@
-# [v9.4] Regras Invioláveis do Projeto
+# [v9.5] Regras Invioláveis do Projeto
 
 ## 0. LEIS PÉTREAS IMUTÁVEIS DO PROJETO (NUNCA ALTERAR OU SOBRESCREVER)
 - **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS):** Nenhuma oferta de nenhuma fonte (canais Telegram, Mercado Livre, KaBuM!, Gatry, Pelando, Promobit, Hardmob ou Varredura Manual) pode ser enviada sem passar antes pela validação completa de `🔒 Travas & Bloqueios` (todas as 29 travas padrão + travas dinâmicas do usuário).
@@ -14,6 +14,14 @@
   
   `(Canal: @...)` ou `(Fonte: ...)`
 - **LEI PÉTREA 5 (SEMPRE LINK DIRETO E LIMPO DA LOJA — ZERO AGREGADOR, ENCURTADOR OU SDK):** Nunca envie links de Pelando, Gatry, Promobit, Hardmob, encurtadores (`encurtos.com`, `amzlink.to`, `bit.ly`, `meli.la`, `amzn.to`, `s.click.*`, `shope.ee`), links de telemetria (`deo.shopeemobile.com`, `shopee-trackingsdk`) ou URLs gigantes com `?gads_t_sig=` / `utm_` / `tag=`. Sempre normalize para a URL curta oficial da loja (`https://shopee.com.br/product/<shopid>/<itemid>`, `https://www.amazon.com.br/dp/<ASIN>`, `https://www.mercadolivre.com.br/p/<MLB>`, etc.); se não resolver até uma página real de produto da loja, **descarte a oferta imediatamente**.
+- **LEI PÉTREA 6 (PESQUISA AUTOMÁTICA CONTÍNUA 24H POR DIA — NUNCA PARAR):** Os loops de busca nas lojas diretas (Mercado Livre e KaBuM!), nos sites agregadores (Gatry, Pelando, Promobit, Hardmob) e no monitoramento dos canais do Telegram DEVEM rodar automaticamente 24 horas por dia, 7 dias por semana, com watchdog de auto-reinício caso qualquer tarefa pare, e keep-alive HTTP contínuo para impedir que o servidor do Render hiberne.
+
+## [v9.5] PESQUISA CONTÍNUA 24H, BOTÕES E FALLBACK DE FOTO
+
+- **Watchdog de pesquisa 24h:** `watchdog_pesquisa_24h` roda em segundo plano verificando a cada 30 segundos se as tasks de pesquisa nas lojas/agregadores, monitoramento Telethon 24h e keep-alive estão vivas (`not task.done()`); se qualquer task cair por exceção ou rede, é reiniciada automaticamente sem parar o bot.
+- **Botões `🔎 Varredura Agora` e `🐛 Buscar Bugs`:** respondem imediatamente ao clique, enviam a mensagem `"🔎 Iniciando varredura / busca por bugs em tempo real..."`, executam a varredura em tarefa assíncrona protegida (`asyncio.create_task` + `try...except` + `asyncio.wait_for(..., timeout=45)`) e SEMPRE editam/enviam um relatório completo com ofertas analisadas, enviadas, barradas por travas/repetição e eventual erro técnico.
+- **Fallback de foto:** em `enviar_oferta_blindada(...)`, se a oferta já veio com foto, envia como foto; se veio sem foto, tenta buscar `og:image` com `timeout=3s`; se a loja bloquear ou o Telegram recusar a imagem (`BadRequest`), faz fallback automático para `send_message` mantendo a mesma legenda limpa e o link curto da loja, sem descartar ofertas válidas.
+- **Versão:** `BOT_VERSION = "v9.5"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`; `"bot_version": "v9.5"` em `config.json`. As 5 Leis Pétreas anteriores e todas as 29 travas permanecem 100% intactas.
 
 ## [v9.4] AUDITORIA DE EMERGÊNCIA — AUTO-LEITURA, ANTI-REPETIÇÃO, TRAVAS, LINKS E COLETORES
 

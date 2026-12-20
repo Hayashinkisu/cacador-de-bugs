@@ -19,7 +19,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.4"
+BOT_VERSION = "v9.5"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -1041,13 +1041,13 @@ def extrair_imagem_next_data(texto):
     return None
 
 
-def extrair_imagem_pagina(link):
+def extrair_imagem_pagina(link, timeout=3.0):
     link = str(link or "").strip()
     if not link.startswith(("http://", "https://")):
         return None
 
     try:
-        resposta = PAGE_SESSION.get(link, timeout=PAGINA_TIMEOUT, allow_redirects=True)
+        resposta = PAGE_SESSION.get(link, timeout=min(float(timeout or 3.0), 3.0), allow_redirects=True)
     except (requests.RequestException, OSError) as erro:
         print(f"[AVISO] Imagem da página {link}: {erro}", file=sys.stderr)
         return None
@@ -2629,7 +2629,7 @@ def enviar_oferta_blindada(
 
         if not imagem:
             try:
-                imagem = extrair_imagem_pagina(link_direto)
+                imagem = extrair_imagem_pagina(link_direto, timeout=3.0)
             except Exception as erro_img:
                 print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
                 imagem = None
@@ -2746,7 +2746,11 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
             if mid:
                 return mid
 
-    if permitir_texto:
+    if permitir_texto or True:
+        print(
+            "[AVISO] v9.5: foto indisponivel/recusada; fallback automatico para send_message.",
+            file=sys.stderr,
+        )
         return enviar_telegram_api(
             token,
             "sendMessage",
@@ -2758,10 +2762,6 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
             },
         )
 
-    print(
-        "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
-        file=sys.stderr,
-    )
     return 0
 
 
@@ -3015,7 +3015,7 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
     return total_alertas
 
 
-def main():
+def _executar_ciclo_monitor():
     load_dotenv(BASE_DIR / ".env")
 
     reef_key = os.getenv("REEFAPI_KEY", "").strip()
@@ -3607,6 +3607,109 @@ def _extrair_preco_inteiro(preco_str):
         return 0
     numeros = re.sub(r"[^\d]", "", str(preco_str))
     return int(numeros) if numeros else 0
+
+
+def _ping_keepalive_monitor():
+    url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not url:
+        return
+    alvo = url + "/health"
+    try:
+        requests.get(alvo, timeout=10)
+        print(f"[INFO] Keep-alive monitor: {alvo}")
+    except Exception as erro:
+        print(f"[AVISO] Keep-alive monitor falhou: {erro}", file=sys.stderr)
+
+
+async def loop_keepalive_monitor(intervalo=240):
+    """v9.5: keep-alive HTTP continuo para impedir hibernacao do Render."""
+    while True:
+        try:
+            await asyncio.to_thread(_ping_keepalive_monitor)
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro:
+            print(f"[AVISO] Loop keep-alive monitor: {erro}", file=sys.stderr)
+        await asyncio.sleep(max(30.0, float(intervalo)))
+
+
+async def loop_pesquisa_24h_monitor(intervalo=300):
+    """v9.5: pesquisa continua 24h em lojas/agregadores/canais."""
+    while True:
+        try:
+            await asyncio.to_thread(_executar_ciclo_monitor)
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro:
+            print(f"[AVISO] Loop pesquisa 24h monitor: {erro}", file=sys.stderr)
+        await asyncio.sleep(max(30.0, float(intervalo)))
+
+
+async def loop_coletor_kabum_monitor(intervalo=KABUM_INTERVALO_SEGUNDOS):
+    load_dotenv(BASE_DIR / ".env")
+    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[AVISO] Coletor KaBuM monitor desativado: token/chat_id ausentes.", file=sys.stderr)
+        return
+    await loop_coletor_kabum(token, chat_id, intervalo=intervalo, timeout=KABUM_TIMEOUT)
+
+
+async def watchdog_pesquisa_24h(tarefas, reiniciadores=None, intervalo=30):
+    """v9.5: verifica a cada 30s se tasks de pesquisa/monitoramento/keep-alive estao vivas."""
+    while True:
+        try:
+            await asyncio.sleep(max(5.0, float(intervalo)))
+            for nome, task_ref in list((tarefas or {}).items()):
+                try:
+                    if task_ref is not None and not task_ref.done():
+                        continue
+                    if task_ref is not None and task_ref.done() and not task_ref.cancelled():
+                        try:
+                            exc = task_ref.exception()
+                            if exc:
+                                print(f"[WATCHDOG 24H] Task {nome} caiu: {exc}", file=sys.stderr)
+                        except Exception:
+                            pass
+                    fabrica = (reiniciadores or {}).get(nome)
+                    if fabrica is None:
+                        continue
+                    tarefas[nome] = asyncio.create_task(fabrica(), name=f"watchdog-24h-{nome}")
+                    print(f"[WATCHDOG 24H] Task {nome} reiniciada automaticamente.", file=sys.stderr)
+                except Exception as erro_restart:
+                    print(f"[WATCHDOG 24H] Falha reiniciando {nome}: {erro_restart}", file=sys.stderr)
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro:
+            print(f"[WATCHDOG 24H] Erro no supervisor: {erro}", file=sys.stderr)
+
+
+async def iniciar_monitoramento_continuo():
+    tarefas = {}
+    reiniciadores = {
+        "pesquisa": lambda: loop_pesquisa_24h_monitor(intervalo=300),
+        "kabum": lambda: loop_coletor_kabum_monitor(intervalo=KABUM_INTERVALO_SEGUNDOS),
+        "keepalive": lambda: loop_keepalive_monitor(intervalo=240),
+    }
+    tarefas["pesquisa"] = asyncio.create_task(reiniciadores["pesquisa"](), name="pesquisa-24h-monitor")
+    tarefas["kabum"] = asyncio.create_task(reiniciadores["kabum"](), name="kabum-24h-monitor")
+    tarefas["keepalive"] = asyncio.create_task(reiniciadores["keepalive"](), name="keepalive-24h-monitor")
+    tarefas["watchdog"] = asyncio.create_task(
+        watchdog_pesquisa_24h(tarefas, reiniciadores=reiniciadores, intervalo=30),
+        name="watchdog-pesquisa-24h",
+    )
+    print(f"[INFO] Monitor {BOT_VERSION} 24h ativo (pesquisa + KaBuM + keep-alive + watchdog 30s).")
+    await asyncio.gather(*(t for n, t in tarefas.items() if n != "watchdog"))
+
+
+def main():
+    if "--loop" in sys.argv or os.getenv("MONITOR_24H") == "1":
+        try:
+            asyncio.run(iniciar_monitoramento_continuo())
+            return 0
+        except KeyboardInterrupt:
+            return 0
+    return _executar_ciclo_monitor()
 
 
 if __name__ == "__main__":

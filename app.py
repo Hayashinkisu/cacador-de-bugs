@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.4"
+BOT_VERSION = "v9.5"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -4906,14 +4906,17 @@ def enviar_oferta_blindada(
             foto_bytes = _baixar_foto_fresca(foto)
 
     if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
-        og_img = _extrair_imagem_og_pagina(link_eff)
+        try:
+            og_img = _extrair_imagem_og_pagina(link_eff, timeout=3)
+        except Exception as e_og:
+            log.debug("Falha og:image (%s): %s", origem, e_og)
+            og_img = None
         if og_img:
             foto_bytes = _baixar_foto_fresca(og_img)
             if foto_bytes:
                 log.info("Foto recuperada via og:image (%s): %s", origem, og_img[:120])
     if not foto_bytes and not eh_teste_manual:
-        log.info("TRAVA FOTO OBRIGATORIA v9.4: oferta descartada sem imagem valida (%s)", origem)
-        return False
+        log.info("FALLBACK TEXTO v9.5: foto indisponivel/bloqueada; enviando send_message (%s)", origem)
 
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
@@ -5677,6 +5680,32 @@ async def _loop_coletor_kabum_app():
             log.warning("Coletor KaBuM falhou no ciclo: %s", e)
 
 
+def _executar_ciclo_mercadolivre_app():
+    itens = buscar_ml_html(max_por_fonte=30)
+    novos, _ = processar_e_enviar_ml(
+        itens,
+        limite_envio=None,
+        origem_label="Mercado Livre (HTML)",
+    )
+    return int(novos or 0), len(itens or [])
+
+
+async def _loop_mercadolivre_app():
+    """v9.5: busca continua Mercado Livre 24h isolada em thread."""
+    while True:
+        try:
+            novos, total = await asyncio.to_thread(_executar_ciclo_mercadolivre_app)
+            if novos:
+                log.info("ML HTML 24h: %d alerta(s) novo(s)", novos)
+            else:
+                log.info("ML HTML 24h: ciclo sem alertas novos (extraidos=%d)", total)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error("Erro motor Mercado Livre HTML 24h: %s", e)
+        await asyncio.sleep(60)
+
+
 async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=25, janela_segundos=None):
     out = []
     destino_ids = ids_chats_destino_telegram()
@@ -5780,6 +5809,58 @@ async def loop_varredor_canais_ativos(client, entidades, limite_por_canal=25):
         except Exception as e:
             log.error("Varredor ativo de canais falhou: %s", e)
         await asyncio.sleep(CICLO_VARREDURA_SEGUNDOS)
+
+
+async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, intervalo=30.0):
+    """v9.5: supervisor 24h; reinicia tasks de pesquisa/keepalive/Telethon que cairem."""
+    while True:
+        try:
+            await asyncio.sleep(max(5.0, float(intervalo or 30.0)))
+            if client is not None:
+                try:
+                    conectado = client.is_connected()
+                except Exception:
+                    conectado = False
+                if not conectado:
+                    log.warning("[WATCHDOG 24H] Telethon desconectado. Reconectando...")
+                    try:
+                        await client.connect()
+                        if await client.is_user_authorized():
+                            async with _telethon_io_guard(timeout=45) as ok_wd:
+                                total_dlg = 0
+                                if ok_wd:
+                                    dlg_wd = await client.get_dialogs(limit=None)
+                                    total_dlg = len(dlg_wd or [])
+                            log.info("[WATCHDOG 24H] Telethon reconectado (dialogs=%d).", total_dlg)
+                        else:
+                            log.error("[WATCHDOG 24H] Sessao Telethon nao autorizada apos reconexao.")
+                    except Exception as e_wd:
+                        log.error("[WATCHDOG 24H] Falha ao reconectar Telethon: %s", e_wd)
+            for nome_tarefa, task_ref in list(tarefas.items()):
+                try:
+                    if task_ref is not None and not task_ref.done():
+                        continue
+                    if task_ref is not None and task_ref.done() and not task_ref.cancelled():
+                        try:
+                            exc = task_ref.exception()
+                            if exc:
+                                log.warning("[WATCHDOG 24H] Task %s caiu: %s", nome_tarefa, exc)
+                        except Exception:
+                            pass
+                    fabrica = (reiniciadores or {}).get(nome_tarefa)
+                    if fabrica is None:
+                        continue
+                    tarefas[nome_tarefa] = asyncio.create_task(
+                        fabrica(),
+                        name=f"watchdog-24h-{nome_tarefa}",
+                    )
+                    log.warning("[WATCHDOG 24H] Task %s reiniciada automaticamente.", nome_tarefa)
+                except Exception as e_restart:
+                    log.error("[WATCHDOG 24H] Falha reiniciando task %s: %s", nome_tarefa, e_restart)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e_wdg:
+            log.error("[WATCHDOG 24H] Erro no supervisor: %s", e_wdg)
 
 
 async def motor_telegram():
@@ -5889,52 +5970,12 @@ async def motor_telegram():
                     except Exception as e_scan:
                         log.warning("Erro no ciclo automatico unificado 30s (isolado): %s", e_scan)
 
-            async def _watchdog_monitoramento_24_7():
-                while True:
-                    try:
-                        await asyncio.sleep(_WATCHDOG_INTERVALO_SEGUNDOS)
-                        if not client.is_connected():
-                            log.warning("[WATCHDOG] Telethon desconectado. Reconectando...")
-                            try:
-                                await client.connect()
-                                if await client.is_user_authorized():
-                                    async with _telethon_io_guard(timeout=45) as ok_wd:
-                                        total_dlg = 0
-                                        if ok_wd:
-                                            dlg_wd = await client.get_dialogs(limit=None)
-                                            total_dlg = len(dlg_wd or [])
-                                    log.info("[WATCHDOG] Telethon reconectado com sucesso (dialogs=%d).", total_dlg)
-                                else:
-                                    log.error("[WATCHDOG] Sessao Telethon nao autorizada apos reconexao.")
-                            except Exception as e_wd:
-                                log.error("[WATCHDOG] Falha ao reconectar Telethon: %s", e_wd)
-                        for nome_tarefa, task_ref in list(tarefas.items()):
-                            try:
-                                if task_ref is None or task_ref.done():
-                                    if nome_tarefa == "scanner":
-                                        tarefas[nome_tarefa] = asyncio.create_task(
-                                            _loop_automatico_unificado_30s(),
-                                            name="ciclo-auto-unificado-30s",
-                                        )
-                                        log.warning("[WATCHDOG] Reiniciando monitoramento automatico...")
-                                    elif nome_tarefa == "keepalive":
-                                        tarefas[nome_tarefa] = asyncio.create_task(
-                                            _loop_keepalive_render(),
-                                            name="keepalive-render-async",
-                                        )
-                                        log.warning("[WATCHDOG] Reiniciando keep-alive Render...")
-                                    elif nome_tarefa == "kabum":
-                                        tarefas[nome_tarefa] = asyncio.create_task(
-                                            _loop_coletor_kabum_app(),
-                                            name="coletor-kabum-4min",
-                                        )
-                                        log.warning("[WATCHDOG] Reiniciando coletor KaBuM...")
-                            except Exception as e_restart:
-                                log.error("[WATCHDOG] Falha reiniciando task %s: %s", nome_tarefa, e_restart)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e_wdg:
-                        log.error("[WATCHDOG] Erro no supervisor: %s", e_wdg)
+            reiniciadores = {
+                "scanner": lambda: _loop_automatico_unificado_30s(),
+                "keepalive": lambda: _loop_keepalive_render(),
+                "kabum": lambda: _loop_coletor_kabum_app(),
+                "mercadolivre": lambda: _loop_mercadolivre_app(),
+            }
 
             tarefas["scanner"] = asyncio.create_task(
                 _loop_automatico_unificado_30s(),
@@ -5948,14 +5989,23 @@ async def motor_telegram():
                 _loop_coletor_kabum_app(),
                 name="coletor-kabum-4min",
             )
+            tarefas["mercadolivre"] = asyncio.create_task(
+                _loop_mercadolivre_app(),
+                name="coletor-mercadolivre-24h",
+            )
             task_watchdog = asyncio.create_task(
-                _watchdog_monitoramento_24_7(),
-                name="watchdog-monitoramento-24-7",
+                watchdog_pesquisa_24h(
+                    tarefas,
+                    client=client,
+                    reiniciadores=reiniciadores,
+                    intervalo=30,
+                ),
+                name="watchdog-pesquisa-24h",
             )
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
             log.info(
-                "Motor Telegram MTProto ATIVO + ciclo automatico unificado 30s (todos os canais, janela 20min + Pelando/Promobit/Gatry) + watchdog 15s + keep-alive 240s."
+                "Motor Telegram MTProto ATIVO + ciclo automatico unificado 30s (todos os canais, janela 20min + Pelando/Promobit/Gatry/Hardmob) + ML + KaBuM + watchdog 30s + keep-alive 240s."
             )
             await client.run_until_disconnected()
         except asyncio.CancelledError:
@@ -7746,6 +7796,77 @@ def buscar_gatry(max_items=40):
     return itens
 
 
+def _extrair_itens_hardmob(html_texto, base_url="https://www.hardmob.com.br", max_items=40):
+    itens = []
+    vistos = set()
+    try:
+        soup = BeautifulSoup(html_texto or "", "html.parser")
+    except Exception:
+        return itens
+    for a in soup.select('a[id^="thread_title_"], a[href*="/threads/"]'):
+        try:
+            href = urljoin(base_url, (a.get("href") or "").strip())
+            if not href.startswith(("http://", "https://")):
+                continue
+            if "/threads/" not in (urlparse(href).path or ""):
+                continue
+            chave = url_limpa_dedup(href) or href
+            if chave in vistos:
+                continue
+            titulo = _limpar_titulo_card(a.get_text(" ", strip=True))
+            if not titulo or len(titulo) < 8:
+                continue
+            card = a.find_parent("li") or a.find_parent("tr") or a.parent or a
+            texto_card = re.sub(r"\s+", " ", card.get_text(" ", strip=True))
+            valores = _precos_em_ordem_card(texto_card)
+            preco = valores[-1] if valores else extrair_preco(texto_card)
+            if preco is None:
+                continue
+            loja = _detectar_loja_oferta(texto_card)
+            texto = _montar_texto_card(titulo, valores or [preco], texto_card, loja)
+            vistos.add(chave)
+            itens.append({
+                "texto": texto,
+                "titulo": titulo,
+                "preco": preco,
+                "link": href,
+                "link_cupom": extrair_link_cupom(texto_card),
+                "cupom": extrair_cupom(texto_card),
+                "foto": _imagem_do_card(card, base_url),
+                "origem": "Hardmob",
+                "canal": "Fonte: Hardmob",
+                "loja": loja,
+                "ts": _timestamp_relativo_oferta(texto_card),
+            })
+            if len(itens) >= max_items:
+                break
+        except Exception as e:
+            log.debug("Erro extraindo card Hardmob: %s", e)
+    return itens
+
+
+def buscar_hardmob(max_items=40):
+    itens = []
+    for url_hardmob in (
+        "https://www.hardmob.com.br/forums/407-Promocoes",
+        "https://www.hardmob.com.br/forums/407-Promo%C3%A7%C3%B5es",
+    ):
+        try:
+            r = requests.get(url_hardmob, headers=PORTAL_HEADERS, timeout=8)
+            if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
+                itens = _extrair_itens_hardmob(
+                    _texto_html_resposta_v6(r), "https://www.hardmob.com.br", max_items=max_items
+                )
+                if itens:
+                    break
+            else:
+                log.warning("Hardmob HTTP %s (%s)", getattr(r, "status_code", "?"), url_hardmob)
+        except Exception as e:
+            log.warning("Falha Hardmob: %s", e)
+    log.info("Hardmob: %d item(ns) extraido(s)", len(itens))
+    return itens
+
+
 def _extrair_cards_genericos_loja(html_texto, base_url, origem, filtro_host=None, max_items=30):
     itens = []
     vistos = set()
@@ -8496,8 +8617,9 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
         ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
         ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
         ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
+        ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
     ]
-    timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18}
+    timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18, "Hardmob": 18}
     por_fonte = {
         nome: {
             "coletadas": 0,
@@ -8958,6 +9080,224 @@ def _iniciar_varredura_manual(chat_id, escopo_chat=None, callback_data="painel_v
     t = threading.Thread(target=_trabalho, name="varredura-manual", daemon=True)
     t.start()
     return t
+
+
+_BOTAO_SCAN_LOOP = None
+_BOTAO_SCAN_LOOP_LOCK = threading.Lock()
+
+
+def _obter_loop_tarefas_assincronas():
+    global _BOTAO_SCAN_LOOP
+    with _BOTAO_SCAN_LOOP_LOCK:
+        loop = _BOTAO_SCAN_LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            return loop
+        novo_loop = asyncio.new_event_loop()
+        t = threading.Thread(
+            target=novo_loop.run_forever,
+            name="loop-tarefas-assincronas",
+            daemon=True,
+        )
+        t.start()
+        _BOTAO_SCAN_LOOP = novo_loop
+        return novo_loop
+
+
+def _editar_ou_enviar_relatorio(chat_id, message_id, texto):
+    if message_id:
+        try:
+            res = _bot_api(
+                "editMessageText",
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": int(message_id),
+                    "text": str(texto or "")[:4096],
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            if res is not None:
+                return res
+        except Exception as e:
+            log.debug("Falha editando relatorio de varredura: %s", e)
+    return _bot_enviar_mensagem(chat_id, str(texto or "")[:4096])
+
+
+def _montar_relatorio_varredura_botao(resultado, erro=None, somente_bugs=False):
+    titulo = "🐛 Relatório da Busca por Bugs" if somente_bugs else "🔎 Relatório da Varredura Agora"
+    linhas = [f"<b>{titulo}</b>"]
+    if isinstance(resultado, dict):
+        analisadas = int(resultado.get("total_analisados") or 0)
+        enviadas = int(resultado.get("total_enviadas") or resultado.get("ofertas_postadas") or 0)
+        bloqueadas = int(resultado.get("bloqueadas") or resultado.get("barradas_filtros") or 0)
+        repetidas = int(resultado.get("ja_enviadas") or 0)
+        barradas = bloqueadas + repetidas
+        sem_link = int(resultado.get("sem_link") or 0)
+        falhas = int(resultado.get("falhas_envio") or 0)
+        duracao = resultado.get("duracao")
+        linhas.append(f"📊 Ofertas analisadas: <b>{analisadas}</b>")
+        linhas.append(f"📤 Ofertas enviadas: <b>{enviadas}</b>")
+        linhas.append(f"🚫 Barradas por travas/repetição: <b>{barradas}</b>")
+        linhas.append(f"🔗 Sem link direto: <b>{sem_link}</b>")
+        linhas.append(f"⚠️ Falhas de envio: <b>{falhas}</b>")
+        if duracao is not None:
+            linhas.append(f"⏱️ Tempo: <b>{float(duracao):.1f}s</b>")
+    else:
+        linhas.append("📊 Ofertas analisadas: <b>0</b>")
+        linhas.append("📤 Ofertas enviadas: <b>0</b>")
+        linhas.append("🚫 Barradas por travas/repetição: <b>0</b>")
+    if erro:
+        linhas.append("")
+        linhas.append(f"❌ Erro técnico: <code>{html.escape(str(erro)[:500])}</code>")
+    else:
+        linhas.append("")
+        linhas.append("✅ Busca finalizada.")
+    return "\n".join(linhas)
+
+
+async def _executar_varredura_botao_protegida(
+    chat_id,
+    escopo_chat,
+    callback_data,
+    somente_bugs,
+    start_message_id,
+):
+    resultado = None
+    erro = None
+    loop = asyncio.get_running_loop()
+    futuro = loop.run_in_executor(
+        None,
+        lambda: _executar_varredura_multifonte(
+            chat_id=chat_id,
+            manual=True,
+            escopo_chat=escopo_chat,
+            somente_bugs=somente_bugs,
+            automatico=True,
+        ),
+    )
+
+    def _finalizar_varredura(_fut):
+        _MANUAL_SCAN_ULTIMO_FIM[0] = time.monotonic()
+        try:
+            _liberar_varredura_cooldown(chat_id)
+        except Exception:
+            pass
+        try:
+            _liberar_callback_cooldown(chat_id, callback_data)
+        except Exception:
+            pass
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
+        except Exception:
+            pass
+
+    futuro.add_done_callback(_finalizar_varredura)
+    try:
+        resultado = await asyncio.wait_for(asyncio.wrap_future(futuro), timeout=45)
+    except asyncio.TimeoutError:
+        erro = "Tempo limite de 45s excedido; a varredura continua em segundo plano."
+    except Exception as e:
+        erro = f"{type(e).__name__}: {e}"
+    relatorio = _montar_relatorio_varredura_botao(resultado, erro=erro, somente_bugs=somente_bugs)
+    try:
+        await asyncio.to_thread(_editar_ou_enviar_relatorio, chat_id, start_message_id, relatorio)
+    except Exception as e_rep:
+        log.error("Falha enviando relatorio da varredura: %s", e_rep)
+
+
+def _agendar_varredura_botao_assincrona(
+    chat_id,
+    escopo_chat,
+    callback_data,
+    somente_bugs,
+    start_message_id,
+):
+    async def _runner():
+        tarefa = asyncio.create_task(
+            _executar_varredura_botao_protegida(
+                chat_id,
+                escopo_chat,
+                callback_data,
+                somente_bugs,
+                start_message_id,
+            ),
+            name=f"varredura-botao-{callback_data}",
+        )
+        try:
+            await tarefa
+        except Exception as e:
+            log.error("Tarefa assincrona do botao de varredura falhou: %s", e)
+
+    loop = _obter_loop_tarefas_assincronas()
+    return asyncio.run_coroutine_threadsafe(_runner(), loop)
+
+
+def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="pesquisar_bugs_agora"):
+    somente_bugs = (callback_data == "pesquisar_bugs_agora")
+    ok_cb, aviso_cb = _adquirir_callback_cooldown(chat_id, callback_data)
+    if not ok_cb:
+        _bot_enviar_mensagem(chat_id, aviso_cb)
+        return None
+    if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+        _liberar_callback_cooldown(chat_id, callback_data)
+        _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
+        return None
+    agora = time.monotonic()
+    if agora - float(_MANUAL_SCAN_ULTIMO_FIM[0] or 0.0) < _MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS:
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
+        except Exception:
+            pass
+        _liberar_callback_cooldown(chat_id, callback_data)
+        _bot_enviar_mensagem(chat_id, "⏳ Aguarde alguns segundos para iniciar nova varredura.")
+        return None
+    if not _adquirir_varredura_cooldown(chat_id):
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
+        except Exception:
+            pass
+        _liberar_callback_cooldown(chat_id, callback_data)
+        _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
+        return None
+    inicio_res = None
+    try:
+        inicio_res = _bot_enviar_mensagem(
+            chat_id,
+            "🔎 Iniciando varredura / busca por bugs em tempo real...",
+        )
+    except Exception as e:
+        log.warning("Falha enviando aviso de inicio da varredura: %s", e)
+    start_message_id = (inicio_res or {}).get("message_id") if isinstance(inicio_res, dict) else None
+    try:
+        return _agendar_varredura_botao_assincrona(
+            chat_id,
+            escopo_chat,
+            callback_data,
+            somente_bugs,
+            start_message_id,
+        )
+    except Exception as e:
+        log.error("Falha agendando varredura assincrona do botao: %s", e)
+        try:
+            _MANUAL_SCAN_GLOBAL_LOCK.release()
+        except Exception:
+            pass
+        try:
+            _liberar_varredura_cooldown(chat_id)
+        except Exception:
+            pass
+        try:
+            _liberar_callback_cooldown(chat_id, callback_data)
+        except Exception:
+            pass
+        relatorio_erro = _montar_relatorio_varredura_botao(
+            None,
+            erro=f"{type(e).__name__}: {e}",
+            somente_bugs=somente_bugs,
+        )
+        _editar_ou_enviar_relatorio(chat_id, start_message_id, relatorio_erro)
+        return None
 
 
 def _iniciar_varredura_multifonte(chat_id, manual=True, callback_data="painel_varredura_agora"):
@@ -11262,10 +11602,6 @@ def _liberar_callback_cooldown(chat_id, callback_data):
             estado["ts"] = time.monotonic()
 
 
-def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="pesquisar_bugs_agora"):
-    return _iniciar_varredura_manual(chat_id, escopo_chat=escopo_chat, callback_data=callback_data)
-
-
 def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=None):
     def _trabalho():
         try:
@@ -12031,23 +12367,46 @@ def iniciar_motores():
     session_str = os.getenv("TELETHON_SESSION", "").strip()
     telethon_ativo = bool(api_id and api_hash and session_str)
 
+    threads_reg = {}
+
+    def _iniciar_thread_supervisionada(nome, target):
+        t = threading.Thread(target=target, name=nome, daemon=True)
+        t.start()
+        threads_reg[nome] = (t, target)
+        return t
+
+    def _supervisor_threads_24h():
+        while True:
+            try:
+                time.sleep(30)
+                for nome, (thr, target) in list(threads_reg.items()):
+                    if thr is None or not thr.is_alive():
+                        log.warning("[WATCHDOG 24H THREAD] Reiniciando thread morta: %s", nome)
+                        try:
+                            nt = threading.Thread(target=target, name=nome, daemon=True)
+                            nt.start()
+                            threads_reg[nome] = (nt, target)
+                        except Exception as e_th:
+                            log.error("[WATCHDOG 24H THREAD] Falha reiniciando %s: %s", nome, e_th)
+            except Exception as e_sup:
+                log.error("[WATCHDOG 24H THREAD] Erro no supervisor: %s", e_sup)
+                time.sleep(5)
+
     if not telethon_ativo:
         with _KEEPALIVE_LOCK:
             if not _KEEPALIVE_THREAD_INICIADA:
                 _KEEPALIVE_THREAD_INICIADA = True
-                t_keep = threading.Thread(target=motor_keepalive_render, name="keepalive-render", daemon=True)
-                t_keep.start()
+                _iniciar_thread_supervisionada("keepalive-render", motor_keepalive_render)
+        _iniciar_thread_supervisionada("motor-mercadolivre", motor_mercadolivre)
     else:
         log.info("Keep-alive Render assincrono ativo no loop Telethon (thread sincrona nao duplicada).")
 
     # Ciclo continuo v7.1-TURBO: roda em thread propria, independente do Telethon.
-    t_ciclo = threading.Thread(target=motor_pelando_promobit, name="motor-ciclo-v6", daemon=True)
-    t_ciclo.start()
+    _iniciar_thread_supervisionada("motor-ciclo-v6", motor_pelando_promobit)
 
     # fallback web publico so quando Telethon nao estiver ativo
     if not telethon_ativo:
-        t_web = threading.Thread(target=motor_telegram_web, name="motor-tg-web", daemon=True)
-        t_web.start()
+        _iniciar_thread_supervisionada("motor-tg-web", motor_telegram_web)
         log.info("Motor Telegram Web habilitado (fallback, sem Telethon ativo).")
     else:
         log.info("Telethon ativo: fallback web t.me/s desativado (modo tempo real).")
@@ -12060,14 +12419,13 @@ def iniciar_motores():
         except Exception as e:
             log.error("Thread Telegram MTProto morreu: %s", e)
 
-    t2 = threading.Thread(target=run_tg, name="motor-telegram", daemon=True)
-    t2.start()
+    _iniciar_thread_supervisionada("motor-telegram", run_tg)
     if os.getenv("TELEGRAM_TOKEN", "").strip():
-        t_bot = threading.Thread(target=motor_comandos_telegram, name="motor-comandos-bot", daemon=True)
-        t_bot.start()
-        t_alertas = threading.Thread(target=motor_alertas_monitorados, name="motor-alertas-monitorados", daemon=True)
-        t_alertas.start()
-    log.info("Motores %s iniciados (ciclo 8s + keepalive + TG MTProto + painel).", BOT_VERSION)
+        _iniciar_thread_supervisionada("motor-comandos-bot", motor_comandos_telegram)
+        _iniciar_thread_supervisionada("motor-alertas-monitorados", motor_alertas_monitorados)
+
+    _iniciar_thread_supervisionada("watchdog-pesquisa-24h-threads", _supervisor_threads_24h)
+    log.info("Motores %s iniciados (ciclo 8s + keepalive + TG MTProto + painel + watchdog 24h).", BOT_VERSION)
 
 
 if __name__ == "__main__":
