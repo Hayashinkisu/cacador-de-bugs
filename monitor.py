@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v9.2"
+BOT_VERSION = "v9.3"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -53,6 +54,7 @@ TIMEOUT = 6.0
 PAGINA_TIMEOUT = 10.0
 
 LOCK = asyncio.Lock()
+_ENVIO_LOCK = threading.RLock()
 
 CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
 
@@ -661,6 +663,41 @@ def chave_produto_item(item):
     return "produto:" + "|".join(sorted(set(relevantes)))
 
 
+_FRASES_PROMO_TITULO = (
+    "pra voce que empresta",
+    "pra voce que esta esperando",
+    "oferta exclusiva",
+    "promocao exclusiva",
+    "corre que acaba",
+    "aproveite agora",
+)
+
+
+def assinatura_titulo_item(item):
+    if isinstance(item, dict):
+        bruto = item.get("title") or item.get("titulo") or item.get("name") or ""
+    else:
+        bruto = item or ""
+    t = normalizar(bruto)
+    if not t:
+        return None
+    t = re.sub(r"\(\s*-?\s*\d+(?:[.,]\d+)?\s*%\s*(?:off)?\s*\)", " ", t)
+    t = re.sub(r"-?\b\d+(?:[.,]\d+)?\s*%\s*(?:off)?\b", " ", t)
+    t = re.sub(r"^(?:oferta|promocao)\s+exclusiva\s*[:\-]?\s*", " ", t)
+    for frase in _FRASES_PROMO_TITULO:
+        t = re.sub(r"\b" + re.escape(frase) + r"\b.*$", " ", t)
+    tokens = re.findall(r"[a-z0-9]+", t)
+    relevantes = [
+        tok for tok in tokens
+        if tok and tok not in PALAVRAS_VAZIAS
+        and tok not in PALAVRAS_PRODUTO_IGNORADAS
+        and (len(tok) >= 3 or tok.isdigit())
+    ]
+    if not relevantes:
+        return None
+    return "titulo:" + " ".join(relevantes[:8])
+
+
 def tokens_chave_produto(chave):
     if not isinstance(chave, str) or not chave.startswith("produto:"):
         return set()
@@ -707,7 +744,7 @@ def produto_similar(item, alertados):
 
 def assinaturas_item(item):
     chaves = []
-    for chave in (chave_cupom_preco(item), chave_produto_item(item)):
+    for chave in (chave_cupom_preco(item), chave_produto_item(item), assinatura_titulo_item(item)):
         if chave:
             chaves.append(chave)
     return chaves
@@ -733,6 +770,27 @@ def registrar_alertado(item, alertados):
     if chave:
         alertados.add(chave)
     alertados.update(assinaturas_item(item))
+
+
+def enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+    with _ENVIO_LOCK:
+        if ja_alertado(item, alertados):
+            return False
+        snapshot = set(alertados)
+        registrar_alertado(item, alertados)
+        try:
+            salvar_alertados(alertados)
+        except OSError as erro:
+            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+        if enviar_telegram(token, chat_id, mensagem, imagem):
+            return True
+        alertados.clear()
+        alertados.update(snapshot)
+        try:
+            salvar_alertados(alertados)
+        except OSError as erro:
+            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+        return False
 
 
 def converter_preco_br(valor):
@@ -1671,11 +1729,26 @@ def limpar_url(url):
     return url.rstrip(".,;)]")
 
 
+def _host_encurtador_monitor(host):
+    host = (host or "").lower().strip().split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    if host in HOSTS_CURTOS_LOJA:
+        return True
+    if host.endswith((".to", ".la", ".ee")) or host.startswith("s.click."):
+        return True
+    return host.endswith(".xetlinks.com")
+
+
 def host_loja_permitida(host):
     host = host.lower().strip()
     if host.startswith("www."):
         host = host[4:]
     if not host:
+        return False
+    if _host_encurtador_monitor(host):
         return False
     bloqueados = (
         "media",
@@ -1698,8 +1771,7 @@ def host_loja_permitida(host):
     if any(termo in host for termo in bloqueados):
         return False
     return (
-        host in {"amzn.to", "a.co", "shope.ee", "shp.ee"}
-        or host.endswith("amazon.com.br")
+        host.endswith("amazon.com.br")
         or host.endswith("amazon.com")
         or host.endswith("mercadolivre.com.br")
         or host.endswith("mercadolivre.com")
@@ -1753,9 +1825,9 @@ def eh_link_loja(url):
 
 
 HOSTS_CURTOS_LOJA = {
-    "amzn.to", "a.co", "amzn.com", "link.amazon", "amzn.xetlinks.com", "xetlinks.com",
+    "amzlink.to", "amzn.to", "a.co", "amzn.com", "link.amazon", "amzn.xetlinks.com", "xetlinks.com",
     "shope.ee", "shp.ee", "s.shopee.com.br", "meli.la", "bit.ly", "t.co",
-    "tinyurl.com", "encurtador.com.br", "cutt.ly", "divulgador.magalu.com",
+    "tinyurl.com", "encurtador.com.br", "cutt.ly", "linktr.ee", "divulgador.magalu.com",
     "s.click.aliexpress.com", "a.aliexpress.com",
 }
 HOSTS_AGREGADORES_LINK = {
@@ -1799,7 +1871,7 @@ def _host_redirecionador(url):
             host = host[4:]
         if not host:
             return False
-        if host in HOSTS_CURTOS_LOJA or host.endswith(".xetlinks.com"):
+        if _host_encurtador_monitor(host):
             return True
         if any(host == d or host.endswith("." + d) for d in HOSTS_AGREGADORES_LINK):
             return True
@@ -1985,6 +2057,11 @@ def promobit_link_destino(link):
         direto = resolver_url_loja(extrair_link_direto(link))
         if direto:
             return direto
+        if _host_encurtador_monitor(host):
+            print(
+                f"[BLOQUEADO] bloqueado_encurtador_nao_resolvido: {link}",
+                file=sys.stderr,
+            )
         print(
             f"[AVISO] Link sem loja direta: {link}",
             file=sys.stderr,
@@ -2130,6 +2207,13 @@ def resolver_link_item(item):
     direto = resolver_url_loja(link)
     if direto:
         return direto
+    if _host_redirecionador(link):
+        host_bloq = urlparse(limpar_url(link)).netloc.lower()
+        if _host_encurtador_monitor(host_bloq):
+            print(
+                f"[BLOQUEADO] bloqueado_encurtador_nao_resolvido: {link}",
+                file=sys.stderr,
+            )
     print(
         f"[AVISO] Link sem loja direta: {link}",
         file=sys.stderr,
@@ -2284,6 +2368,11 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
 
 
 def enviar_telegram(token, chat_id, texto, imagem=None):
+    with _ENVIO_LOCK:
+        return _enviar_telegram_impl(token, chat_id, texto, imagem)
+
+
+def _enviar_telegram_impl(token, chat_id, texto, imagem=None):
     # TRAVA OBRIGATORIA v7.2: banir @EconoMister em qualquer campo
     def _banido_mon(*valores):
         for v in valores:
@@ -2382,14 +2471,8 @@ def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
         mensagem = montar_mensagem_promobit(item, categoria, desconto)
         if not mensagem:
             continue
-        if not enviar_telegram(token, chat_id, mensagem, imagem):
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
             continue
-
-        registrar_alertado(item, alertados)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
         total_alertas += 1
         print(f"[ALERTA] {item['id']} {item['title']}")
@@ -2438,14 +2521,8 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
         mensagem = montar_mensagem_generica(item, desconto, "Pelando")
         if not mensagem:
             continue
-        if not enviar_telegram(token, chat_id, mensagem, imagem):
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
             continue
-
-        registrar_alertado(item, alertados)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
         total_alertas += 1
         print(f"[ALERTA] {item['id']} {item['title']}")
@@ -2494,14 +2571,8 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
         mensagem = montar_mensagem_generica(item, desconto, "Canal do Telegram")
         if not mensagem:
             continue
-        if not enviar_telegram(token, chat_id, mensagem, imagem):
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
             continue
-
-        registrar_alertado(item, alertados)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
         total_alertas += 1
         print(f"[ALERTA] {item['id']} {item['title']}")
@@ -2599,14 +2670,8 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
         mensagem = montar_mensagem(item, categoria, desconto)
         if not mensagem:
             continue
-        if not enviar_telegram(token, chat_id, mensagem, imagem):
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
             continue
-
-        registrar_alertado(item, alertados)
-        try:
-            salvar_alertados(alertados)
-        except OSError as erro:
-            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
         total_alertas += 1
         print(f"[ALERTA] {item_id} {item.get('title')}")
@@ -2993,6 +3058,46 @@ def _kabum_consultar_dedup(catalogo, chat_id, canonical_id, aliases, preco):
     return True, ids, [k for k, _ in encontrados]
 
 
+def _kabum_reservar_envio(catalogo, chat_id, canonical_id, preco, aliases):
+    bucket = catalogo.setdefault(str(chat_id), {})
+    if not isinstance(bucket, dict):
+        bucket = {}
+        catalogo[str(chat_id)] = bucket
+    anterior = bucket.get(str(canonical_id))
+    reserva = {
+        "chat_id": str(chat_id),
+        "canonical_id": str(canonical_id),
+        "ts": time.time(),
+        "anterior": dict(anterior) if isinstance(anterior, dict) else None,
+    }
+    bucket[str(canonical_id)] = {
+        "preco": float(preco),
+        "message_id": None,
+        "dia": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "ts": reserva["ts"],
+        "aliases": [str(a) for a in aliases or [] if a and a != canonical_id],
+        "status": "em_envio",
+    }
+    return reserva
+
+
+def _kabum_cancelar_reserva(catalogo, reserva):
+    if not reserva:
+        return
+    bucket = catalogo.get(str(reserva.get("chat_id") or ""))
+    if not isinstance(bucket, dict):
+        return
+    canonical_id = str(reserva.get("canonical_id") or "")
+    atual = bucket.get(canonical_id)
+    if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+        return
+    anterior = reserva.get("anterior")
+    if isinstance(anterior, dict):
+        bucket[canonical_id] = anterior
+    else:
+        bucket.pop(canonical_id, None)
+
+
 def _kabum_registrar_envio(catalogo, chat_id, canonical_id, preco, message_id, aliases, remover_chaves):
     bucket = catalogo.setdefault(str(chat_id), {})
     if not isinstance(bucket, dict):
@@ -3011,6 +3116,7 @@ def _kabum_registrar_envio(catalogo, chat_id, canonical_id, preco, message_id, a
         "dia": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "ts": time.time(),
         "aliases": [str(a) for a in aliases or [] if a and a != canonical_id],
+        "status": "enviado",
     }
 
 
@@ -3079,13 +3185,18 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
                     if not canonical_id:
                         continue
                     modelo = _kabum_assinatura_modelo(item.get("title"))
-                    aliases = [modelo] if modelo else []
+                    assinatura_titulo = assinatura_titulo_item(item)
+                    aliases = [a for a in (modelo, assinatura_titulo) if a]
                     preco = para_numero(item.get("price"))
                     permitido, old_ids, chaves_antigas = _kabum_consultar_dedup(
                         catalogo, chat_id, canonical_id, aliases, preco
                     )
                     if not permitido:
                         continue
+                    reserva_kabum = _kabum_reservar_envio(
+                        catalogo, chat_id, canonical_id, preco, aliases
+                    )
+                    _kabum_catalogo_salvar(catalogo)
                     for old_id in old_ids:
                         await asyncio.to_thread(_kabum_apagar_mensagem, token, chat_id, old_id)
                     texto = _kabum_montar_mensagem(item)
@@ -3096,7 +3207,9 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
                         _kabum_registrar_envio(
                             catalogo, chat_id, canonical_id, preco, novo_id, aliases, chaves_antigas
                         )
-                _kabum_catalogo_salvar(catalogo)
+                    else:
+                        _kabum_cancelar_reserva(catalogo, reserva_kabum)
+                    _kabum_catalogo_salvar(catalogo)
         except asyncio.CancelledError:
             raise
         except Exception as erro:

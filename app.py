@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.2"
+BOT_VERSION = "v9.3"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -705,6 +705,36 @@ def _assinatura_modelo_dedup(texto):
     if not marca:
         return ""
     return f"modelo:{marca}_{codigo}"
+
+
+_FRASES_PROMO_ASSINATURA_TITULO = (
+    "pra voce que empresta",
+    "pra voce que esta esperando",
+    "oferta exclusiva",
+    "promocao exclusiva",
+    "corre que acaba",
+    "aproveite agora",
+)
+
+
+def _assinatura_titulo_dedup(titulo):
+    """Assinatura normalizada do titulo para bloquear repeticao no mesmo dia."""
+    t = _sem_acentos(str(titulo or "")).lower()
+    if not t:
+        return ""
+    t = re.sub(r"\(\s*-?\s*\d+(?:[.,]\d+)?\s*%\s*(?:off)?\s*\)", " ", t)
+    t = re.sub(r"-?\b\d+(?:[.,]\d+)?\s*%\s*(?:off)?\b", " ", t)
+    t = re.sub(r"^(?:oferta|promocao)\s+exclusiva\s*[:\-]?\s*", " ", t)
+    for frase in _FRASES_PROMO_ASSINATURA_TITULO:
+        t = re.sub(r"\b" + re.escape(frase) + r"\b.*$", " ", t)
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    tokens = [
+        tok for tok in t.split()
+        if tok and tok not in _PALAVRAS_GENERICAS_ASSINATURA
+    ]
+    if not tokens:
+        return ""
+    return "titulo:" + " ".join(tokens[:8])
 
 
 # carrega dedup persistente
@@ -3399,10 +3429,7 @@ def _limpar_produtos_expirados_locked(agora):
 
 
 def _get_produtos_async_lock():
-    global _PRODUTOS_ASYNC_LOCK
-    if _PRODUTOS_ASYNC_LOCK is None:
-        _PRODUTOS_ASYNC_LOCK = asyncio.Lock()
-    return _PRODUTOS_ASYNC_LOCK
+    return _obter_tg_send_async_lock()
 
 
 def _namespace_produto_chat(chave, chat_id=None):
@@ -3431,7 +3458,8 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
     assinatura = _namespace_produto_chat(gerar_assinatura_produto(texto), chat_id)
     url_limpa = url_limpa_dedup(link)
     chave_url = _namespace_produto_chat(f"url|{url_limpa}" if url_limpa else "", chat_id)
-    if not assinatura and not chave_url:
+    chave_titulo = _namespace_produto_chat(_assinatura_titulo_dedup(texto), chat_id)
+    if not assinatura and not chave_url and not chave_titulo:
         return True, None, "", None
     if preco_num is None:
         return True, None, assinatura, None
@@ -3458,7 +3486,8 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         expirou = _limpar_produtos_expirados_locked(agora)
         entrada_sig = PRODUTOS_ENVIADOS.get(assinatura) if assinatura else None
         entrada_url = PRODUTOS_ENVIADOS.get(chave_url) if chave_url else None
-        candidatas = [e for e in (entrada_url, entrada_sig) if e is not None]
+        entrada_titulo = PRODUTOS_ENVIADOS.get(chave_titulo) if chave_titulo else None
+        candidatas = [e for e in (entrada_url, entrada_sig, entrada_titulo) if e is not None]
         encontrados = [
             e for e in candidatas
             if agora - _ts_entrada(e) <= janela
@@ -3476,7 +3505,9 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         snapshot = {
             "anterior": dict(entrada_sig) if isinstance(entrada_sig, dict) else None,
             "anterior_url": dict(entrada_url) if isinstance(entrada_url, dict) else None,
+            "anterior_titulo": dict(entrada_titulo) if isinstance(entrada_titulo, dict) else None,
             "chave_url": chave_url,
+            "chave_titulo": chave_titulo,
             "preco": preco_num,
             "ts": agora,
         }
@@ -3484,6 +3515,8 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
             PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_num, "ts": agora}
         if chave_url:
             PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_num, "ts": agora}
+        if chave_titulo:
+            PRODUTOS_ENVIADOS[chave_titulo] = {"preco": preco_num, "ts": agora}
         _salvar_produtos_enviados_locked()
         # Salvar histórico de dedup blindado (24h)
         try:
@@ -3506,6 +3539,9 @@ def desfazer_reserva_produto(assinatura, snapshot):
         chave_url = snapshot.get("chave_url")
         if chave_url:
             chaves.append((chave_url, snapshot.get("anterior_url")))
+        chave_titulo = snapshot.get("chave_titulo")
+        if chave_titulo:
+            chaves.append((chave_titulo, snapshot.get("anterior_titulo")))
         for chave, anterior in chaves:
             atual = PRODUTOS_ENVIADOS.get(chave)
             if not atual:
@@ -3535,7 +3571,8 @@ def produto_ja_enviado_recente(texto, preco, link="", chat_id=None, janela_segun
     assinatura = _namespace_produto_chat(gerar_assinatura_produto(texto), chat_id)
     url_limpa = url_limpa_dedup(link)
     chave_url = _namespace_produto_chat(f"url|{url_limpa}" if url_limpa else "", chat_id)
-    chaves = [k for k in (chave_url, assinatura) if k]
+    chave_titulo = _namespace_produto_chat(_assinatura_titulo_dedup(texto), chat_id)
+    chaves = [k for k in (chave_url, assinatura, chave_titulo) if k]
     if not chaves:
         return False
     try:
@@ -4012,6 +4049,9 @@ def _aliases_dedup_para_titulos(*titulos):
         assinatura_modelo = _assinatura_modelo_dedup(titulo)
         if assinatura_modelo and assinatura_modelo not in saida:
             saida.append(assinatura_modelo)
+        assinatura_titulo = _assinatura_titulo_dedup(titulo)
+        if assinatura_titulo and assinatura_titulo not in saida:
+            saida.append(assinatura_titulo)
     return saida
 
 
@@ -4080,6 +4120,64 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
         return True, ids_antigos, chaves_antigas
 
 
+def _reservar_envio_persistente_tg(chat_id, canonical_id, preco_num, aliases=None):
+    if not canonical_id or preco_num is None:
+        return None
+    cid = str(chat_id).strip()
+    hoje = _dia_br_de_ts()
+    aliases_limpos = []
+    for alias in aliases or []:
+        alias = str(alias or "").strip()
+        if alias and alias != canonical_id and alias not in aliases_limpos:
+            aliases_limpos.append(alias)
+    reserva = {
+        "chat_id": cid,
+        "canonical_id": canonical_id,
+        "ts": time.time(),
+        "anterior": None,
+    }
+    with _TG_SENT_LOCK:
+        bucket = _TG_SENT_CATALOG.setdefault(cid, {})
+        anterior = bucket.get(canonical_id)
+        reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
+        bucket[canonical_id] = {
+            "preco": float(preco_num),
+            "message_id": None,
+            "dia": hoje,
+            "ts": reserva["ts"],
+            "aliases": aliases_limpos,
+            "status": "em_envio",
+        }
+        _salvar_sent_catalog_disco_locked()
+    return reserva
+
+
+def _cancelar_reserva_envio_persistente_tg(reserva):
+    if not reserva:
+        return
+    cid = str(reserva.get("chat_id") or "").strip()
+    canonical_id = str(reserva.get("canonical_id") or "").strip()
+    if not cid or not canonical_id:
+        return
+    with _TG_SENT_LOCK:
+        bucket = _TG_SENT_CATALOG.setdefault(cid, {})
+        atual = bucket.get(canonical_id)
+        if not isinstance(atual, dict):
+            return
+        try:
+            mesmo_ts = abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) <= 0.001
+        except (TypeError, ValueError):
+            mesmo_ts = False
+        if not mesmo_ts or atual.get("status") != "em_envio":
+            return
+        anterior = reserva.get("anterior")
+        if isinstance(anterior, dict):
+            bucket[canonical_id] = anterior
+        else:
+            bucket.pop(canonical_id, None)
+        _salvar_sent_catalog_disco_locked()
+
+
 def _verificar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=None):
     """Retorna (permitido, old_msg_id(s)_para_apagar)."""
     permitido, ids_antigos, _ = _consultar_dedup_persistente_tg(
@@ -4121,6 +4219,7 @@ def _registrar_envio_persistente_tg(
             "dia": hoje,
             "ts": time.time(),
             "aliases": aliases_limpos,
+            "status": "enviado",
         }
         _salvar_sent_catalog_disco_locked()
 
@@ -4135,12 +4234,7 @@ def _obter_tg_send_async_lock():
 
 
 def _obter_tg_dedup_async_lock():
-    global _TG_DEDUP_ASYNC_LOCK
-    if _TG_DEDUP_ASYNC_LOCK is None:
-        with _TG_DEDUP_ASYNC_LOCK_CRIACAO:
-            if _TG_DEDUP_ASYNC_LOCK is None:
-                _TG_DEDUP_ASYNC_LOCK = asyncio.Lock()
-    return _TG_DEDUP_ASYNC_LOCK
+    return _obter_tg_send_async_lock()
 
 
 def enviar_telegram(*args, **kwargs):
@@ -4150,10 +4244,8 @@ def enviar_telegram(*args, **kwargs):
 
 async def enviar_telegram_async(*args, **kwargs):
     lock = _obter_tg_send_async_lock()
-    dedup_lock = _obter_tg_dedup_async_lock()
     async with lock:
-        async with dedup_lock:
-            return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
+        return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
 
 
 def _enviar_telegram_locked(
@@ -4282,6 +4374,7 @@ def _enviar_telegram_locked(
     old_msg_ids = []
     chaves_antigas = []
     aliases_dedup = []
+    reserva_persistente_tg = None
     if not eh_teste_manual and titulo_eff and preco_num is not None:
         canonical_id = _gerar_canonical_product_id(titulo_eff, link_eff)
         if canonical_id:
@@ -4309,6 +4402,12 @@ def _enviar_telegram_locked(
         else:
             foto_bytes = _baixar_foto_fresca(foto)
 
+    if canonical_id and preco_num is not None:
+        reserva_persistente_tg = _reservar_envio_persistente_tg(
+            chat_id, canonical_id, preco_num, aliases=aliases_dedup
+        )
+
+    envio_confirmado = False
     if foto_bytes:
         url = f"https://api.telegram.org/bot{token}/sendPhoto"
         mime, ext = _formato_imagem_bytes(foto_bytes) or ("image/jpeg", ".jpg")
@@ -4322,6 +4421,7 @@ def _enviar_telegram_locked(
             r = requests.post(url, data=data, files=files, timeout=25)
             resp_json = r.json() if r.status_code == 200 else {}
             if r.status_code == 200 and resp_json.get("ok"):
+                envio_confirmado = True
                 new_mid = (resp_json.get("result") or {}).get("message_id")
                 log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
                 if canonical_id and preco_num is not None:
@@ -4333,6 +4433,9 @@ def _enviar_telegram_locked(
                 return True
             log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
         except Exception as e:
+            if envio_confirmado:
+                log.warning("Erro pos-envio sendPhoto (%s): %s", origem, e)
+                return True
             log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
     # fallback texto
@@ -4355,11 +4458,14 @@ def _enviar_telegram_locked(
             r = requests.post(url, json=payload_puro, timeout=15)
             if r.status_code != 200:
                 log.error("Falha Telegram HTTP %s (fallback puro): %s", r.status_code, r.text[:300])
+                _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
                 return False
         data = r.json()
         if not data.get("ok"):
             log.error("Falha Telegram: %s", data)
+            _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
             return False
+        envio_confirmado = True
         new_mid = (data.get("result") or {}).get("message_id")
         log.info("Alerta enviado (%s) msg_id=%s", origem, new_mid)
         if canonical_id and preco_num is not None:
@@ -4371,7 +4477,9 @@ def _enviar_telegram_locked(
         return True
     except Exception as e:
         log.error("Erro ao enviar Telegram (%s): %s", origem, e)
-        return False
+        if not envio_confirmado:
+            _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+        return bool(envio_confirmado)
 
 
 def formatar_preco(preco):
@@ -5300,8 +5408,9 @@ HOSTS_SOCIAIS_BLOQUEADOS = HOSTS_TELEGRAM_BLOQUEADOS | {
     "x.com", "youtube.com", "tiktok.com", "linkedin.com", "pinterest.com",
 }
 HOSTS_ENCURTADORES_LOJA = {
-    "amzn.to", "amzn.xetlinks.com", "xetlinks.com", "meli.la", "bit.ly", "t.co", "tinyurl.com",
-    "encurtador.com.br", "cutt.ly", "shope.ee", "s.shopee.com.br",
+    "amzlink.to", "amzn.to", "amzn.xetlinks.com", "xetlinks.com", "meli.la",
+    "bit.ly", "t.co", "tinyurl.com", "encurtador.com.br", "cutt.ly",
+    "linktr.ee", "shope.ee", "s.shopee.com.br",
     "divulgador.magalu.com", "link.amazon", "a.co", "amzn.com",
     "s.click.aliexpress.com", "a.aliexpress.com",
 }
@@ -5328,7 +5437,11 @@ def _eh_host_agregador_ou_social(host):
 
 def _eh_host_encurtador_loja(host):
     h = (host or "").lower()
+    if not h:
+        return False
     if _host_em_lista(h, HOSTS_ENCURTADORES_LOJA):
+        return True
+    if h.endswith((".to", ".la", ".ee")) or h.startswith("s.click."):
         return True
     return h.endswith(".xetlinks.com") or h.endswith(".meli.la")
 
@@ -6238,9 +6351,10 @@ def _limpar_link_para_envio(url, origem=""):
         if _eh_link_produto_direto(direto):
             return direto
     host_orig = _host_url(u)
-    if (
-        _eh_host_encurtador_loja(host_orig)
-        or _eh_host_agregador_ou_social(host_orig)
+    if _eh_host_encurtador_loja(host_orig):
+        _registrar_link_bloqueado(origem, u, "bloqueado_encurtador_nao_resolvido")
+    elif (
+        _eh_host_agregador_ou_social(host_orig)
         or _eh_link_redirecionamento_portal(u)
         or _eh_link_social_intermediario(u)
     ):

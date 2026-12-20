@@ -1,4 +1,4 @@
-# [v9.2] Regras Invioláveis do Projeto
+# [v9.3] Regras Invioláveis do Projeto
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.
@@ -92,6 +92,27 @@ As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no web
 - Ofertas ou quedas de preço de produtos que **não** caem em nenhuma trava de `🔒 Travas & Bloqueios` são enviadas imediatamente, sem exigir desconto percentual ou preço original mínimos.
 - As 29 travas de `🔒 Travas & Bloqueios`, seus modos (`Bloqueio Total`, `Máx. R$ X`, `Só Bug`) e a sincronização de `BACKUP_FILTROS_DINAMICOS` permanecem inalterados.
 - Continua valendo a deduplicação: oferta repetida no mesmo dia pelo mesmo preço ou mais caro não é reenviada.
+
+## [v9.3] ENCURTADORES NÃO RESOLVIDOS + RESERVA ATÔMICA DE ENVIO
+
+- `app.py` e `monitor.py` reconhecem e tentam resolver `amzlink.to`, `*.to`, `*.la`, `*.ee`, `s.click.*`, `bit.ly`, `tinyurl.com`, `cutt.ly` e `linktr.ee` até a URL final de loja permitida (`amazon.com.br/dp/<ASIN>`, `mercadolivre.com.br`, `aliexpress.com`, `shopee.com.br`, `kabum.com.br`, `magazineluiza.com.br`).
+- Se o encurtador não resolver até uma URL direta de loja, a oferta é descartada com `bloqueado_encurtador_nao_resolvido`; nenhum link de encurtador é enviado.
+- O envio usa um lock global e reserva atômica antes de `send_photo`/`send_message`: verifica a chave canônica (`amazon:<ASIN>`, `ml:<MLB>`, etc.) **ou** a assinatura normalizada do título no histórico do dia, marca como `em_envio`, confirma como `enviado` no sucesso e remove a reserva somente se o envio falhar com erro.
+- A assinatura normalizada remove acentos, promoções como `"pra voce que empresta..."`, `"oferta exclusiva..."` e percentuais como `"(-52%)"` (ex.: `sparta maleta ferramentas 129 pecas`).
+- As 29 travas de `🔒 Travas & Bloqueios`, os limiares livres da v9.2 (`0/0/10`) e o design do `/comandos` permanecem intactos.
+
+## DEPLOY [v9.3]
+
+### Atualizações necessárias
+- `BOT_VERSION = "v9.3"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`
+- Subir commit único com mensagem: `v9.3: Resolve e bloqueia amzlink.to e encurtadores nao resolvidos (bloqueado_encurtador_nao_resolvido) e adiciona reserva atomica no lock global de envio por chave canonica ou assinatura normalizada do titulo no historico do dia em app.py e monitor.py, mantendo intactas as 29 travas e os limiares livres v9.2`
+
+### Passos de deploy
+1. Atualizar versão em todos os arquivos
+2. `powershell -ExecutionPolicy Bypass -File .\subir.ps1`
+3. Monitorar até confirmar `status: live` no Render (`srv-dchkk16q1p3s73cssi00`)
+4. Conferir logs reais na dashboard do Render
+5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.3.zip`
 
 ## DEPLOY [v9.2]
 
