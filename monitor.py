@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-BOT_VERSION = "v9.3"
+BOT_VERSION = "v9.4"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -55,6 +55,8 @@ PAGINA_TIMEOUT = 10.0
 
 LOCK = asyncio.Lock()
 _ENVIO_LOCK = threading.RLock()
+_ULTIMO_ENVIO_TG_TS = [0.0]
+_RATE_LIMITE_ENVIO_SEGUNDOS = 3.0
 
 CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
 
@@ -1827,7 +1829,8 @@ def eh_link_loja(url):
 HOSTS_CURTOS_LOJA = {
     "amzlink.to", "amzn.to", "a.co", "amzn.com", "link.amazon", "amzn.xetlinks.com", "xetlinks.com",
     "shope.ee", "shp.ee", "s.shopee.com.br", "meli.la", "bit.ly", "t.co",
-    "tinyurl.com", "encurtador.com.br", "cutt.ly", "linktr.ee", "divulgador.magalu.com",
+    "tinyurl.com", "encurtador.com.br", "encurtos.com", "encurta.link", "encurta.ai",
+    "encurta.net", "cutt.ly", "linktr.ee", "divulgador.magalu.com",
     "s.click.aliexpress.com", "a.aliexpress.com",
 }
 HOSTS_AGREGADORES_LINK = {
@@ -2059,7 +2062,7 @@ def promobit_link_destino(link):
             return direto
         if _host_encurtador_monitor(host):
             print(
-                f"[BLOQUEADO] bloqueado_encurtador_nao_resolvido: {link}",
+                f"[BLOQUEADO] bloqueado_link_nao_resolvido: {link}",
                 file=sys.stderr,
             )
         print(
@@ -2211,7 +2214,7 @@ def resolver_link_item(item):
         host_bloq = urlparse(limpar_url(link)).netloc.lower()
         if _host_encurtador_monitor(host_bloq):
             print(
-                f"[BLOQUEADO] bloqueado_encurtador_nao_resolvido: {link}",
+                f"[BLOQUEADO] bloqueado_link_nao_resolvido: {link}",
                 file=sys.stderr,
             )
     print(
@@ -2369,6 +2372,10 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
 
 def enviar_telegram(token, chat_id, texto, imagem=None):
     with _ENVIO_LOCK:
+        espera = _RATE_LIMITE_ENVIO_SEGUNDOS - (time.monotonic() - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
+        if espera > 0:
+            time.sleep(min(espera, _RATE_LIMITE_ENVIO_SEGUNDOS))
+        _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
         return _enviar_telegram_impl(token, chat_id, texto, imagem)
 
 
@@ -2396,6 +2403,18 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None):
     if _banido_mon(texto):
         print("[TRAVA] monitor.py: texto de canal banido descartado.", file=sys.stderr)
         return False
+
+    try:
+        texto_puro = limpar_html(texto)
+        titulo_val = titulo_da_mensagem(texto_puro, 200)
+        valores_preco = precos_texto(texto_puro)
+        preco_val = min(valores_preco) if valores_preco else None
+        bloq_trava, motivo_trava = validar_travas_e_bloqueios(titulo_val, preco_val)
+        if bloq_trava:
+            print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+            return False
+    except Exception as erro_trava:
+        print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
 
     if not imagem:
         print(
@@ -2721,14 +2740,17 @@ def main():
             print("[INFO] Limite de alertas atingido; ReefAPI não executada.")
         else:
             executou_fonte = True
-            total_alertas += monitorar_reefapi(
-                reef_key,
-                token,
-                chat_id,
-                config,
-                alertados,
-                limite_alertas=limite_total - total_alertas,
-            )
+            try:
+                total_alertas += monitorar_reefapi(
+                    reef_key,
+                    token,
+                    chat_id,
+                    config,
+                    alertados,
+                    limite_alertas=limite_total - total_alertas,
+                )
+            except Exception as erro_reef:
+                print(f"[AVISO] ReefAPI isolada falhou: {erro_reef}", file=sys.stderr)
 
     fontes_gratis = []
     if "promobit" in config["fontes"]:
@@ -2745,13 +2767,16 @@ def main():
         fontes_restantes = len(fontes_gratis) - indice
         cota = max(1, restantes // fontes_restantes)
         executou_fonte = True
-        total_alertas += funcao(
-            token,
-            chat_id,
-            config,
-            alertados,
-            cota,
-        )
+        try:
+            total_alertas += funcao(
+                token,
+                chat_id,
+                config,
+                alertados,
+                cota,
+            )
+        except Exception as erro_fonte:
+            print(f"[AVISO] Fonte {nome_fonte} isolada falhou: {erro_fonte}", file=sys.stderr)
 
     if not executou_fonte:
         print("[ERRO] Nenhuma fonte de dados foi executada.", file=sys.stderr)
@@ -2934,15 +2959,61 @@ def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
     return saida
 
 
+_SINONIMOS_TRAVAS_MONITOR = {
+    "micro ondas": ("micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas"),
+    "liquidificador": ("liquidificador", "liquidificadores", "mixer", "blender"),
+    "parfum": ("parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia"),
+    "perfume": ("perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia"),
+    "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
+    "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
+    "jogos de pc": ("jogo", "jogos", "game", "games", "jogos de pc", "midia fisica", "dlc", "gift card", "steam", "nuuvem", "epic games", "ea fc", "fifa", "gta", "resident evil"),
+    "microfone": ("microfone", "microfones"),
+    "nintendo switch": ("nintendo switch", "nintendo", "switch"),
+    "ar condicionado": ("ar condicionado", "ar-condicionado", "split", "inverter", "btus", "maxcomfort"),
+    "gabinete": ("gabinete", "gabinetes", "gabinete gamer"),
+    "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
+    "iphone": ("iphone", "iphones"),
+    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
+    "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
+    "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
+    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure"),
+    "comida limpeza": ("comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante", "papel higienico", "produto de limpeza", "limpeza"),
+    "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
+    "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
+    "headset": ("headset", "headsets"),
+    "teclado": ("teclado", "teclados"),
+    "pneu": ("pneu", "pneus"),
+    "processador": ("processador", "cpu", "ryzen", "intel core", "core i3", "core i5", "core i7", "core i9", "core ultra", "xeon", "threadripper", "athlon", "celeron"),
+    "monitor": ("monitor", "monitores"),
+    "pecas auto": ("pecas auto", "peca auto", "pecas automotivas", "peca automotiva", "automotivo"),
+    "jogos midia fisica": ("jogos", "jogo", "midia fisica", "game", "games", "ps4", "ps5", "xbox", "nintendo", "switch", "steam", "nuuvem", "epic games", "dlc", "gift card"),
+    "placa mae": ("placa mae", "placa-mae", "motherboard", "b450", "b550", "b650", "b850", "a320", "a520", "a620", "h510", "h610", "b660", "b760", "z690", "z790", "x570", "x670", "am4", "am5", "lga 1200", "lga 1700", "lga 1851"),
+    "acessorio peca": ("acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo", "adaptador", "fonte", "carregador", "pelicula", "adesivo", "parafuso"),
+}
+
+
 def _kabum_termo_combina(termo, texto_norm):
     tn = re.sub(r"[^a-z0-9]+", " ", normalizar(str(termo or ""))).strip()
     if not tn:
         return False
-    if tn in texto_norm:
-        return True
-    if "fone" in tn and any(t in texto_norm for t in ("fone", "earbud", "tws")):
-        return True
+    candidatos = [tn, *(re.sub(r"[^a-z0-9]+", " ", normalizar(s)).strip() for s in _SINONIMOS_TRAVAS_MONITOR.get(tn, ()))]
+    for cand in candidatos:
+        if cand and re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
+            return True
     return False
+
+
+LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
+
+
+def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
+    texto = str(titulo or "").strip()
+    if not texto:
+        return True, "sem_titulo"
+    passa, motivo = _kabum_passa_travas({"title": texto, "price": preco, "original_price": preco_original})
+    if not passa:
+        return True, motivo or "bloqueado_trava_so_bug"
+    return False, None
 
 
 def _kabum_passa_travas(item):
@@ -2973,11 +3044,15 @@ def _kabum_passa_travas(item):
     for termo in filtros.get("bug") or []:
         if not _kabum_termo_combina(termo, texto_norm):
             continue
+        if _kabum_termo_combina("ar condicionado", texto_norm) and preco > 650.0:
+            return False, "bloqueado_trava_so_bug_ar_condicionado"
+        if _kabum_termo_combina("placa mae", texto_norm) and preco > 220.0:
+            return False, "bloqueado_trava_so_bug_placa_mae"
         original = para_numero(item.get("original_price"))
         desconto = para_numero(item.get("discount"))
         if desconto is None and original is not None and original > preco > 0:
             desconto = (original - preco) / original * 100.0
-        if desconto is None or desconto < 65.0:
+        if desconto is None or desconto < LIMIAR_DESCONTO_SO_BUG_MONITOR:
             return False, "bloqueado_trava_so_bug"
     return True, None
 

@@ -1,4 +1,15 @@
-# [v9.3] Regras Invioláveis do Projeto
+# [v9.4] Regras Invioláveis do Projeto
+
+## [v9.4] AUDITORIA DE EMERGÊNCIA — AUTO-LEITURA, ANTI-REPETIÇÃO, TRAVAS, LINKS E COLETORES
+
+- **Auto-leitura zero:** o listener Telethon (`events.NewMessage`), o varredor de canais e o processamento de mensagens ignoram imediatamente mensagens de qualquer grupo/chat de destino (`TELEGRAM_CHAT_ID`, `TELEGRAM_CHAT_ID_NOTEBOOKS`, `DESTINO_CHAT_IDS`, grupos ativos e chats `Promos` / `Promos doida` / `@Promos`), mensagens do próprio bot (`event.out`, `msg.out`, remetente = conta logada) e textos com marcadores próprios (`OFERTA ENCONTRADA`, `Preço no link`, `Fonte:`, `(Canal:`, `BACKUP_FILTROS_DINAMICOS`).
+- **Título limpo:** prefixos repetidos de `OFERTA ENCONTRADA`, `ALERTA PRIORITÁRIO`, `PRIORIDADE MÁXIMA`, `OFERTA EXCLUSIVA` e emojis duplicados são removidos recursivamente antes de salvar/enviar.
+- **Anti-repetição diária blindada:** dicionário persistente `enviados_hoje.json` indexado por ID canônico da loja (`amazon:<ASIN>`, `ml:<MLB>`, `ali:<ITEM_ID>`, `shopee:<ID>`, `kabum:<CODIGO>`, `magalu:<ID>`), URL limpa canônica sem query string e assinatura normalizada do título. Sob lock global, se qualquer chave já existir hoje: sem preço (`None`/`<= 0`) ou preço `>=` anterior bloqueia 100% (`bloqueado_repetido_hoje`); só reenvia e apaga a mensagem anterior se houver preço numérico e queda real `>= 5%` (`preco_atual <= preco_anterior * 0.95`). Reserva gravada dentro do lock antes do `send_photo`/`send_message` e desfeita só em erro de envio.
+- **Rate-limit global:** no máximo 1 oferta a cada 3 segundos para o Telegram.
+- **Função única obrigatória:** `validar_travas_e_bloqueios(titulo, preco, preco_original, categoria)` é chamada imediatamente antes do envio em 100% dos pipelines (Telethon, Varredura Agora, Mercado Livre, KaBuM!/Open Box, Gatry, Pelando, Promobit, Hardmob). Mantém as 29 travas padrão, tetos `Ar Condicionado <= R$ 650` e `Placa-Mãe <= R$ 220`, modo Só Bug com desconto real comprovado `>= 60%` e produtos livres com limiares `0 / 0 / 10`.
+- **Travas padrão + backup fixado:** `_sincronizar_filtros_ao_iniciar()` faz merge (união) das 29 travas padrão com a mensagem fixada `BACKUP_FILTROS_DINAMICOS` e atualiza o pinned no Telegram.
+- **Links diretos da loja:** toda URL passa pelo resolvedor HTTP (`allow_redirects=True`, User-Agent de navegador, timeout 5s) desembrulhando agregadores e encurtadores (`encurtos.com`, `amzlink.to`, `amzn.to`, `meli.la`, `shope.ee`, `bit.ly`, `tinyurl.com`, `cutt.ly`, `s.click.aliexpress.com`, etc.), limpa parâmetros de rastreio (`tag=`, `utm_*`, `aff_*`, `pd_rd_*`, `pf_rd_*`) e descarta com `bloqueado_link_nao_resolvido` se o domínio final ainda for encurtador, agregador ou `t.me/`.
+- **Coletores isolados:** cada fonte roda em `try...except` individual para que erro/timeout de uma loja nunca interrompa as demais; keep-alive do Render ativo; `BOT_VERSION = "v9.4"`.
 
 ## REGRA ABSOLUTA DE DESIGN DO PAINEL `/comandos`
 O design, o texto, os emojis, a estrutura e os 7 botões do painel `/comandos` estão aprovados e **NUNCA** devem ser alterados por iniciativa própria.
@@ -100,6 +111,12 @@ As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no web
 - O envio usa um lock global e reserva atômica antes de `send_photo`/`send_message`: verifica a chave canônica (`amazon:<ASIN>`, `ml:<MLB>`, etc.) **ou** a assinatura normalizada do título no histórico do dia, marca como `em_envio`, confirma como `enviado` no sucesso e remove a reserva somente se o envio falhar com erro.
 - A assinatura normalizada remove acentos, promoções como `"pra voce que empresta..."`, `"oferta exclusiva..."` e percentuais como `"(-52%)"` (ex.: `sparta maleta ferramentas 129 pecas`).
 - As 29 travas de `🔒 Travas & Bloqueios`, os limiares livres da v9.2 (`0/0/10`) e o design do `/comandos` permanecem intactos.
+
+## DEPLOY [v9.4]
+- `BOT_VERSION = "v9.4"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`; `"bot_version": "v9.4"` em `config.json`.
+- `python -m py_compile app.py monitor.py` antes de subir.
+- `powershell -ExecutionPolicy Bypass -File .\subir.ps1` e acompanhar até `status: live` no Render (`srv-dchkk16q1p3s73cssi00`) respondendo `versao: v9.4`.
+- Backup completo: `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.4.zip`.
 
 ## DEPLOY [v9.3]
 

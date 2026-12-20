@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.3"
+BOT_VERSION = "v9.4"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,6 +57,11 @@ ALERTADOS_PATH = BASE_DIR / "alertados.json"
 
 PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
 HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
+ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
+_ENVIADOS_HOJE = {}
+_ENVIADOS_HOJE_LOCK = threading.RLock()
+_ULTIMO_ENVIO_TG_TS = [0.0]
+_RATE_LIMIT_ENVIO_SEGUNDOS = 3.0
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
@@ -163,6 +168,7 @@ _VARREDURA_COOLDOWN = {}
 _VARREDURA_COOLDOWN_LOCK = threading.Lock()
 _TELETHON_RUNTIME_LOCK = threading.Lock()
 _TELETHON_RUNTIME = {"loop": None, "client": None, "entidades": []}
+_CONTA_LOGADA_ID = None
 _KEEPALIVE_THREAD_INICIADA = False
 _KEEPALIVE_LOCK = threading.Lock()
 
@@ -287,11 +293,24 @@ def _grupos_ativos_telegram():
     return saida
 
 
+def _ids_env_destino():
+    brutos = []
+    for chave in ("TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID_NOTEBOOKS", "DESTINO_CHAT_IDS"):
+        brutos.extend(re.split(r"[,;\s]+", os.getenv(chave, "").strip() or ""))
+    ids = []
+    for raw in brutos:
+        cid = _normalizar_chat_id(raw)
+        if cid:
+            ids.append(cid)
+    return ids
+
+
 def ids_chats_destino_telegram():
     ids = set()
     for raw in (
         os.getenv("TELEGRAM_CHAT_ID", "").strip(),
         chat_id_notebooks_vip(),
+        *_ids_env_destino(),
         *_grupos_ativos_telegram(),
     ):
         if not raw:
@@ -303,6 +322,43 @@ def ids_chats_destino_telegram():
         ids.add(n)
         ids.add(-n)
     return ids
+
+
+_NAMES_DESTINO_BLOQUEADOS = {
+    "promos", "promos doida", "promos doidas", "promosdoida", "promosdoidas",
+    "promo", "promos ofertas", "promos e ofertas",
+}
+
+
+def _nome_eh_destino_bot(*valores):
+    """Detecta chats/grupos que sao os proprios destinos do bot (ex.: Promos / Promos doida / @Promos)."""
+    for v in valores:
+        if not v:
+            continue
+        s = _sem_acentos(str(v)).lower()
+        s = s.replace("@", " ").replace("_", " ")
+        s = re.sub(r"https?://t\.me/(?:s/)?", " ", s)
+        s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+        if not s:
+            continue
+        if s in _NAMES_DESTINO_BLOQUEADOS:
+            return True
+        if re.fullmatch(r"promos(?: doidas?)?(?:\s+\d+)?", s):
+            return True
+    return False
+
+
+_MARCADORES_MENSAGEM_PROPRIA = (
+    "oferta encontrada", "preco no link", "fonte:", "(canal:",
+    "backup_filtros_dinamicos", "alerta prioritario",
+)
+
+
+def _eh_mensagem_propria_bot(texto):
+    t = normalizar(str(texto or ""))
+    if not t:
+        return False
+    return any(m in t for m in _MARCADORES_MENSAGEM_PROPRIA)
 
 
 def chat_id_esta_em_destinos(chat_id, ids=None):
@@ -537,6 +593,181 @@ def _aplicar_trava_so_bug_antes_enviar(texto, preco, chat_id=None):
     if bloqueado:
         log.info("TRAVA Só Bug bloqueada: %s - %s", motivo, texto[:80] if texto else "")
     return bloqueado
+
+
+# --------------------- v9.4: VALIDACAO UNICA DE TRAVAS & BLOQUEIOS ---------------------
+LIMIAR_DESCONTO_SO_BUG = 60.0
+_SINONIMOS_TRAVAS_SISTEMA = {
+    "micro ondas": ("micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas"),
+    "liquidificador": ("liquidificador", "liquidificadores", "mixer", "blender"),
+    "parfum": ("parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia"),
+    "perfume": ("perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia"),
+    "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
+    "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
+    "jogos de pc": (
+        "jogo", "jogos", "game", "games", "jogos de pc", "midia fisica", "dlc", "gift card",
+        "steam", "nuuvem", "epic games", "gog", "ubisoft", "ea app", "playstation store",
+        "xbox live", "eshop", "game pass", "helldivers", "ea fc", "fifa", "gta", "resident evil",
+    ),
+    "microfone": ("microfone", "microfones"),
+    "nintendo switch": ("nintendo switch", "nintendo", "switch"),
+    "ar condicionado": ("ar condicionado", "ar-condicionado", "split", "inverter", "btus", "maxcomfort"),
+    "gabinete": ("gabinete", "gabinetes", "gabinete gamer"),
+    "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
+    "iphone": ("iphone", "iphones"),
+    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
+    "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
+    "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
+    "brinquedo": (
+        "brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf",
+        "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "playmobil",
+    ),
+    "comida limpeza": (
+        "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
+        "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja",
+        "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante",
+        "papel higienico", "produto de limpeza", "limpeza",
+    ),
+    "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
+    "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
+    "headset": ("headset", "headsets"),
+    "teclado": ("teclado", "teclados"),
+    "pneu": ("pneu", "pneus"),
+    "processador": (
+        "processador", "cpu", "ryzen", "intel core", "core i3", "core i5", "core i7",
+        "core i9", "core ultra", "xeon", "threadripper", "athlon", "celeron",
+    ),
+    "monitor": ("monitor", "monitores"),
+    "pecas auto": ("pecas auto", "peca auto", "pecas automotivas", "peca automotiva", "automotivo"),
+    "jogos midia fisica": (
+        "jogos", "jogo", "midia fisica", "game", "games", "ps4", "ps5", "xbox",
+        "nintendo", "switch", "steam", "nuuvem", "epic games", "dlc", "gift card",
+    ),
+    "placa mae": (
+        "placa mae", "placa-mae", "motherboard", "b450", "b550", "b650", "b850",
+        "a320", "a520", "a620", "h510", "h610", "b660", "b760", "z690", "z790",
+        "x570", "x670", "am4", "am5", "lga 1200", "lga 1700", "lga 1851",
+    ),
+    "acessorio peca": (
+        "acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo",
+        "adaptador", "fonte", "carregador", "pelicula", "adesivo", "parafuso",
+    ),
+}
+
+
+def _trava_sistema_do_titulo(titulo):
+    texto = str(titulo or "")
+    if not texto:
+        return None
+    for padrao in _TRAVAS_SISTEMA_PADRAO:
+        termo = str(padrao.get("termo") or "").strip()
+        tn = _normalizar_para_termos(termo)
+        sinonimos = [termo, *_SINONIMOS_TRAVAS_SISTEMA.get(tn, ())]
+        try:
+            if _contem_termo(texto, sinonimos):
+                return padrao
+        except Exception:
+            continue
+    return None
+
+
+def _desconto_comprovado_oferta(titulo, preco, preco_original=None):
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return 0.0
+    if p <= 0:
+        return 0.0
+    referencias = []
+    try:
+        if preco_original is not None and float(preco_original) > p:
+            referencias.append(float(preco_original))
+    except (TypeError, ValueError):
+        pass
+    texto = str(titulo or "")
+    try:
+        m = re.search(
+            r"de\s*:?\s*r\$\s*([0-9.,]+).{0,80}?(?:por|sai por|agora|caiu para)\s*:?\s*r\$\s*([0-9.,]+)",
+            texto,
+            re.IGNORECASE,
+        )
+        if m:
+            antigo = _parse_brl(m.group(1))
+            atual = _parse_brl(m.group(2))
+            if antigo and atual and antigo > atual:
+                referencias.append(antigo)
+    except Exception:
+        pass
+    try:
+        for _pos, v in _extrair_todos_precos(texto):
+            if v and float(v) > p:
+                referencias.append(float(v))
+    except Exception:
+        pass
+    if not referencias:
+        return 0.0
+    ref = max(referencias)
+    return ((ref - p) / ref) * 100.0 if ref > 0 else 0.0
+
+
+def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
+    """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
+
+    Retorna (bloqueado: bool, motivo: str|None).
+    """
+    texto = str(titulo or "").strip()
+    if not texto:
+        return True, "sem_titulo"
+    try:
+        if _filtro_em_override(texto):
+            return False, None
+    except Exception:
+        pass
+    try:
+        bloq, motivo = aplicar_filtros_dinamicos(texto, preco, preco_original)
+        if bloq:
+            return True, motivo or "bloqueado_dinamico"
+    except Exception:
+        pass
+
+    trava = _trava_sistema_do_titulo(texto)
+    if trava:
+        modo = str(trava.get("modo") or "").strip().lower()
+        termo = _normalizar_para_termos(trava.get("termo"))
+        if modo == "ate":
+            try:
+                limite = float(trava.get("valor") or 0)
+                p = float(preco)
+            except (TypeError, ValueError):
+                return True, "bloqueado_ate_atingir_valor"
+            if p > limite + 1e-9:
+                return True, "bloqueado_ate_atingir_valor"
+            return False, None
+
+        if "placa mae" in termo:
+            try:
+                if preco is None or float(preco) > PRECO_MAX_PLACA_MAE:
+                    return True, "bloqueado_trava_so_bug_placa_mae"
+            except (TypeError, ValueError):
+                return True, "bloqueado_trava_so_bug_placa_mae"
+        if "ar condicionado" in termo:
+            try:
+                if preco is None or float(preco) > PRECO_MAX_AR_CONDICIONADO:
+                    return True, "bloqueado_trava_so_bug_ar_condicionado"
+            except (TypeError, ValueError):
+                return True, "bloqueado_trava_so_bug_ar_condicionado"
+        try:
+            if preco is None or float(preco) <= 0:
+                return True, "bloqueado_trava_so_bug"
+        except (TypeError, ValueError):
+            return True, "bloqueado_trava_so_bug"
+        desconto = _desconto_comprovado_oferta(texto, preco, preco_original)
+        if desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
+            return False, None
+        return True, "bloqueado_trava_so_bug"
+
+    # Produtos LIVRES: limiares v9.2 (0 / 0 / 10) - passam normalmente.
+    return False, None
 
 
 def _extrair_identificador_link(link):
@@ -2682,11 +2913,34 @@ def cortar_titulo_sujo(texto):
     return re.sub(r"\s+", " ", t).strip(" -|:;,.")
 
 
+_RE_TITULO_MARCADOR = re.compile(
+    r"(?i)\b(?:oferta\s+encontrada|alerta\s+priorit[aá]rio|prioridade\s+m[aá]xima|"
+    r"oferta\s+exclusiva|promo[cç][aã]o\s+exclusiva)\b[\s:•\-–—]*"
+)
+
+
+def _limpar_titulo_repetido(texto):
+    """Remove prefixos repetidos de OFERTA ENCONTRADA/ALERTA e emojis duplicados do titulo."""
+    t = str(texto or "")
+    if not t:
+        return ""
+    anterior = None
+    for _ in range(12):
+        if t == anterior:
+            break
+        anterior = t
+        t = _RE_TITULO_MARCADOR.sub(" ", t)
+        t = re.sub(r"^(?:\s|[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F])+", "", t)
+        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    return t
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
         return ""
-    t = limpar_texto_para_analise(texto) or str(texto)
+    t = _limpar_titulo_repetido(str(texto))
+    t = limpar_texto_para_analise(t) or t
     t = cortar_titulo_sujo(t)
     # remove urls e mencoes residuais
     t = re.sub(r"https?://\S+", " ", t)
@@ -3461,8 +3715,7 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
     chave_titulo = _namespace_produto_chat(_assinatura_titulo_dedup(texto), chat_id)
     if not assinatura and not chave_url and not chave_titulo:
         return True, None, "", None
-    if preco_num is None:
-        return True, None, assinatura, None
+    preco_ref = preco_num if preco_num is not None and preco_num > 0 else 0.0
 
     def _preco_entrada(entrada):
         try:
@@ -3496,7 +3749,14 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         if encontrados:
             for entrada in encontrados:
                 preco_anterior = _preco_entrada(entrada)
-                if not permitir_queda or preco_num > preco_anterior - QUEDA_MINIMA_PRODUTO:
+                queda_real = (
+                    permitir_queda
+                    and preco_num is not None
+                    and preco_num > 0
+                    and preco_anterior > 0
+                    and preco_num <= preco_anterior * 0.95
+                )
+                if not queda_real:
                     if expirou:
                         _salvar_produtos_enviados_locked()
                     return False, preco_anterior, assinatura, None
@@ -3508,19 +3768,19 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
             "anterior_titulo": dict(entrada_titulo) if isinstance(entrada_titulo, dict) else None,
             "chave_url": chave_url,
             "chave_titulo": chave_titulo,
-            "preco": preco_num,
+            "preco": preco_ref,
             "ts": agora,
         }
         if assinatura:
-            PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_num, "ts": agora}
+            PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_ref, "ts": agora}
         if chave_url:
-            PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_num, "ts": agora}
+            PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_ref, "ts": agora}
         if chave_titulo:
-            PRODUTOS_ENVIADOS[chave_titulo] = {"preco": preco_num, "ts": agora}
+            PRODUTOS_ENVIADOS[chave_titulo] = {"preco": preco_ref, "ts": agora}
         _salvar_produtos_enviados_locked()
         # Salvar histórico de dedup blindado (24h)
         try:
-            chave_canonica = _gerar_chave_canonica(texto, preco_num)
+            chave_canonica = _gerar_chave_canonica(texto, preco_ref)
             historico_atual = _carregar_historico_enviados()
             historico_atual[chave_canonica] = agora
             _salvar_historico_enviados(historico_atual)
@@ -3784,6 +4044,9 @@ def _extrair_titulo_e_preco_de_alerta(texto):
     linhas = [ln for ln in linhas if ln]
     titulo = ""
     for ln in linhas:
+        ln = _limpar_titulo_repetido(ln)
+        if not ln:
+            continue
         low = normalizar(ln)
         if any(p in low for p in ("oferta encontrada", "alerta prioritario", "prioridade maxima")):
             continue
@@ -4060,8 +4323,9 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
 
     Considera o ID canonico principal e aliases (formato legado por titulo).
     """
-    if not canonical_id or preco_num is None:
+    if not canonical_id:
         return True, [], []
+    preco_atual = float(preco_num) if preco_num is not None else 0.0
     cid = str(chat_id).strip()
     _hidratar_sent_catalog_do_telegram(cid, limite=30)
     hoje = _dia_br_de_ts()
@@ -4095,13 +4359,18 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
             return True, [], []
         preco_anterior = min(precos)
         if preco_anterior > 0:
-            queda_pct = (preco_anterior - float(preco_num)) / preco_anterior * 100.0
+            queda_pct = (preco_anterior - preco_atual) / preco_anterior * 100.0
         else:
             queda_pct = 0.0
-        if float(preco_num) >= preco_anterior - 1e-6 or queda_pct <= QUEDA_MINIMA_PRODUTO + 1e-9:
+        queda_real = (
+            preco_atual > 0
+            and preco_anterior > 0
+            and preco_atual <= preco_anterior * 0.95
+        )
+        if not queda_real or queda_pct <= QUEDA_MINIMA_PRODUTO + 1e-9:
             log.info(
                 "TRAVA DEDUP TG: bloqueado_repetido_hoje '%s' ja enviado hoje por R$ %.2f (atual R$ %.2f, queda %.2f%%) -> bloqueado",
-                canonical_id, preco_anterior, preco_num, queda_pct,
+                canonical_id, preco_anterior, preco_atual, queda_pct,
             )
             return False, [], [k for k, _ in encontrados]
         ids_antigos = []
@@ -4121,8 +4390,9 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
 
 
 def _reservar_envio_persistente_tg(chat_id, canonical_id, preco_num, aliases=None):
-    if not canonical_id or preco_num is None:
+    if not canonical_id:
         return None
+    preco_ref = float(preco_num) if preco_num is not None and float(preco_num) > 0 else 0.0
     cid = str(chat_id).strip()
     hoje = _dia_br_de_ts()
     aliases_limpos = []
@@ -4141,7 +4411,7 @@ def _reservar_envio_persistente_tg(chat_id, canonical_id, preco_num, aliases=Non
         anterior = bucket.get(canonical_id)
         reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
         bucket[canonical_id] = {
-            "preco": float(preco_num),
+            "preco": preco_ref,
             "message_id": None,
             "dia": hoje,
             "ts": reserva["ts"],
@@ -4195,8 +4465,9 @@ def _verificar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
 def _registrar_envio_persistente_tg(
     chat_id, canonical_id, preco_num, message_id, aliases=None, remover_chaves=None
 ):
-    if not canonical_id or preco_num is None:
+    if not canonical_id:
         return
+    preco_ref = float(preco_num) if preco_num is not None and float(preco_num) > 0 else 0.0
     cid = str(chat_id).strip()
     hoje = _dia_br_de_ts()
     aliases_limpos = []
@@ -4214,7 +4485,7 @@ def _registrar_envio_persistente_tg(
             if str(k) in universo or str(k) in alvos or aliases_info.intersection(universo):
                 bucket.pop(k, None)
         bucket[canonical_id] = {
-            "preco": float(preco_num),
+            "preco": preco_ref,
             "message_id": int(message_id) if message_id else None,
             "dia": hoje,
             "ts": time.time(),
@@ -4222,6 +4493,181 @@ def _registrar_envio_persistente_tg(
             "status": "enviado",
         }
         _salvar_sent_catalog_disco_locked()
+
+
+# --------------------- v9.4: DICIONARIO DIARIO GLOBAL DE ENVIADOS ---------------------
+def _chaves_dedup_hoje(titulo, link="", canonical_id=""):
+    chaves = []
+    candidatos = [
+        str(canonical_id or "").strip(),
+        ("url:" + url_limpa_dedup(link)) if link else "",
+        _assinatura_titulo_dedup(titulo),
+        _gerar_canonical_titulo(titulo, legado=False),
+    ]
+    for c in candidatos:
+        c = str(c or "").strip()
+        if c and c not in chaves:
+            chaves.append(c)
+    return chaves
+
+
+def _salvar_enviados_hoje_locked():
+    try:
+        ENVIADOS_HOJE_PATH.write_text(
+            json.dumps(_ENVIADOS_HOJE, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        log.debug("Falha salvando enviados_hoje.json: %s", e)
+
+
+def _carregar_enviados_hoje():
+    hoje = _dia_br_de_ts()
+    dados = {}
+    try:
+        if ENVIADOS_HOJE_PATH.exists():
+            bruto = json.loads(ENVIADOS_HOJE_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(bruto, dict):
+                for chave, info in bruto.items():
+                    if isinstance(info, dict) and info.get("dia") == hoje:
+                        dados[str(chave)] = info
+    except Exception as e:
+        log.debug("Falha lendo enviados_hoje.json: %s", e)
+    return dados
+
+
+def _enviados_hoje_consultar(chaves, preco_num):
+    """Retorna (permitido, msgs_antigas[(chat_id, message_id)], chaves_antigas)."""
+    busca = {str(c) for c in (chaves or []) if str(c or "").strip()}
+    if not busca:
+        return True, [], []
+    preco_atual = float(preco_num) if preco_num is not None else 0.0
+    hoje = _dia_br_de_ts()
+    with _ENVIADOS_HOJE_LOCK:
+        for k in list(_ENVIADOS_HOJE.keys()):
+            info = _ENVIADOS_HOJE.get(k)
+            if not isinstance(info, dict) or info.get("dia") != hoje:
+                _ENVIADOS_HOJE.pop(k, None)
+        encontrados = []
+        for k, info in _ENVIADOS_HOJE.items():
+            if not isinstance(info, dict):
+                continue
+            aliases_info = {str(a) for a in (info.get("aliases") or []) if a}
+            if str(k) in busca or aliases_info.intersection(busca):
+                encontrados.append((str(k), info))
+        if not encontrados:
+            return True, [], []
+        precos = []
+        for _, info in encontrados:
+            try:
+                precos.append(float(info.get("preco")))
+            except (TypeError, ValueError):
+                continue
+        preco_anterior = min(precos) if precos else 0.0
+        queda_real = (
+            preco_atual > 0
+            and preco_anterior > 0
+            and preco_atual <= preco_anterior * 0.95
+        )
+        if not queda_real:
+            log.info(
+                "TRAVA DEDUP HOJE: bloqueado_repetido_hoje %s (anterior R$ %.2f, atual R$ %.2f)",
+                chaves[0] if chaves else "?", preco_anterior, preco_atual,
+            )
+            return False, [], [k for k, _ in encontrados]
+        msgs = []
+        for _, info in encontrados:
+            try:
+                mid = int(info.get("message_id") or 0)
+            except (TypeError, ValueError):
+                mid = 0
+            cid = str(info.get("chat_id") or "").strip()
+            if mid and (cid, mid) not in msgs:
+                msgs.append((cid, mid))
+        return True, msgs, [k for k, _ in encontrados]
+
+
+def _enviados_hoje_reservar(chaves, preco_num, chat_id):
+    if not chaves:
+        return None
+    principal = str(chaves[0])
+    aliases = [str(c) for c in chaves[1:] if c and str(c) != principal]
+    preco_ref = float(preco_num) if preco_num is not None and float(preco_num) > 0 else 0.0
+    reserva = {"chave": principal, "ts": time.time(), "anterior": None}
+    with _ENVIADOS_HOJE_LOCK:
+        anterior = _ENVIADOS_HOJE.get(principal)
+        reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
+        _ENVIADOS_HOJE[principal] = {
+            "preco": preco_ref,
+            "message_id": None,
+            "chat_id": str(chat_id or "").strip(),
+            "dia": _dia_br_de_ts(),
+            "ts": reserva["ts"],
+            "aliases": aliases,
+            "status": "em_envio",
+        }
+        _salvar_enviados_hoje_locked()
+    return reserva
+
+
+def _enviados_hoje_cancelar(reserva):
+    if not reserva:
+        return
+    chave = str(reserva.get("chave") or "")
+    if not chave:
+        return
+    with _ENVIADOS_HOJE_LOCK:
+        atual = _ENVIADOS_HOJE.get(chave)
+        if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+            return
+        try:
+            if abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) > 0.001:
+                return
+        except (TypeError, ValueError):
+            return
+        anterior = reserva.get("anterior")
+        if isinstance(anterior, dict):
+            _ENVIADOS_HOJE[chave] = anterior
+        else:
+            _ENVIADOS_HOJE.pop(chave, None)
+        _salvar_enviados_hoje_locked()
+
+
+def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_chaves=None):
+    if not chaves:
+        return
+    principal = str(chaves[0])
+    aliases = [str(c) for c in chaves[1:] if c and str(c) != principal]
+    preco_ref = float(preco_num) if preco_num is not None and float(preco_num) > 0 else 0.0
+    universo = {principal, *aliases}
+    alvos = {str(k) for k in (remover_chaves or []) if k}
+    with _ENVIADOS_HOJE_LOCK:
+        for k in list(_ENVIADOS_HOJE.keys()):
+            info = _ENVIADOS_HOJE.get(k)
+            aliases_info = {str(a) for a in ((info or {}).get("aliases") or []) if a} if isinstance(info, dict) else set()
+            if str(k) in universo or str(k) in alvos or aliases_info.intersection(universo):
+                _ENVIADOS_HOJE.pop(k, None)
+        _ENVIADOS_HOJE[principal] = {
+            "preco": preco_ref,
+            "message_id": int(message_id) if message_id else None,
+            "chat_id": str(chat_id or "").strip(),
+            "dia": _dia_br_de_ts(),
+            "ts": time.time(),
+            "aliases": aliases,
+            "status": "enviado",
+        }
+        _salvar_enviados_hoje_locked()
+
+
+def _aplicar_rate_limit_envio_global():
+    with _ENVIADOS_HOJE_LOCK:
+        agora = time.monotonic()
+        espera = _RATE_LIMIT_ENVIO_SEGUNDOS - (agora - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
+        if espera > 0:
+            time.sleep(min(espera, _RATE_LIMIT_ENVIO_SEGUNDOS))
+        _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
+
+
+_ENVIADOS_HOJE.update(_carregar_enviados_hoje())
 
 
 def _obter_tg_send_async_lock():
@@ -4325,12 +4771,19 @@ def _enviar_telegram_locked(
                     conteudo_msg = _substituir_titulo_no_conteudo(conteudo_msg, titulo_eff, titulo_real)
                 titulo_eff = titulo_real
 
-    # v8.9: PRIORIDADE ABSOLUTA - TRAVA & BLOQUEIOS
-    # Verifica travas antes de enviar qualquer oferta (modo Só Bug)
+    # v9.4: PRIORIDADE ABSOLUTA - TRAVA & BLOQUEIOS (funcao unica)
+    # Verifica 29 travas + filtros dinamicos antes de enviar qualquer oferta
     if not eh_teste_manual:
-        bloqueado, motivo = _check_trava_so_bug(titulo_eff, preco_num, chat_id=chat_id)
+        _preco_orig_trava = None
+        try:
+            _pc_trava, _po_trava = extrair_preco_atual_e_antigo(conteudo_msg or titulo_eff)
+            if _po_trava is not None and (_pc_trava is None or _po_trava > _pc_trava):
+                _preco_orig_trava = _po_trava
+        except Exception:
+            _preco_orig_trava = None
+        bloqueado, motivo = validar_travas_e_bloqueios(titulo_eff, preco_num, _preco_orig_trava)
         if bloqueado:
-            log.info("TRAVA Só Bot bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
+            log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
             return False
 
     # v8.7: trava de saida global - jogos bloqueados (so gratis) + filtros dinamicos obrigatorios
@@ -4369,26 +4822,46 @@ def _enviar_telegram_locked(
                 )
                 return False
 
-    # TRAVA OBRIGATORIA 2: Deduplicacao persistente no proprio Telegram (ultimas 30 msgs / hoje)
+    # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
     old_msg_ids = []
     chaves_antigas = []
     aliases_dedup = []
+    chaves_hoje = []
     reserva_persistente_tg = None
-    if not eh_teste_manual and titulo_eff and preco_num is not None:
+    reserva_hoje = None
+    msgs_hoje = []
+    if not eh_teste_manual and (titulo_eff or link_eff):
         canonical_id = _gerar_canonical_product_id(titulo_eff, link_eff)
+        aliases_dedup = _aliases_dedup_para_titulos(titulo_antes_link, titulo_eff)
+        url_limpa = url_limpa_dedup(link_eff) if link_eff else ""
+        if url_limpa:
+            chave_url = "url:" + url_limpa
+            if chave_url not in aliases_dedup:
+                aliases_dedup.append(chave_url)
+        chaves_hoje = _chaves_dedup_hoje(titulo_eff, link_eff, canonical_id)
         if canonical_id:
-            aliases_dedup = _aliases_dedup_para_titulos(titulo_antes_link, titulo_eff)
             permitido, old_msg_ids, chaves_antigas = _consultar_dedup_persistente_tg(
                 chat_id, canonical_id, preco_num, aliases=aliases_dedup
             )
             if not permitido:
                 return False
+        permitido_hoje, msgs_hoje, chaves_hoje_antigas = _enviados_hoje_consultar(
+            chaves_hoje, preco_num
+        )
+        if not permitido_hoje:
+            return False
+        for chave_antiga in chaves_hoje_antigas:
+            if chave_antiga not in chaves_antigas:
+                chaves_antigas.append(chave_antiga)
         # v9.0: apaga a mensagem anterior ANTES de postar a oferta mais barata
         if old_msg_ids:
             for old_id in old_msg_ids:
                 if old_id:
                     _apagar_mensagem_telegram(chat_id, old_id)
+        for cid_antigo, mid_antigo in msgs_hoje:
+            if mid_antigo:
+                _apagar_mensagem_telegram(cid_antigo or chat_id, mid_antigo)
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
     foto_bytes = None
@@ -4402,10 +4875,29 @@ def _enviar_telegram_locked(
         else:
             foto_bytes = _baixar_foto_fresca(foto)
 
-    if canonical_id and preco_num is not None:
+    if canonical_id:
         reserva_persistente_tg = _reservar_envio_persistente_tg(
             chat_id, canonical_id, preco_num, aliases=aliases_dedup
         )
+    if chaves_hoje:
+        reserva_hoje = _enviados_hoje_reservar(chaves_hoje, preco_num, chat_id)
+
+    _aplicar_rate_limit_envio_global()
+
+    def _confirmar_dedup_envio(mid):
+        if canonical_id:
+            _registrar_envio_persistente_tg(
+                chat_id, canonical_id, preco_num, mid,
+                aliases=aliases_dedup, remover_chaves=chaves_antigas,
+            )
+        if chaves_hoje:
+            _enviados_hoje_confirmar(
+                chaves_hoje, preco_num, mid, chat_id, remover_chaves=chaves_antigas
+            )
+
+    def _cancelar_dedup_envio():
+        _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+        _enviados_hoje_cancelar(reserva_hoje)
 
     envio_confirmado = False
     if foto_bytes:
@@ -4424,11 +4916,7 @@ def _enviar_telegram_locked(
                 envio_confirmado = True
                 new_mid = (resp_json.get("result") or {}).get("message_id")
                 log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
-                if canonical_id and preco_num is not None:
-                    _registrar_envio_persistente_tg(
-                        chat_id, canonical_id, preco_num, new_mid,
-                        aliases=aliases_dedup, remover_chaves=chaves_antigas,
-                    )
+                _confirmar_dedup_envio(new_mid)
                 _registrar_oferta_postada_telemetria(conteudo_msg)
                 return True
             log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
@@ -4458,27 +4946,23 @@ def _enviar_telegram_locked(
             r = requests.post(url, json=payload_puro, timeout=15)
             if r.status_code != 200:
                 log.error("Falha Telegram HTTP %s (fallback puro): %s", r.status_code, r.text[:300])
-                _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+                _cancelar_dedup_envio()
                 return False
         data = r.json()
         if not data.get("ok"):
             log.error("Falha Telegram: %s", data)
-            _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+            _cancelar_dedup_envio()
             return False
         envio_confirmado = True
         new_mid = (data.get("result") or {}).get("message_id")
         log.info("Alerta enviado (%s) msg_id=%s", origem, new_mid)
-        if canonical_id and preco_num is not None:
-            _registrar_envio_persistente_tg(
-                chat_id, canonical_id, preco_num, new_mid,
-                aliases=aliases_dedup, remover_chaves=chaves_antigas,
-            )
+        _confirmar_dedup_envio(new_mid)
         _registrar_oferta_postada_telemetria(conteudo_msg)
         return True
     except Exception as e:
         log.error("Erro ao enviar Telegram (%s): %s", origem, e)
         if not envio_confirmado:
-            _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+            _cancelar_dedup_envio()
         return bool(envio_confirmado)
 
 
@@ -4516,6 +5000,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
             idx = texto.index(substr)
             texto = texto[:idx].strip()
     nome = limpar_nome_produto(limpar_texto_para_analise(texto) or texto)
+    nome = _limpar_titulo_repetido(nome) or nome
     vip_notebook = eh_notebook_vip(nome)
     link_produto = limpar_url_produto(link)
     if link_produto:
@@ -4789,6 +5274,8 @@ def _canal_telegram_permitido_para_leitura(ent, destino_ids=None):
     username_ent = (getattr(ent, "username", "") or "").strip()
     if _esta_canal_banido(username_ent, titulo):
         return False
+    if _nome_eh_destino_bot(username_ent, titulo, getattr(ent, "title", ""), getattr(ent, "first_name", "")):
+        return False
     return True
 
 
@@ -4865,6 +5352,32 @@ def _extrair_urls_mensagem_telethon(msg, texto=""):
     return urls
 
 
+async def _id_conta_logada(client):
+    global _CONTA_LOGADA_ID
+    if _CONTA_LOGADA_ID is not None:
+        return _CONTA_LOGADA_ID
+    try:
+        me = await client.get_me()
+        _CONTA_LOGADA_ID = getattr(me, "id", None)
+    except Exception:
+        return None
+    return _CONTA_LOGADA_ID
+
+
+async def _mensagem_do_proprio_bot(client, msg):
+    if getattr(msg, "out", False):
+        return True
+    remetente = getattr(msg, "sender_id", None) or getattr(msg, "from_id", None)
+    remetente = getattr(remetente, "user_id", remetente)
+    if remetente is None:
+        return False
+    me_id = await _id_conta_logada(client)
+    try:
+        return me_id is not None and int(remetente) == int(me_id)
+    except (TypeError, ValueError):
+        return False
+
+
 async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_bytes=None):
     try:
         chat_id_ev = getattr(chat, "id", None)
@@ -4873,6 +5386,17 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 return False
         except Exception:
             pass
+        username_ev0 = getattr(chat, "username", None)
+        titulo_ev0 = getattr(chat, "title", None) or getattr(chat, "first_name", None)
+        if _nome_eh_destino_bot(username_ev0, titulo_ev0):
+            log.info("TRAVA AUTO-LEITURA: mensagem do proprio grupo de destino ignorada (%s)", titulo_ev0 or username_ev0)
+            return False
+        if _eh_mensagem_propria_bot(texto):
+            log.info("TRAVA AUTO-LEITURA: mensagem propria do bot ignorada (%s)", titulo_ev0 or username_ev0)
+            return False
+        if await _mensagem_do_proprio_bot(client, msg):
+            log.info("TRAVA AUTO-LEITURA: mensagem enviada pela propria conta ignorada (%s)", titulo_ev0 or username_ev0)
+            return False
         if not _canal_telegram_permitido_para_leitura(chat):
             return False
 
@@ -4932,6 +5456,11 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 _registrar_link_bloqueado(origem, texto[:180], "sem_link_produto")
             log.info("Oferta Telegram descartada sem link valido de loja (%s): %s", origem, link_bruto_envio)
             return False
+        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+        _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q)
+        if _bloq_travas:
+            log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
+            return False
         async with _get_produtos_async_lock():
             deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
                 texto, preco, link_prod or link_ext
@@ -4939,15 +5468,6 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             if not deve_enviar:
                 return False
             if not assinatura_prod and ja_enviado(chave):
-                return False
-            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
-            # v8.7: trava obrigatoria - filtros dinamicos antes de qualquer envio Telethon
-            _bloq_dyn_tg, _motivo_dyn_tg = aplicar_filtros_dinamicos(
-                texto, preco, preco_antigo_q, chat_id=None
-            )
-            if _bloq_dyn_tg:
-                log.info("TRAVA DINAMICA (Telethon): bloqueado (%s) origem=%s", _motivo_dyn_tg, origem)
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
                 return False
             alerta = formatar_alerta_telegram(
                 texto, link_envio, preco, origem, tipo=tipo, cupom=cupom,
@@ -5019,6 +5539,10 @@ async def _processar_item_kabum_app(item):
         if not link_envio:
             return False
         texto_chave = f"{titulo} R$ {preco:.2f}"
+        bloq_kabum, motivo_kabum = validar_travas_e_bloqueios(titulo, preco_aval, preco_antigo)
+        if bloq_kabum:
+            log.info("TRAVA v9.4 (KaBuM): bloqueado (%s) %s", motivo_kabum, titulo[:90])
+            return False
         async with _get_produtos_async_lock():
             deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = await asyncio.to_thread(
                 reservar_envio_produto, texto_chave, preco_aval, link_envio
@@ -5090,6 +5614,8 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
             for msg in reversed(mensagens):
                 texto = _texto_mensagem_telethon(msg)
                 if not texto:
+                    continue
+                if _eh_mensagem_propria_bot(texto):
                     continue
                 username = getattr(ent, "username", None)
                 titulo = getattr(ent, "title", None) or getattr(ent, "first_name", None) or "canal"
@@ -5241,11 +5767,15 @@ async def motor_telegram():
             @client.on(events.NewMessage(chats=entidades if entidades else None))
             async def handler(event):
                 try:
+                    if getattr(event, "out", False):
+                        return
                     msg = event.message
                     texto = (msg.message or msg.raw_text or "").strip()
                     if not texto:
                         texto = str(getattr(msg, "caption", "") or "").strip()
                     if not texto:
+                        return
+                    if _eh_mensagem_propria_bot(texto):
                         return
                     chat_ev = await event.get_chat()
                     username_ev = getattr(chat_ev, "username", None)
@@ -5253,6 +5783,9 @@ async def motor_telegram():
                     origem_ev = f"Telegram @{username_ev}" if username_ev else f"Telegram {titulo_ev or 'canal'}"
                     if _esta_canal_banido(username_ev, titulo_ev, origem_ev):
                         log.info("TRAVA SAIDA: mensagem de canal banido descartada (%s)", origem_ev)
+                        return
+                    if _nome_eh_destino_bot(username_ev, titulo_ev):
+                        log.info("TRAVA AUTO-LEITURA: evento do proprio grupo de destino ignorado (%s)", origem_ev)
                         return
                     # TRAVA BOOT REPLAY: mensagem antiga descartada antes de processar
                     data_msg_handler = getattr(msg, "date", None)
@@ -5409,7 +5942,8 @@ HOSTS_SOCIAIS_BLOQUEADOS = HOSTS_TELEGRAM_BLOQUEADOS | {
 }
 HOSTS_ENCURTADORES_LOJA = {
     "amzlink.to", "amzn.to", "amzn.xetlinks.com", "xetlinks.com", "meli.la",
-    "bit.ly", "t.co", "tinyurl.com", "encurtador.com.br", "cutt.ly",
+    "bit.ly", "t.co", "tinyurl.com", "encurtador.com.br", "encurtos.com",
+    "encurta.link", "encurta.ai", "encurta.net", "cutt.ly",
     "linktr.ee", "shope.ee", "s.shopee.com.br",
     "divulgador.magalu.com", "link.amazon", "a.co", "amzn.com",
     "s.click.aliexpress.com", "a.aliexpress.com",
@@ -6352,7 +6886,7 @@ def _limpar_link_para_envio(url, origem=""):
             return direto
     host_orig = _host_url(u)
     if _eh_host_encurtador_loja(host_orig):
-        _registrar_link_bloqueado(origem, u, "bloqueado_encurtador_nao_resolvido")
+        _registrar_link_bloqueado(origem, u, "bloqueado_link_nao_resolvido")
     elif (
         _eh_host_agregador_ou_social(host_orig)
         or _eh_link_redirecionamento_portal(u)
@@ -8098,6 +8632,13 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 escopo = resultado.get("escopo")
                 preco = resultado.get("preco")
                 tipo = resultado.get("tipo")
+                _preco_trava = preco if preco is not None else preco_atual_q
+                _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(
+                    texto, _preco_trava, preco_antigo_q
+                )
+                if _bloq_travas:
+                    log.info("TRAVA v9.4 (Varredura): bloqueado (%s) origem=%s", _motivo_travas, origem)
+                    continue
                 deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
                     texto,
                     preco,
