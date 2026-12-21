@@ -1382,7 +1382,7 @@ def linha_ignorada_nome(linha):
     return sem_simbolos in PALAVRAS_NOME_IGNORADAS
 
 
-def nome_produto_telegram(texto):
+def nome_produto_telegram(texto, link_loja=""):
     partes = []
     for linha in str(texto or "").splitlines():
         linha = " ".join(linha.split()).strip(" -|•")
@@ -1398,9 +1398,69 @@ def nome_produto_telegram(texto):
 
     nome = " ".join(partes).strip()
     nome = sanitizar_titulo(nome)
+    
+    # Regra 3: Se titulo vazio, curto ou lixo, extrair da URL da loja
+    if not nome or len(nome) < 6 or titulo_generico(nome):
+        # Verificar se tem link da loja para extrair titulo
+        if link_loja:
+            titulo_loja = _extrair_titulo_loja(link_loja)
+            if titulo_loja:
+                nome = titulo_loja
+    
     if not nome or titulo_generico(nome):
         return ""
     return nome[:200]
+
+
+def _contexto_tem_palavra_tela(texto_normalizado):
+    """Verifica se o contexto tem palavras de especificação de tela/polegada."""
+    palavras_tela = [
+        "amoled", "display", "tela", "inch", "pol", "hd", "fhd",
+        "watch", "smartwatch", "celular", "smartphone", "tablet", "tv", "monitor"
+    ]
+    for palavra in palavras_tela:
+        if palavra in texto_normalizado:
+            return True
+    return False
+
+
+def _contexto_e_medida_ou_capacidade(contexto_texto):
+    """Verifica se o contexto ao redor do numero e sobre medida, peso, volume, capacidade ou parcelas.
+    Se for, o numero nao deve ser extraido como preco."""
+    if not contexto_texto:
+        return False
+    t = contexto_texto.lower()
+    
+    # Tela/Dimensao: pol, polegadas, inch, mm, cm, m, km
+    palavras_tela = ["pol", "polegadas", "inch", "mm", "cm", "m", "km"]
+    for p in palavras_tela:
+        if re.search(rf"(?<![a-z0-9]){re.escape}(p)(?![a-z0-9])", t):
+            return True
+    
+    # Peso/Volume: g, kg, mg, ml, l, litro, litros
+    palavras_peso = ["g", "kg", "mg", "ml", "l", "litro", "litros"]
+    for p in palavras_peso:
+        if re.search(rf"\b\d+\s*{re.escape}(p)\b", t):
+            return True
+        if f" {p} " in t or f"{p} " in t:
+            return True
+    
+    # Hardware/Energia: gb, tb, mb, hz, khz, w, watts, kw, v, volts, mah, btu, mp, fps, rpm, db
+    palavras_hardware = ["gb", "tb", "mb", "hz", "khz", "w", "watts", "kw", "v", "volts", "mah", "btu", "btps", "mp", "fps", "rpm", "db"]
+    for p in palavras_hardware:
+        if re.search(rf"\b{re.escape}(p)\b", t):
+            return True
+    
+    # Parcelas/Qtd: "10x", "12x" - numero seguido de x
+    if re.search(r"\b\d+\s*x\b", t):
+        return True
+    # Unidades: "un", "unidades", "pares", "pecas", "peças", "capsulas", "cápsulas"
+    palavras_qtd = ["un", "unidades", "pares", "pecas", "peças", "capsulas", "cápsulas"]
+    for p in palavras_qtd:
+        if re.search(rf"\b{re.escape}(p)\b", t):
+            return True
+    
+    return False
 
 
 def precos_texto(texto):
@@ -1417,13 +1477,24 @@ def precos_texto(texto):
         antes = normal[max(0, m.start()-15):m.start()]
         if re.search(r"\d+\s*x\s*$", antes):
             continue
-        # Nova regra: só captura se estiver em contexto monetário
-        texto_antes = normal[max(0, m.start()-20):m.start()]
-        if not _eh_numero_monetario_contexto(texto_antes):
+        # Nova regra: numero sozinho sem R$ nao e preco
+        # Verificar contexto ao redor do numero
+        contexto = normal[max(0, m.start()-25):m.end()+5].lower()
+        # Regra 1: indicador monetario obrigatorio - nao aceita numero sozinho
+        # Se nao tem R$ ou por diante, nao e preco (a menos que tenha contexto de tela/medida)
+        if not _eh_numero_monetario_contexto(contexto):
+            # Se e numero com contexto de medida/peso/volume/parcelas, ignorar totalmente
+            if _contexto_e_medida_ou_capacidade(contexto):
+                continue
+            # Regra 2: se e numero pequeno com ponto decimal e proximo a palavras de tela, ignorar
+            if re.search(r"(?<![\d.,])(\d+\.\d+)(?![\d.,])", contexto):
+                if _contexto_tem_palavra_tela(contexto):
+                    continue  # Ignora tamanho de tela como preco
+            # Se nao tem indicador monetario, pula
             continue
         achados.append(m.group(1))
     achados.extend(re.findall(rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", normal))
-    # Filtro: só captura números com contexto monetário (R$, por, etc.)
+    # Filtro: so captura numeros com contexto monetario (R$, por, etc.)
     achados_filtrados = []
     for achado in achados:
         # Tenta extrair o contexto original ao redor
@@ -1452,10 +1523,33 @@ def preco_e_original(texto):
         if original is not None and preco is not None and original > preco:
             return preco, original
 
+    # Aplicar regras rigorosas de extraccao de precos
+    # Verificar se o texto tem sugestoes de tamanho de tela que deveriam bloquear precos
+    normal_lower = normalizar(texto).lower()
+    
+    # Se extrair precos via precos_texto, aplicar filtro de tela
     valores = precos_texto(texto)
-    if valores:
+    
+    # Filtrar precos que sejam tamanhos de tela (2.07, 1.43, 6.59, etc. com palavras de espec)
+    precos_filtrados = []
+    for v in valores:
+        # Buscar o texto original ao redor para verificar se e tamanho de tela
+        # Numeros como 2.07, 1.43, 6.59, 6.1 proximo a amoled/display/tela sao bloqueados
+        if re.search(r"(?<![\d.,])(\d+\.\d+)(?![\d.,])", normal_lower):
+            # Verificar se ha palavra de tela proxima
+            palavras_tela = ["amoled", "display", "tela", "inch", "pol", "hd", "fhd", 
+                           "watch", "smartwatch", "celular", "smartphone", "tablet", "tv", "monitor"]
+            tem_tela = any(p in normal_lower for p in palavras_tela)
+            if tem_tela:
+                # Verificar proximidade especifica: numero decimal seguido de palavra de tela
+                # Ou palavra de tela seguida de numero decimal
+                if re.search(r"(?i)(\d+\.\d+)\s*(?:amoled|display|tela|inch|pol|hd|fhd|watch|smartwatch|celular|smartphone|tablet|tv|monitor)", normal_lower):
+                    continue  # Bloqueia este preco
+        precos_filtrados.append(v)
+    
+    if precos_filtrados:
         # Prioriza o primeiro valor que tiver contexto monetário claro
-        return valores[0], None
+        return precos_filtrados[0], None
     return None, None
 
 
@@ -2080,7 +2174,7 @@ def avaliar_mensagem_telegram(mensagem):
         return item, None
 
     # Processamento normal para ofertas de produto
-    nome = nome_produto_telegram(texto)
+    nome = nome_produto_telegram(texto, link or "")
     if not nome or titulo_generico(nome):
         return None
 

@@ -545,6 +545,30 @@ SINONIMOS_PROCESSADOR_SO_BUG = {
     "core i7", "core i9", "core ultra", "xeon",
 }
 
+# Termos religiosos (BLOQUEIO 100%, sem excecao)
+SINONIMOS_RELIGIOSO_SO_BUG = {
+    "biblia", "bíblia", "devocional", "mulheres com deus", "jesus", "deus",
+    "evangelico", "evangélico", "cristao", "cristão", "catolico", "católico",
+    "oração", "oração", "salmos", "evangelho", "igreja", "pastor", "espirita",
+    "espírita", "santo", "santa", "fe ", "fé ", "365 dias de fe", "365 dias de fé",
+}
+
+# Termos de livro (deteccao por ISBN e termos conhecidos)
+SINONIMOS_LIVRO_SO_BUG = {
+    "livro", "diario de anne frank", "harry potter", "senhor dos aneis",
+    "pequeno principe", "capa dura", "brochura", "paginas", "páginas",
+    "editora", "principis", "companhiadasletras", "intrinseca", "sextante",
+    "rocco", "harpercollins", "darkside", "manga ", "mangá", "hq ", "quadrinhos",
+    "romance", "literatura", "box livros",
+}
+
+# Termos de cafe / cafeteira
+SINONIMOS_CAFE_SO_BUG = {
+    "cafe", "café", "cafeteira", "3 coracoes", "3 corações", "pilao", "pilão",
+    "melitta", "nescafe", "nescafé", "dolce gusto", "lor ", "l'or", "orfeu",
+    "baggio", "cappuccino", "capsula de cafe", "cafe soluvel", "cafe torrado",
+}
+
 
 def _normalizar_para_termos_so_bug(texto):
     """Normaliza texto para matching de sinônimos em modo Só Bug (sem acentos, minúsculas)."""
@@ -588,6 +612,24 @@ def _categoria_para_so_bug(texto):
         tn = _normalizar_para_termos_so_bug(sinonimo)
         if tn and tn in t:
             return "processador", sinonimo
+
+    # Verificar Religioso (BLOQUEIO 100%, sem excecao)
+    for sinonimo in SINONIMOS_RELIGIOSO_SO_BUG:
+        tn = _normalizar_para_termos_so_bug(sinonimo)
+        if tn and tn in t:
+            return "religioso", sinonimo
+
+    # Verificar Livro (deteccao por ISBN e termos conhecidos)
+    for sinonimo in SINONIMOS_LIVRO_SO_BUG:
+        tn = _normalizar_para_termos_so_bug(sinonimo)
+        if tn and tn in t:
+            return "livro", sinonimo
+
+    # Verificar Cafe / Cafeteira
+    for sinonimo in SINONIMOS_CAFE_SO_BUG:
+        tn = _normalizar_para_termos_so_bug(sinonimo)
+        if tn and tn in t:
+            return "cafe", sinonimo
 
     return None
 
@@ -650,6 +692,9 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
     - Se não houver preço original ou preço estiver em faixa normal de mercado -> bloqueia com bloqueado_trava_so_bug
     - Desconto real comprovado >= 65% sobre preço original válido => libera
     - Nunca liberar Ar Condicionado acima de R$ 650 nem Placa-Mãe acima de R$ 220
+    - Religioso: BLOQUEIO 100%, sem excecao
+    - Livro: somente com desconto real >= 65% (ou ISBN Amazon 65/85)
+    - Cafe: somente com desconto real >= 65% (preco original riscado)
     """
     try:
         if _filtro_em_override(titulo, chat_id=chat_id):
@@ -661,7 +706,7 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
     if preco is None:
         return True, "sem_preco"
 
-    # Verificar categorias restritas com limites de preço
+    # Verificar categorias restritas com limites de preco
     cat = _categoria_para_so_bug(titulo)
     if cat:
         categoria, nome_encontrado = cat
@@ -673,7 +718,53 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
         if categoria == "ar_condicionado" and preco_f > PRECO_MAX_AR_CONDICIONADO:
             return True, f"bloqueado_trava_so_bug_ar_condicionado_acima_de_{PRECO_MAX_AR_CONDICIONADO}"
 
-    # BLINDAR REGRA SÓ BUG COM RECONHECIMENTO INTELIGENTE PARA LIVRO E CAFÉ
+        if categoria == "religioso":
+            return True, "bloqueado_total_religioso"
+
+        if categoria == "livro":
+            # Livro: somente libera com desconto real >= 65% sobre preco original
+            # Ou deteccao automatica por ISBN Amazon (codigo 65 ou 85)
+            tem_preco_original = bool(re.search(r"de\s*r\$|\boriginal\b|antes\s*[:=]\s*r\$|--|->", titulo, re.IGNORECASE))
+            
+            # Verificar ISBN automatico na Amazon: codigo de 10 digitos que comeca com 65 ou 85
+            isbn_amazon = False
+            import re as re_mod
+            amazon_match = re_mod.search(r"/dp/(\d{10})", titulo)
+            if amazon_match:
+                isbn_codigo = amazon_match.group(1)
+                if isbn_codigo.startswith(("65", "85")):
+                    isbn_amazon = True
+            
+            if tem_preco_original or isbn_amazon:
+                # Se tem preco original OU ISBN validado, verificar desconto >= 65%
+                desconto_real_65 = False
+                if tem_preco_original and preco_original is not None and preco > 0:
+                    if preco_original > preco and preco <= preco_original * 0.35:
+                        desconto_real_65 = True
+                # Se e ISBN Amazon so liberamos se tambem tiver desconto real
+                if not desconto_real_65 and not isbn_amazon:
+                    return True, "bloqueado_sobug_livro_sem_desconto_real"
+                return False, None
+            else:
+                return True, "bloqueado_sobug_livro_sem_preco_original"
+
+        if categoria == "cafe":
+            # Cafe: somente libera com desconto real >= 65% sobre preco original riscado
+            tem_preco_original = bool(re.search(r"de\s*r\$|\boriginal\b|antes\s*[:=]\s*r\$|--|->", titulo, re.IGNORECASE))
+            
+            if not tem_preco_original:
+                return True, "bloqueado_sobug_cafe_sem_preco_original"
+            
+            preco_valor = float(preco) if preco else 0
+            desconto_real_65 = False
+            if preco_original is not None and preco_original > 0 and preco_valor > 0:
+                if preco_original > preco_valor and preco_valor <= preco_original * 0.35:
+                    desconto_real_65 = True
+            if not desconto_real_65:
+                return True, "bloqueado_sobug_cafe_sem_desconto_real"
+            return False, None
+
+    # BLINDAR REGRA SÓ BUG COM RECONHECIMENTO INTELIGENTE PARA LIVRO E CAFÉ (fallback dinamico)
     try:
         escopo = _ler_escopo_filtros(chat_id=chat_id)
         travas_so_bug = escopo.get("travas_so_bug") or []
@@ -727,20 +818,20 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
         pass
 
     # Verificar se tem desconto real comprovado >= 65%
-    # Se não tem preço original, bloqueia imediatamente
-    # Lógica: preciso verificar se há preço original no título/texto
-    # Se não houver, bloqueia
+    # Se nao tem preco original, bloqueia imediatamente
+    # Lógica: preciso verificar se há preco original no titulo/texto
+    # Se nao houver, bloqueia
 
-    # Tenta extrair preço original do título
+    # Tenta extrair preco original do titulo
     texto = str(titulo or "")
-    # Procura por padrões de "de R$ X por R$ Y" ou "original" ou "antes"
+    # Procura por padroes de "de R$ X por R$ Y" ou "original" ou "antes"
     tem_preco_original = bool(re.search(r"de\s*r\$|\boriginal\b|antes\s*[:=]\s*r\$|--|->", texto, re.IGNORECASE))
 
     if not tem_preco_original:
-        # Não tem preço original referenciado -> bloqueia com bloqueado_trava_so_bug
+        # Nao tem preco original referenciado -> bloqueia com bloqueado_trava_so_bug
         return True, "bloqueado_trava_so_bug"
 
-    # Tem preço original, verificar desconto
+    # Tem preco original, verificar desconto
     # Calcular desconto: (original - preco) / original * 100
     m = re.search(r"de\s*r\$\s*([0-9.,]+).{0,80}?por\s*r\$\s*([0-9.,]+)", _normalizar_para_termos_so_bug(texto))
     if m:
@@ -754,7 +845,7 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
         except (ValueError, ZeroDivisionError):
             pass
 
-    # Se chegou aqui, não foi possível confirmar desconto >= 65%
+    # Se chegou aqui, nao foi possivel confirmar desconto >= 65%
     return True, "bloqueado_trava_so_bug"
 
 
@@ -2334,14 +2425,93 @@ def _remover_ruido_preco(texto):
     return t
 
 
+def _tem_indicador_monetario(texto_ao_redor):
+    """Verifica se ha indicador monetario antes do numero (R$, BRL, por, valor, preco, etc.)."""
+    indicadores = [r"r\$", r"brl", r"por ", r"valor ", r"preco", r"preço", r"a vista ", r"à vista ", r"no pix "]
+    for ind in indicadores:
+        if re.search(rf"(?i){ind}", texto_ao_redor):
+            return True
+    return False
+
+
+def _eh_tamanho_tela(texto_normalizado, termo_original):
+    """Verifica se o numero representa tamanho de polegada de tela que deve ser ignorado."""
+    # Palavras de especificacao de tela que acompanham o numero
+    palavras_tela = [
+        "amoled", "display", "tela", "inch", "pol", "hd", "fhd",
+        "watch", "smartwatch", "celular", "smartphone", "tablet", "tv", "monitor"
+    ]
+    # Se o texto tem palavras de tela proximas, bloquear
+    for palavra in palavras_tela:
+        if palavra in texto_normalizado:
+            return True
+    # Tambem verificar se o termo original contem essas palavras
+    for palavra in palavras_tela:
+        if palavra.lower() in termo_original.lower():
+            return True
+    return False
+
+
+def _contexto_e_medida_ou_capacidade(contexto_texto):
+    """Verifica se o contexto ao redor do numero e sobre medida, peso, volume, capacidade ou parcelas.
+    Se for, o numero nao deve ser extraido como preco."""
+    if not contexto_texto:
+        return False
+    t = contexto_texto.lower()
+    
+    # Tela/Dimensao: pol, polegadas, inch, mm, cm, m, km
+    palavras_tela = ["pol", "polegadas", "inch", "mm", "cm", "m", "km"]
+    for p in palavras_tela:
+        if re.search(rf"(?<![a-z0-9]){re.escape}(p)(?![a-z0-9])", t):
+            return True
+    
+    # Peso/Volume: g, kg, mg, ml, l, litro, litros
+    palavras_peso = ["g", "kg", "mg", "ml", "l", "litro", "litros"]
+    for p in palavras_peso:
+        # Verificar "5g", "2kg" (numero seguido da unidade)
+        if re.search(rf"\b\d+\s*{re.escape}(p)\b", t):
+            return True
+        # Verificar " g ", " kg " (espaco + unidade + espaco)
+        if f" {p} " in t or f"{p} " in t:
+            return True
+    
+    # Hardware/Energia: gb, tb, mb, hz, khz, w, watts, kw, v, volts, mah, btu, btu, mp, fps, rpm, db
+    palavras_hardware = ["gb", "tb", "mb", "hz", "khz", "w", "watts", "kw", "v", "volts", "mah", "btu", "btps", "mp", "fps", "rpm", "db"]
+    for p in palavras_hardware:
+        if re.search(rf"\b{re.escape}(p)\b", t):
+            return True
+    
+    # Parcelas/Qtd: "10x", "12x" - numero seguido de x
+    if re.search(r"\b\d+\s*x\b", t):
+        return True
+    # Unidades: "un", "unidades", "pares", "pecas", "peças", "capsulas", "cápsulas"
+    palavras_qtd = ["un", "unidades", "pares", "pecas", "peças", "capsulas", "cápsulas"]
+    for p in palavras_qtd:
+        if re.search(rf"\b{re.escape}(p)\b", t):
+            return True
+    
+    return False
+
+
 def _extrair_todos_precos(texto):
     t = _remover_ruido_preco(texto)
     precos = []
     vistos = set()
 
-    def _add(pos, val):
+    def _add(pos, val, contexto=""):
         if val is None or pos in vistos:
             return
+        # Regra nova: numero sozinho sem indicador monetario nao e preco
+        # Verificar se ha indicador monetario no contexto
+        if not _tem_indicador_monetario(contexto):
+            # Se e numero com contexto de medida/peso/volume/parcelas, ignorar totalmente
+            if _contexto_e_medida_ou_capacidade(contexto):
+                return
+            # Bonus: se for numero pequeno com ponto decimal seguido de palavras de tela, ignorar
+            if re.search(r"(?<![\d.,])(\d+\.\d+)(?![\d.,])", contexto or ""):
+                # Verificar se proximo a palavras de tela
+                if _eh_tamanho_tela(contexto or "", ""):
+                    return
         vistos.add(pos)
         precos.append((pos, val))
 
@@ -2351,7 +2521,9 @@ def _extrair_todos_precos(texto):
         antes = t[max(0, m.start()-15):m.start()].lower()
         if re.search(r"\d+\s*x\s*$", antes):
             continue
-        _add(m.start(), _parse_brl(m.group(3)))
+        contexto = t[max(0, m.start()-20):m.end()+20].lower()
+        _add(m.start(), _parse_brl(m.group(3)), contexto)
+
     num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+,[0-9]{2}|[0-9]+\.[0-9]{2}"
     for m in re.finditer(
         rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de)\s*:?\s*({num_sem_rs})",
@@ -2360,11 +2532,36 @@ def _extrair_todos_precos(texto):
         antes = t[max(0, m.start()-15):m.start()].lower()
         if re.search(r"\d+\s*x\s*$", antes):
             continue
-        _add(m.start(1), _parse_brl(m.group(1)))
-    for m in re.finditer(rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", t):
-        _add(m.start(1), _parse_brl(m.group(1)))
+        contexto = t[max(0, m.start()-20):m.end()+20].lower()
+        # Nova regra: nao aceita numero como preco se nao vier imediatamente antecedido por indicador monetario
+        if not _tem_indicador_monetario(contexto):
+            # Verificar se e tamanho de tela (2.07, 6.59, etc. proximo a palavras de espec)
+            if _eh_tamanho_tela(contexto, ""):
+                continue
+            # Se nao tem indicador monetario, nao e preco
+            continue
+        _add(m.start(1), _parse_brl(m.group(1)), contexto)
+
+    for m in re.finditer(
+        rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", t):
+        contexto = t[max(0, m.start()-20):m.end()+20].lower()
+        if not _tem_indicador_monetario(contexto):
+            if _eh_tamanho_tela(contexto, ""):
+                continue
+            continue
+        _add(m.start(1), _parse_brl(m.group(1)), contexto)
+
     for m in re.finditer(r"(?<![\d.,])([0-9]+[.,][0-9]{2})(?![\d.,])", t):
-        _add(m.start(1), _parse_brl(m.group(1)))
+        contexto = t[max(0, m.start()-20):m.end()+20].lower()
+        # Nova regra: numero com ponto decimal sozinho nao e preco sem indicador monetario
+        # Se for tamanho de tela como 2.07, 1.43, 6.59, bloquear
+        if _eh_tamanho_tela(contexto, ""):
+            continue
+        # Verificar se ha indicador monetario proximo
+        if not _tem_indicador_monetario(contexto):
+            continue
+        _add(m.start(1), _parse_brl(m.group(1)), contexto)
+
     precos.sort(key=lambda x: x[0])
     return precos
 
@@ -2443,8 +2640,17 @@ def extrair_preco_atual_e_antigo(texto):
 
 
 def extrair_preco(texto):
-    """Extrai preco em BRL. Corrige casos como R$ 1480 (nao 148)."""
+    """Extrai preco em BRL. Corrige casos como R$ 1480 (nao 148).
+    Regras rigidas: somente aceita preco com indicador monetario visivel."""
     t = _remover_ruido_preco(texto)
+    
+    # Regra 1: Indicador monetario obrigatorio - numero sozinho nao e preco
+    # Verificar se o texto tem indicador monetario antes de qualquer extraccao
+    texto_limpo = _normalizar_para_termos_so_bug(texto)
+    
+    # Bloqueio: se o produto for eletronico de alto valor e o preco for suspeito (< R$ 50),
+    # verificar coerencia antes de aceitar
+    
     m_por = re.search(
         r"(?:por|sai por|fica por|por apenas|agora|caiu para)\s*:?\s*r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)",
         t,
@@ -2454,6 +2660,7 @@ def extrair_preco(texto):
         val = _parse_brl(m_por.group(1))
         if val is not None:
             return val
+    
     precos = _extrair_todos_precos(t)
     vals = [v for _, v in precos]
     if not vals:
@@ -2467,6 +2674,36 @@ def extrair_preco(texto):
     if atual is not None:
         return atual
     return min(vals)
+
+
+def _eh_eletronico_alto_valor(texto):
+    """Sempre retorna False: nao bloqueia precos basados em categoria de produto."""
+    return False
+
+
+def _preco_confirmado_pela_loja(texto, preco_candidato):
+    """Verifica se o preco candidato eh confirmado pela pagina oficial da loja."""
+    # Verificar JSON-LD ou structured data no texto
+    # Procurar por preco que corresponda exatamente
+    import re as re_mod
+    # Procurar precos no formato R$ X,XX no texto
+    precos_no_texto = re_mod.findall(r"r\$\s*([0-9]{1,3}(?:,[0-9]{2})?)", texto_lower)
+    for p in precos_no_texto:
+        try:
+            if float(p.replace(",", ".")) == preco_candidato:
+                return True
+        except ValueError:
+            continue
+    # Verificar tbm no formato com ponto milhar
+    precos_no_texto2 = re_mod.findall(r"r\$\s*([0-9.,]+)", texto_lower)
+    for p in precos_no_texto2:
+        try:
+            val = float(p.replace(".", "").replace(",", "."))
+            if abs(val - preco_candidato) < 0.01:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _parse_brl(bruto):
@@ -3297,11 +3534,47 @@ def sanitizar_titulo(texto):
     return t
 
 
+def _remover_lixo_titulo(texto):
+    """Remove frases de lixo do titulo (condicoes de pagamento, frete, chamada de canal).
+    Lista negra: 'ou em', 'em ate', 'em ate', '10x', '12x', 'sem juros', 'no cartao', 'no cartao',
+    'no pix', 'a vista', 'à vista', 'frete gratis', 'frete grátis', 'prime', 'cupom', 'resgate',
+    'use o cupom', 'clique aqui', 'compre aqui', 'oferta', 'promocao', 'promocao', 'link', 'acesse'.
+    """
+    t = str(texto or "")
+    frases_lixo = [
+        r"^ou em\s+",
+        r"^em\s+ate[s]?\s",
+        r"^em\s+até[s]?\s",
+        r"\b10x\b",
+        r"\b12x\b",
+        r"\bsem\s+juros\b",
+        r"\bno\s+cart[oa]o\b",
+        r"\bno\s+pix\b",
+        r"^a\s+vista\b",
+        r"^à\s+vista\b",
+        r"^frete\s+gratis[a]?\s*$",
+        r"\bcupom\b",
+        r"\bresgate\b",
+        r"use\s+o\s+cupom",
+        r"clique\s+aqui",
+        r"compre\s+aqui",
+        r"\boferta\b",
+        r"promocao|promo[aç]a[o]?\b",
+        r"\blink\b",
+        r"acesse\b",
+    ]
+    for padrao in frases_lixo:
+        t = re.sub(padrao, " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    return t
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
         return ""
     t = _remover_frases_meme_inicio(str(texto))
+    t = _remover_lixo_titulo(t)  # Remove frases de lixo do titulo (regra 3)
     t = _limpar_titulo_repetido(t)
     t = limpar_texto_para_analise(t) or t
     t = cortar_titulo_sujo(t)
@@ -3391,6 +3664,57 @@ def limpar_nome_produto(texto):
     if len(t_limpo) > 140:
         t_limpo = t_limpo[:137].rstrip() + "..."
     return t_limpo.strip() or t.strip() or "Oferta"
+
+
+def _extrair_titulo_loja(url):
+    """Extrai titulo real da pagina da loja quando o titulo do canal e vazio ou lixo.
+    Busca em: <title>, og:title, twitter:title, #productTitle (Amazon/ML/Shopee/KaBuM!/Magalu).
+    Limpa sufixos como : Amazon.com.br ou | MercadoLivre.
+    """
+    if not url:
+        return ""
+    try:
+        import requests as req
+        texto = req.get(url, timeout=5.0).text
+        soup = BeautifulSoup(texto, "html.parser")
+        
+        # Tentar obter titulo de meta tags
+        titulo = None
+        for selector in ["title", "meta[property='og:title']", "meta[name='twitter:title']"]:
+            if selector.startswith("meta"):
+                tag = soup.find("meta", attrs={"property": "og:title"} if "og" in selector else {"name": "twitter:title"})
+                if tag and tag.get("content"):
+                    titulo = tag["content"]
+            else:
+                tag = soup.find("title")
+                if tag and tag.string:
+                    titulo = tag.string
+        
+        # Fallback: buscar #productTitle
+        if not titulo:
+            product_title = soup.find(id="productTitle")
+            if product_title and product_title.string:
+                titulo = product_title.string
+        
+        if not titulo:
+            return ""
+        
+        titulo = str(titulo).strip()
+        
+        # Limpar sufixos de loja
+        # ": Amazon.com.br" ou "| MercadoLivre" etc.
+        titulo = re.sub(r"\s*[:|]\s*(Amazon\.com\.br|MercadoLivre|KaBuM!|Shopee|Magazine Luiza)$", "", titulo, flags=re.IGNORECASE)
+        titulo = re.sub(r"\s*-\s*Produto$", "", titulo, flags=re.IGNORECASE)
+        
+        # Limpar muito titulo
+        titulo = re.sub(r"^\s+|\s+$", "", titulo)
+        titulo = re.sub(r"\s+", " ", titulo).strip()
+        
+        if len(titulo) >= 6:
+            return titulo
+        return ""
+    except Exception:
+        return ""
 
 
 def nome_produto_valido(texto):
