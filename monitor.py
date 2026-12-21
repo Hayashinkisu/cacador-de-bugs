@@ -124,6 +124,8 @@ TERMOS_AR_CONDICIONADO = (
 TERMOS_BRINQUEDO = (
     "brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels",
     "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia",
+    "mini moto", "moto eletrica infantil", "triciclo infantil",
+    "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro",
 )
 TERMOS_PROCESSADOR = (
     "processador", "cpu", "ryzen", "intel core", "core i3", "core i5",
@@ -901,7 +903,11 @@ def converter_preco_br(valor):
     if "," in texto:
         texto = texto.replace(".", "").replace(",", ".")
     else:
-        texto = texto.replace(".", "")
+        partes = texto.split(".")
+        if len(partes) == 2 and len(partes[1]) in (1, 2):
+            pass
+        else:
+            texto = texto.replace(".", "")
     try:
         return float(texto)
     except ValueError:
@@ -1146,6 +1152,10 @@ def linha_ignorada_nome(linha):
         return True
     if re.search(r"\br\$\s*\d", normal):
         return True
+    if re.search(r"(?i)\b(?:por|apenas|a\s*vista|à\s*vista|sai\s+por|fica\s+por)\s*:?\s*\d", normal):
+        return True
+    if re.search(r"(?i)\b\d+[,.]\d{2}\s*(?:a|à)\s*vista\b", normal):
+        return True
     if re.search(r"\d+\s*%", normal):
         return True
     if re.search(
@@ -1194,10 +1204,23 @@ def precos_texto(texto):
         r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{1,2})?|[0-9]+(?:,[0-9]{1,2})?)",
         normal,
     )
+    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{1,2}|[0-9]+\.[0-9]{2}"
+    for m in re.finditer(
+        rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de)\s*:?\s*({num_sem_rs})",
+        normal,
+    ):
+        antes = normal[max(0, m.start()-15):m.start()]
+        if re.search(r"\d+\s*x\s*$", antes):
+            continue
+        achados.append(m.group(1))
+    achados.extend(re.findall(rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", normal))
+    achados.extend(re.findall(r"(?<![\d.,])([0-9]+[.,][0-9]{2})(?![\d.,])", normal))
     valores = []
+    vistos = set()
     for achado in achados:
         valor = converter_preco_br(achado)
-        if valor is not None:
+        if valor is not None and valor not in vistos:
+            vistos.add(valor)
             valores.append(valor)
     return valores
 
@@ -1205,7 +1228,7 @@ def precos_texto(texto):
 def preco_e_original(texto):
     normal = normalizar(texto)
     encontrado = re.search(
-        r"de\s*r\$\s*([0-9.,]+).{0,80}?por\s*r\$\s*([0-9.,]+)",
+        r"de\s*:?\s*r?\$?\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*r?\$?\s*([0-9.,]+)",
         normal,
         re.DOTALL,
     )
@@ -1217,7 +1240,7 @@ def preco_e_original(texto):
 
     valores = precos_texto(texto)
     if valores:
-        return valores[0], None
+        return min(valores), None
     return None, None
 
 
@@ -3317,7 +3340,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
-    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure"),
+    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro"),
     "comida limpeza": ("comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante", "papel higienico", "produto de limpeza", "limpeza"),
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
@@ -3367,6 +3390,13 @@ def _kabum_passa_travas(item):
     if not preco_dentro_limite(titulo, preco):
         return False, "limite_categoria"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
+    if _kabum_termo_combina("brinquedo", texto_norm):
+        original_brinq = para_numero(item.get("original_price"))
+        desconto_brinq = para_numero(item.get("discount"))
+        if desconto_brinq is None and original_brinq is not None and original_brinq > preco > 0:
+            desconto_brinq = (original_brinq - preco) / original_brinq * 100.0
+        if desconto_brinq is None or desconto_brinq < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return False, "bloqueado_trava_so_bug"
     filtros = _kabum_listas_filtros_dinamicos()
     for termo in filtros.get("total") or []:
         if _kabum_termo_combina(termo, texto_norm):

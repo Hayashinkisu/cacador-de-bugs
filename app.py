@@ -469,8 +469,10 @@ SINONIMOS_AR_CONDICIONADO_SO_BUG = {
 }
 
 SINONIMOS_BRINQUEDO_SO_BUG = {
-    "brinquedo", "boneco", "boneca", "lego", "hot wheels", "nerf",
-    "funko", "hasbro", "mattel", "barbie", "pelucia",
+    "brinquedo", "brinquedos", "mini moto", "moto eletrica infantil",
+    "triciclo infantil", "carrinho eletrico", "boneco", "boneca", "lego",
+    "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia",
+    "playmobil", "pista infantil", "jogo de tabuleiro",
 }
 
 SINONIMOS_PROCESSADOR_SO_BUG = {
@@ -625,6 +627,8 @@ _SINONIMOS_TRAVAS_SISTEMA = {
     "brinquedo": (
         "brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf",
         "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "playmobil",
+        "mini moto", "moto eletrica infantil", "triciclo infantil", "carrinho eletrico",
+        "pista infantil", "jogo de tabuleiro",
     ),
     "comida limpeza": (
         "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
@@ -1208,6 +1212,7 @@ FILTROS_DINAMICOS_PATH = BASE_DIR / "filtros_dinamicos.json"
 FILTROS_LOCK = threading.RLock()
 _BACKUP_AUTOMATICO_ATIVO = threading.Event()
 _BACKUP_MSG_ID = None
+_BACKUP_MSG_CHAT_ID = None
 
 
 def _filtros_escopo_vazios():
@@ -2079,25 +2084,52 @@ def _remover_ruido_preco(texto):
 def _extrair_todos_precos(texto):
     t = _remover_ruido_preco(texto)
     precos = []
+    vistos = set()
+
+    def _add(pos, val):
+        if val is None or pos in vistos:
+            return
+        vistos.add(pos)
+        precos.append((pos, val))
+
     for m in re.finditer(r"(?:(\d{1,2})\s*x\s*(?:de)?\s*)?(r\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?))", t, re.IGNORECASE):
         if m.group(1):
             continue
         antes = t[max(0, m.start()-15):m.start()].lower()
         if re.search(r"\d+\s*x\s*$", antes):
             continue
-        val = _parse_brl(m.group(3))
-        if val is not None:
-            precos.append((m.start(), val))
+        _add(m.start(), _parse_brl(m.group(3)))
+    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+,[0-9]{2}|[0-9]+\.[0-9]{2}"
+    for m in re.finditer(
+        rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de)\s*:?\s*({num_sem_rs})",
+        t,
+    ):
+        antes = t[max(0, m.start()-15):m.start()].lower()
+        if re.search(r"\d+\s*x\s*$", antes):
+            continue
+        _add(m.start(1), _parse_brl(m.group(1)))
+    for m in re.finditer(rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", t):
+        _add(m.start(1), _parse_brl(m.group(1)))
+    for m in re.finditer(r"(?<![\d.,])([0-9]+[.,][0-9]{2})(?![\d.,])", t):
+        _add(m.start(1), _parse_brl(m.group(1)))
+    precos.sort(key=lambda x: x[0])
     return precos
 
 
 def extrair_preco_atual_e_antigo(texto):
     """Retorna (atual, antigo) apenas quando houver comparacao explicita de preco."""
     t = _remover_ruido_preco(texto)
-    tem_comparacao = bool(re.search(r"(?i)(\bde\s*:?\s*r\$|\bera\s*:?\s*r\$|\bantes\b|\bagora\b|\bpor\s+(?:apenas\s+)?r?\$|->|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)", t))
+    tem_comparacao = bool(re.search(
+        r"(?i)(\bde\s*:?\s*r?\$|\bera\s*:?\s*r?\$|\bantes\b|\bagora\b|"
+        r"\bpor\s+(?:apenas\s+)?r?\$|\bpor\s+(?:apenas\s+)?\d|"
+        r"\b(?:a|à)\s*vista\s*\d|\b\d+[,.]\d{2}\s*(?:a|à)\s*vista|"
+        r"->|→|\b\d{1,2}%\s*off\b|\b\d{1,2}%\s*de\s*desconto\b)",
+        t,
+    ))
     if not tem_comparacao:
         return (None, None)
 
+    num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+,[0-9]{2}|[0-9]+\.[0-9]{2}|[0-9]+"
     m = re.search(r"(?i)\bde\s*:?\s*r\$\s*([0-9\.,]+)\s*(?:por(?:\s+apenas)?|sai por|fica por|agora|caiu para|->|→)\s*:?\s*r\$\s*([0-9\.,]+)", t)
     if m:
         antigo = _parse_brl(m.group(1))
@@ -2122,6 +2154,34 @@ def extrair_preco_atual_e_antigo(texto):
     m4 = re.search(r"(?i)(?:por(?:\s+apenas)?|agora|sai por|fica por)\s*:?\s*r\$\s*([0-9\.,]+)", t)
     if m4:
         atual = _parse_brl(m4.group(1))
+        precos = _extrair_todos_precos(t)
+        maiores = [v for _, v in precos if atual is not None and v > atual * 1.5]
+        if atual is not None and maiores:
+            return atual, max(maiores)
+    m5 = re.search(
+        rf"(?i)\bde\s*:?\s*({num})\s*(?:por|sai por|fica por|agora|caiu para|->|→)\s*:?\s*({num})",
+        t,
+    )
+    if m5:
+        antigo = _parse_brl(m5.group(1))
+        atual = _parse_brl(m5.group(2))
+        if antigo is not None and atual is not None and antigo > atual:
+            return atual, antigo
+    m6 = re.search(
+        rf"(?i)\b(?:era|antes)\s*:?\s*({num}).{{0,40}}?(?:agora|por|hoje)\s*:?\s*({num})",
+        t,
+    )
+    if m6:
+        antigo = _parse_brl(m6.group(1))
+        atual = _parse_brl(m6.group(2))
+        if antigo is not None and atual is not None and antigo > atual:
+            return atual, antigo
+    m7 = re.search(
+        rf"(?i)(?:por|apenas|a\s*vista|à\s*vista|agora|sai por|fica por)\s*:?\s*({num})",
+        t,
+    )
+    if m7:
+        atual = _parse_brl(m7.group(1))
         precos = _extrair_todos_precos(t)
         maiores = [v for _, v in precos if atual is not None and v > atual * 1.5]
         if atual is not None and maiores:
@@ -2939,11 +2999,42 @@ def _limpar_titulo_repetido(texto):
     return t
 
 
+def _remover_frases_meme_inicio(texto):
+    t = str(texto or "").strip()
+    if not t:
+        return t
+    marcadores = {
+        "tenho", "nem", "pra", "colocar", "olha", "gente", "corre", "queria",
+        "acho", "mano", "nossa", "meu", "minha", "isso", "voce", "vou",
+        "barato", "louco", "insano", "aproveita", "acabou",
+    }
+    for _ in range(4):
+        palavras = t.split()
+        if not palavras:
+            break
+        run = []
+        for w in palavras:
+            letras = [c for c in w if c.isalpha()]
+            if not letras or w.upper() == w:
+                run.append(w)
+            else:
+                break
+        if len(run) < 3:
+            break
+        norm = normalizar(" ".join(run))
+        if any(re.search(r"(?<![a-z0-9])" + re.escape(m) + r"(?![a-z0-9])", norm) for m in marcadores):
+            t = " ".join(palavras[len(run):]).strip()
+            continue
+        break
+    return t
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
         return ""
-    t = _limpar_titulo_repetido(str(texto))
+    t = _remover_frases_meme_inicio(str(texto))
+    t = _limpar_titulo_repetido(t)
     t = limpar_texto_para_analise(t) or t
     t = cortar_titulo_sujo(t)
     # remove urls e mencoes residuais
@@ -2969,8 +3060,12 @@ def limpar_nome_produto(texto):
         r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
         r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
         r"\b\d{1,2}\s*x\s*de\s*r\$\s*[0-9.,]+(?:\s*sem\s+juros)?",
+        r"\bde\s*:?\s*(?:r\$\s*)?[0-9][0-9.,]*\s*(?:por|sai\s+por|fica\s+por|agora|caiu\s+para)\s*:?\s*(?:r\$\s*)?[0-9][0-9.,]*",
         r"\b(?:de|era|antes)\s*:?\s*r\$\s*[0-9.,]+",
         r"\b(?:por|sai\s+por|fica\s+por|a\s+partir\s+de|agora|caiu\s+para)\s*:?\s*r\$\s*[0-9.,]+",
+        r"\b(?:por|apenas|a\s*vista|à\s*vista|sai\s+por|fica\s+por)\s*:?\s*(?:r\$\s*)?[0-9][0-9.,]*",
+        r"\b[0-9][0-9.,]*\s*(?:à|a)\s*vista\b",
+        r"\b(?:à|a)\s*vista\b",
         r"\br\$\s*[0-9.,]+",
         r"\bcupom\b\s*:?.*$",
         r"\buse\s+o\s+cupom\b.*$",
@@ -6061,6 +6156,20 @@ async def motor_telegram():
                     if not texto:
                         texto = str(getattr(msg, "caption", "") or "").strip()
                     if not texto:
+                        try:
+                            action = getattr(msg, "action", None)
+                            if action is not None and type(action).__name__ in (
+                                "MessageActionPinMessage", "MessageActionUnpinMessage",
+                            ):
+                                chat_svc = await event.get_chat()
+                                cid_svc = getattr(chat_svc, "id", None)
+                                if cid_svc is not None and chat_id_esta_em_destinos(
+                                    cid_svc, ids_chats_destino_telegram()
+                                ):
+                                    await client.delete_messages(chat_svc, [msg.id])
+                                    log.info("[CANAL] mensagem de servico de fixacao removida do grupo.")
+                        except Exception as e_svc:
+                            log.debug("Falha removendo mensagem de servico de fixacao: %s", e_svc)
                         return
                     if _eh_mensagem_propria_bot(texto):
                         return
@@ -6215,6 +6324,9 @@ HOSTS_ENCURTADORES_LOJA = {
 }
 _RESOLUCAO_LINK_CACHE = {}
 _RESOLUCAO_LINK_CACHE_LOCK = threading.Lock()
+_ML_VALIDACAO_CACHE = {}
+_ML_VALIDACAO_CACHE_LOCK = threading.Lock()
+_ML_VALIDACAO_TTL_SEGUNDOS = 3600
 _RESOLUCAO_LINK_TTL = 600.0
 _RESOLUCAO_LINK_ERRO_TTL = 60.0
 _TITULO_LINK_CACHE = {}
@@ -6425,6 +6537,83 @@ def _eh_link_produto_direto(url):
         return bool(path.strip("/"))
     except Exception:
         return False
+
+
+def _eh_url_mercadolivre(url):
+    host = _host_url(url)
+    return bool(
+        host
+        and (
+            host == "mercadolivre.com.br"
+            or host.endswith(".mercadolivre.com.br")
+            or host == "mercadolivre.com"
+            or host.endswith(".mercadolivre.com")
+            or host == "mercadolibre.com"
+            or host.endswith(".mercadolibre.com")
+        )
+    )
+
+
+def _mercadolivre_link_quebrado(url, timeout=3):
+    """Checa ML via API/GET leve; true apenas quando a pagina nao existe."""
+    if not _eh_url_mercadolivre(url):
+        return False
+    chave = url_limpa_dedup(url) or str(url)
+    agora = time.time()
+    with _ML_VALIDACAO_CACHE_LOCK:
+        item = _ML_VALIDACAO_CACHE.get(chave)
+    if item and agora - float(item[0] or 0) <= _ML_VALIDACAO_TTL_SEGUNDOS:
+        return bool(item[1])
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    }
+    m = re.search(r"MLB-?(\d{6,})", str(url), flags=re.IGNORECASE)
+    mlb = "MLB" + m.group(1) if m else ""
+    resultado = None
+    if mlb:
+        api_404 = 0
+        for api in (
+            f"https://api.mercadolibre.com/items/{mlb}",
+            f"https://api.mercadolibre.com/products/{mlb}",
+        ):
+            try:
+                r = requests.get(api, timeout=timeout, headers=headers)
+            except Exception:
+                continue
+            if getattr(r, "status_code", 0) == 200:
+                resultado = False
+                break
+            if getattr(r, "status_code", 0) == 404:
+                api_404 += 1
+        if resultado is None and api_404 >= 2:
+            resultado = True
+    if resultado is None:
+        try:
+            r = requests.get(str(url), timeout=timeout, allow_redirects=True, headers=headers)
+        except Exception:
+            return False
+        status = getattr(r, "status_code", 0)
+        texto = normalizar(getattr(r, "text", "") or "").lower()
+        if status == 404:
+            resultado = True
+        elif status == 200 and (
+            "parece que esta pagina nao existe" in texto
+            or "pagina nao encontrada" in texto
+            or "página não encontrada" in str(getattr(r, "text", "") or "").lower()
+        ):
+            resultado = True
+        elif status in (200, 301, 302):
+            resultado = False
+    if resultado is None:
+        return False
+    with _ML_VALIDACAO_CACHE_LOCK:
+        if len(_ML_VALIDACAO_CACHE) > 2000:
+            for k in sorted(_ML_VALIDACAO_CACHE, key=lambda x: _ML_VALIDACAO_CACHE[x][0])[:400]:
+                _ML_VALIDACAO_CACHE.pop(k, None)
+        _ML_VALIDACAO_CACHE[chave] = (agora, bool(resultado))
+    return bool(resultado)
 
 
 def _urls_do_next_data(html_texto):
@@ -6993,6 +7182,9 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
 
         limpo = normalizar_link_produto(bruto) or bruto
         if _eh_link_produto_direto(limpo):
+            if _eh_url_mercadolivre(limpo) and _mercadolivre_link_quebrado(limpo):
+                _registrar_link_bloqueado(origem, limpo, "mercadolivre_pagina_inexistente")
+                return ""
             return limpo
 
         if _eh_url_gatry(limpo):
@@ -7077,9 +7269,19 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
                 or _eh_link_social_intermediario(limpo) or _eh_link_social_intermediario(final)
             )
             if ml_contexto:
+                if final and _eh_link_produto_direto(final) and _eh_url_mercadolivre(final):
+                    final_norm = normalizar_link_produto(final)
+                    if final_norm and not _mercadolivre_link_quebrado(final_norm):
+                        return final_norm
+                    _registrar_link_bloqueado(origem, final_norm or final, "mercadolivre_pagina_inexistente")
+                    return ""
                 ml_id = _extrair_ml_id_de_texto(html_texto) or _extrair_ml_id_de_texto(final)
                 if ml_id:
-                    return f"https://www.mercadolivre.com.br/p/{ml_id}"
+                    candidato_ml = f"https://www.mercadolivre.com.br/p/{ml_id}"
+                    if _mercadolivre_link_quebrado(candidato_ml):
+                        _registrar_link_bloqueado(origem, candidato_ml, "mercadolivre_pagina_inexistente")
+                        return ""
+                    return candidato_ml
 
             if final and final != limpo and _eh_link_produto_direto(final):
                 return normalizar_link_produto(final)
@@ -7176,6 +7378,9 @@ def _limpar_link_para_envio(url, origem=""):
     if direto:
         direto = normalizar_link_produto(direto)
         if direto and _eh_link_produto_direto(direto):
+            if _eh_url_mercadolivre(direto) and _mercadolivre_link_quebrado(direto):
+                _registrar_link_bloqueado(origem, direto, "mercadolivre_pagina_inexistente")
+                return ""
             return direto
     host_orig = _host_url(u)
     if _eh_host_encurtador_loja(host_orig):
@@ -10232,7 +10437,17 @@ def _bot_enviar_mensagem(chat_id, texto, reply_markup=None, reply_to_message_id=
     return _bot_api("sendMessage", payload, timeout=15)
 
 
+def _admin_chat_id():
+    return (
+        os.getenv("ADMIN_CHAT_ID", "").strip()
+        or os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+    )
+
+
 def _backup_chat_id():
+    admin = _admin_chat_id()
+    if admin:
+        return admin
     return (
         os.getenv("TELEGRAM_BACKUP_CHAT_ID", "").strip()
         or os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -10241,9 +10456,11 @@ def _backup_chat_id():
 
 
 def _backup_filtros_fixado():
-    global _BACKUP_MSG_ID
+    global _BACKUP_MSG_ID, _BACKUP_MSG_CHAT_ID
     token = _token_bot_telegram()
     chat_id = _backup_chat_id()
+    admin_chat = _admin_chat_id()
+    pode_criar = bool(admin_chat)
     if not token or not chat_id:
         return False
     with _BACKUP_LOCK:
@@ -10253,13 +10470,27 @@ def _backup_filtros_fixado():
         if len(texto) > 4096:
             log.warning("Backup de filtros excede 4096 caracteres (%d); envio ignorado.", len(texto))
             return False
+        msg_id = _BACKUP_MSG_ID if str(_BACKUP_MSG_CHAT_ID or "") == str(chat_id) else None
+        if not msg_id:
+            try:
+                info = _bot_api("getChat", {"chat_id": str(chat_id)}, timeout=10)
+                pinned = info.get("pinned_message") if isinstance(info, dict) else None
+                if isinstance(pinned, dict):
+                    texto_pin = str(pinned.get("text") or pinned.get("caption") or "")
+                    if "BACKUP_FILTROS_DINAMICOS" in texto_pin:
+                        msg_id = int(pinned.get("message_id") or 0) or None
+                        if msg_id:
+                            _BACKUP_MSG_ID = msg_id
+                            _BACKUP_MSG_CHAT_ID = str(chat_id)
+            except Exception:
+                msg_id = None
         res = None
-        if _BACKUP_MSG_ID:
+        if msg_id:
             res = _bot_api(
                 "editMessageText",
                 {
                     "chat_id": str(chat_id),
-                    "message_id": int(_BACKUP_MSG_ID),
+                    "message_id": int(msg_id),
                     "text": texto,
                     "disable_web_page_preview": True,
                 },
@@ -10267,36 +10498,42 @@ def _backup_filtros_fixado():
             )
             if res:
                 return True
-        if not res:
-            anterior = _BACKUP_MSG_ID
-            res = _bot_api(
-                "sendMessage",
-                {
-                    "chat_id": str(chat_id),
-                    "text": texto,
-                    "disable_notification": True,
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
+        if not pode_criar:
+            log.info(
+                "Backup de filtros: sem ADMIN_CHAT_ID e sem mensagem fixada editavel em %s; nada enviado ao grupo.",
+                chat_id,
             )
-            if not isinstance(res, dict) or not res.get("message_id"):
-                return False
-            _BACKUP_MSG_ID = int(res["message_id"])
+            return False
+        anterior = msg_id
+        res = _bot_api(
+            "sendMessage",
+            {
+                "chat_id": str(chat_id),
+                "text": texto,
+                "disable_notification": True,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if not isinstance(res, dict) or not res.get("message_id"):
+            return False
+        _BACKUP_MSG_ID = int(res["message_id"])
+        _BACKUP_MSG_CHAT_ID = str(chat_id)
+        _bot_api(
+            "pinChatMessage",
+            {
+                "chat_id": str(chat_id),
+                "message_id": int(_BACKUP_MSG_ID),
+                "disable_notification": True,
+            },
+            timeout=15,
+        )
+        if anterior and int(anterior) != int(_BACKUP_MSG_ID):
             _bot_api(
-                "pinChatMessage",
-                {
-                    "chat_id": str(chat_id),
-                    "message_id": int(_BACKUP_MSG_ID),
-                    "disable_notification": True,
-                },
+                "unpinChatMessage",
+                {"chat_id": str(chat_id), "message_id": int(anterior)},
                 timeout=15,
             )
-            if anterior and int(anterior) != int(_BACKUP_MSG_ID):
-                _bot_api(
-                    "unpinChatMessage",
-                    {"chat_id": str(chat_id), "message_id": int(anterior)},
-                    timeout=15,
-                )
         return True
 
 
@@ -10485,7 +10722,7 @@ def _sincronizar_filtros_ao_iniciar():
 
 
 def _restaurar_filtros_do_backup():
-    global _BACKUP_MSG_ID
+    global _BACKUP_MSG_ID, _BACKUP_MSG_CHAT_ID
     token = _token_bot_telegram()
     chat_id = _backup_chat_id()
     if not token or not chat_id:
@@ -10519,6 +10756,7 @@ def _restaurar_filtros_do_backup():
     except Exception as e:
         log.warning("Falha ao gravar filtros restaurados: %s", e)
     _BACKUP_MSG_ID = int(pinned.get("message_id") or 0) or None
+    _BACKUP_MSG_CHAT_ID = str(chat_id)
     log.info("Filtros dinamicos mesclados (uniao) com o backup fixado no Telegram.")
     return True
 
