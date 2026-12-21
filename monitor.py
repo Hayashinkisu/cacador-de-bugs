@@ -381,6 +381,7 @@ TERMOS_PARFUM_DIRETOS = (
     "parfum", "perfume", "perfumes", "edp", "edt", "edc", "eau de parfum",
     "eau de toilette", "eau de cologne", "colonia", "deo colonia",
     "desodorante colonia", "fragrancia", "body splash",
+    "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
 )
 TERMOS_PARFUM_MARCAS = (
     "paco rabanne", "carolina herrera", "dior", "chanel", "malbec",
@@ -388,20 +389,35 @@ TERMOS_PARFUM_MARCAS = (
 )
 
 
+def _compactar_para_trava_mon(texto):
+    return re.sub(r"[^a-z0-9]", "", normalizar(texto))
+
+
 def _titulo_eh_perfume(texto):
     norm = re.sub(r"[^a-z0-9]+", " ", normalizar(texto)).strip()
     if not norm:
         return False
+    compacto = _compactar_para_trava_mon(norm)
     for termo in TERMOS_PARFUM_DIRETOS:
         tn = re.sub(r"[^a-z0-9]+", " ", normalizar(termo)).strip()
-        if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+        if not tn:
+            continue
+        if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
             return True
-    if "perfumaria" in norm or "parfumaria" in norm:
+        tn_compacto = _compactar_para_trava_mon(tn)
+        if len(tn_compacto) >= 4 and tn_compacto in compacto:
+            return True
+    if "perfumaria" in compacto or "parfumaria" in compacto:
         return True
     if re.search(r"\b\d+\s*(?:ml|mililitros?)\b", norm):
         for termo in TERMOS_PARFUM_MARCAS:
             tn = re.sub(r"[^a-z0-9]+", " ", normalizar(termo)).strip()
-            if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+            if not tn:
+                continue
+            if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+                return True
+            tn_compacto = _compactar_para_trava_mon(tn)
+            if len(tn_compacto) >= 4 and tn_compacto in compacto:
                 return True
     return False
 
@@ -1616,11 +1632,11 @@ def sanitizar_titulo(texto):
     for _ in range(3):
         t = re.sub(r"\(\s*\)", "", t)
         t = re.sub(r"\[\s*\]", "", t)
-        t = re.sub(r"(?i)\bfrete\s+gr[aǭ]tis\s*$", "", t.strip())
-        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé])\b.*$", "", t).strip()
+        t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
+        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]|ou\s+em|em\s+at[eé])\b\s*$", "", t).strip()
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
-
 
 def titulo_da_mensagem(texto, limite=140):
     for linha in str(texto or "").splitlines():
@@ -4229,11 +4245,13 @@ _SINONIMOS_TRAVAS_MONITOR = {
         "parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
     "perfume": (
         "perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
     "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
     "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
@@ -4264,6 +4282,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
 
 
 def _kabum_termo_combina(termo, texto_norm):
+    texto_compacto = re.sub(r"[^a-z0-9]", "", normalizar(texto_norm))
     for parte in [p.strip() for p in str(termo or "").split(",") if p.strip()]:
         tn = re.sub(r"[^a-z0-9]+", " ", normalizar(parte)).strip()
         if not tn:
@@ -4272,7 +4291,12 @@ def _kabum_termo_combina(termo, texto_norm):
             return True
         candidatos = [tn, *(re.sub(r"[^a-z0-9]+", " ", normalizar(s)).strip() for s in _SINONIMOS_TRAVAS_MONITOR.get(tn, ()))]
         for cand in candidatos:
-            if cand and re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
+            if not cand:
+                continue
+            if re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
+                return True
+            cand_compacto = re.sub(r"[^a-z0-9]", "", cand)
+            if len(cand_compacto) >= 4 and cand_compacto in texto_compacto:
                 return True
     return False
 
