@@ -604,9 +604,9 @@ def _normalizar_para_termos_so_bug(texto):
 
 
 def _categoria_para_so_bug(texto):
-    """"Verifica se o produto pertence a uma categoria restrita em modo So Bug.
+    """Verifica se o produto pertence a uma categoria restrita em modo So Bug.
     Retorna (categoria, nome_encontrado) ou None.
-    """"
+    """
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return None
@@ -649,7 +649,7 @@ def _categoria_para_so_bug(texto):
     return None
 
 def _titulo_eh_livro(texto):
-    """"Verifica se o titulo eh de livro, reconhecendo termos conhecidos sem a palavra 'livro'.""""""
+    """Verifica se o titulo eh de livro, reconhecendo termos conhecidos sem a palavra 'livro'."""
     t = _normalizar_para_termos(texto)
     compacto = _compactar_para_trava(t)
     termos_livro = (
@@ -670,7 +670,7 @@ def _titulo_eh_livro(texto):
     return False
 
 def _titulo_eh_cafe(texto):
-    """"Verifica se o titulo eh de cafe, reconhecendo marcas e termos de cafe.""""""
+    """Verifica se o titulo eh de cafe, reconhecendo marcas e termos de cafe."""
     t = _normalizar_para_termos(texto)
     compacto = _compactar_para_trava(t)
     termos_cafe = (
@@ -2074,22 +2074,22 @@ def _gravar_filtros_dinamicos_arquivo():
     with FILTROS_LOCK:
         dados_norm = _normalizar_filtros_dinamicos(FILTROS_DINAMICOS)
         dados = json.dumps(dados_norm, ensure_ascii=False, indent=2)
-    tmp = FILTROS_DINAMICOS_PATH.with_suffix("".json.tmp"")
-    tmp.write_text(dados, encoding=""utf-8"")
+    tmp = FILTROS_DINAMICOS_PATH.with_suffix('.json.tmp')
+    tmp.write_text(dados, encoding='utf-8')
     os.replace(tmp, FILTROS_DINAMICOS_PATH)
     try:
-        caminho = BASE_DIR.parent / ""REATOR"" / ""filtros_ativos_backup.json""
+        caminho = BASE_DIR.parent / 'REATOR' / 'filtros_ativos_backup.json'
         backup_payload = {
-            ""bloqueados_total"": list(dados_norm.get(""bloqueados_total"") or []),
-            ""bloqueados_ate"": list(dados_norm.get(""bloqueados_ate"") or []),
-            ""bloqueados_acima"": list(dados_norm.get(""bloqueados_acima"") or []),
-            ""travas_so_bug"": list(dados_norm.get(""travas_so_bug"") or []),
+            "bloqueados_total": list(dados_norm.get("bloqueados_total") or []),
+            "bloqueados_ate": list(dados_norm.get("bloqueados_ate") or []),
+            "bloqueados_acima": list(dados_norm.get("bloqueados_acima") or []),
+            "travas_so_bug": list(dados_norm.get("travas_so_bug") or []),
         }
-        tmp2 = caminho.with_suffix("".json.tmp"")
-        tmp2.write_text(json.dumps(backup_payload, ensure_ascii=False, indent=2), encoding=""utf-8"")
+        tmp2 = caminho.with_suffix('.json.tmp')
+        tmp2.write_text(json.dumps(backup_payload, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(tmp2, caminho)
     except Exception as e:
-        log.warning(""Falha ao salvar REATOR/filtros_ativos_backup.json: %s"", e)
+        log.warning('Falha ao salvar REATOR/filtros_ativos_backup.json: %s', e)
 
 def salvar_filtros_dinamicos():
     try:
