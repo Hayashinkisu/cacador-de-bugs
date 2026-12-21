@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import html
 import json
 import os
@@ -746,24 +746,49 @@ def classificar_regras(titulo):
     return prioridade_notebook, (min(limites) if limites else None)
 
 
+_SINONIMOS_TRAVAS_MONITOR = {
+    "fone de ouvido": (
+        "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+        "headphone", "headphones", "headset", "headsets", "earphone", "earphones",
+        "airpods", "airpod", "galaxy buds", "redmi buds", "freebuds", "freebud",
+        "qcy", "haylou", "soundcore", "bowie", "gm2", "jbl wave", "jbl tune",
+    ),
+    "fone": (
+        "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+        "headphone", "headphones", "headset", "headsets", "earphone", "earphones",
+        "airpods", "airpod", "galaxy buds", "redmi buds", "freebuds", "freebud",
+        "qcy", "haylou", "soundcore", "bowie", "gm2", "jbl wave", "jbl tune",
+    ),
+    "smart tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+    "tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+    "televisor": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+}
+
+
 def _titulo_casa_trava_sistema(titulo, normal=None):
     tnorm = re.sub(r"[^a-z0-9]+", " ", normal if normal is not None else normalizar(titulo)).strip()
     if not tnorm:
         return False
     for padrao in TRAVAS_SISTEMA_PADRAO:
-        termo = re.sub(r"[^a-z0-9]+", " ", normalizar(str(padrao.get("termo") or ""))).strip()
-        if termo and termo in tnorm:
-            return True
+        termo_raw = str(padrao.get("termo") or "").strip()
+        termo = re.sub(r"[^a-z0-9]+", " ", normalizar(termo_raw)).strip()
+        candidatos = [termo] if termo else []
+        candidatos.extend(_SINONIMOS_TRAVAS_MONITOR.get(termo, ()))
+        for cand in candidatos:
+            c = re.sub(r"[^a-z0-9]+", " ", normalizar(cand)).strip()
+            if c and re.search(r"(?<![a-z0-9])" + re.escape(c) + r"(?![a-z0-9])", tnorm):
+                return True
     # Verificar jogos de console/PC expandidos
     for termo in _SINONIMOS_JOGOS_CONSOLE:
-        if termo.lower() in tnorm:
+        t = str(termo).lower().strip()
+        if t and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", tnorm):
             return True
-    # Verificar Peças Moto (junto com Peças Auto)
+    # Verificar Pecas Moto (junto com Pecas Auto)
     for termo in _TERMOS_PECAS_MOTO:
-        if termo.lower() in tnorm:
+        t = str(termo).lower().strip()
+        if t and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", tnorm):
             return True
     return False
-
 
 def preco_dentro_limite(titulo, preco):
     _, limite = classificar_regras(titulo)
@@ -1591,7 +1616,8 @@ def sanitizar_titulo(texto):
     for _ in range(3):
         t = re.sub(r"\(\s*\)", "", t)
         t = re.sub(r"\[\s*\]", "", t)
-        t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)\bfrete\s+gr[aǭ]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé])\b.*$", "", t).strip()
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
 
@@ -2780,7 +2806,8 @@ def _limpar_params_rastreio(url):
         if "magazineluiza" in host_sem_www or "magalu" in host_sem_www or host_sem_www.endswith(".magazineluiza.com.br") or host_sem_www.endswith(".magalu.com"):
             return f"https://www.magazineluiza.com.br{re.sub(r'/+$', '', caminho)}"
         if "centauro" in host_sem_www:
-            return f"https://www.centauro.com.br{re.sub(r'/+$', '', caminho)}"
+            caminho = re.sub(r"/+$", "", caminho) or "/"
+            return urlunsplit((partes.scheme or "https", "www.centauro.com.br", caminho, "", ""))
         if "nike" in host_sem_www or "adidas" in host_sem_www:
             return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}"
         if "netshoes" in host_sem_www:
@@ -4658,3 +4685,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

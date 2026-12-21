@@ -1,4 +1,4 @@
-# =====================================================================
+﻿# =====================================================================
 # REGRA ABSOLUTA E INVIOLÁVEL DE DESIGN:
 # O design, o texto, os emojis, a estrutura e os 7 botões do painel /comandos
 # estão aprovados e NUNCA devem ser alterados por iniciativa própria.
@@ -68,10 +68,30 @@ PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = _HISTORICO_LOCK
+def _carregar_backup_arquivo_local():
+    """Carrega os filtros do backup local na inicialização."""
+    try:
+        caminho = BASE_DIR.parent / "REATOR" / "filtros_ativos_backup.json"
+        if not caminho.exists():
+            return
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
+        with FILTROS_LOCK:
+            escopo = FILTROS_DINAMICOS
+            if "bloqueados_total" in dados:
+                escopo["bloqueados_total"] = dados["bloqueados_total"]
+            if "bloqueados_ate" in dados:
+                escopo["bloqueados_ate"] = dados["bloqueados_ate"]
+            if "bloqueados_acima" in dados:
+                escopo["bloqueados_acima"] = dados["bloqueados_acima"]
+            if "travas_so_bug" in dados:
+                escopo["travas_so_bug"] = dados["travas_so_bug"]
+        log.info("Backup de filtros carregado do arquivo local.")
+    except Exception as e:
+        log.warning("Falha ao carregar backup de filtros do arquivo local: %s", e)
+
+
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
 MAX_IDADE_MENSAGEM_SEGUNDOS = 30 * 60  # Descarta mensagens com mais de 30 minutos
-
-_carregar_backup_arquivo_local()
 TERMOS_CANAIS_BANIDOS = ("economister",)
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 _ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")
@@ -877,7 +897,21 @@ _SINONIMOS_TRAVAS_SISTEMA = {
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
     ),
     "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
-    "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
+    "fone de ouvido": (
+        "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+        "headphone", "headphones", "headset", "headsets", "earphone", "earphones",
+        "airpods", "airpod", "galaxy buds", "redmi buds", "freebuds", "freebud",
+        "qcy", "haylou", "soundcore", "bowie", "gm2", "jbl wave", "jbl tune",
+    ),
+    "fone": (
+        "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+        "headphone", "headphones", "headset", "headsets", "earphone", "earphones",
+        "airpods", "airpod", "galaxy buds", "redmi buds", "freebuds", "freebud",
+        "qcy", "haylou", "soundcore", "bowie", "gm2", "jbl wave", "jbl tune",
+    ),
+    "smart tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+    "tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+    "televisor": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
     "jogos de pc": (
         "jogo", "jogos", "game", "games", "jogos de pc", "midia fisica", "dlc", "gift card",
         "steam", "nuuvem", "epic games", "gog", "ubisoft", "ea app", "playstation store",
@@ -2080,26 +2114,6 @@ def _salvar_backup_arquivo_local():
         os.replace(tmp, caminho)
     except Exception as e:
         log.warning("Falha ao salvar backup de filtros no arquivo local: %s", e)
-
-
-def _carregar_backup_arquivo_local():
-    """Carrega os filtros do backup local na inicialização."""
-    try:
-        caminho = BASE_DIR.parent / "REATOR" / "filtros_ativos_backup.json"
-        if not caminho.exists():
-            return
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        with FILTROS_LOCK:
-            escopo = FILTROS_DINAMICOS
-            if "bloqueados_total" in dados:
-                escopo["bloqueados_total"] = dados["bloqueados_total"]
-            if "bloqueados_ate" in dados:
-                escopo["bloqueados_ate"] = dados["bloqueados_ate"]
-            if "bloqueados_acima" in dados:
-                escopo["bloqueados_acima"] = dados["bloqueados_acima"]
-            if "travas_so_bug" in dados:
-                escopo["travas_so_bug"] = dados["travas_so_bug"]
-        log.info("Backup de filtros carregado do arquivo local.")
     except Exception as e:
         log.warning("Falha ao carregar backup de filtros do arquivo local: %s", e)
 
@@ -2168,9 +2182,14 @@ def _termo_dyn_e_fone(termo):
     return ("fone" in tn) or ("ouvido" in tn and "fone" in tn)
 
 
+def _termo_dyn_e_tv(termo):
+    tn = _normalizar_para_termos(termo)
+    return tn in ("tv", "smart tv", "smarttv", "televisor", "televisao")
+
+
 def _termo_dyn_combina(termo, texto):
     """v8.7: travas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas/titulos.
-    v9.0: trava 'Fone de Ouvido' casa com fone/earbuds/tws."""
+    v9.0: trava 'Fone de Ouvido' casa com fone/earbuds/tws/modelos."""
     partes = [p.strip() for p in str(termo or "").split(",") if p.strip()]
     if _contem_termo(texto, partes or [termo]):
         return True
@@ -2178,6 +2197,8 @@ def _termo_dyn_combina(termo, texto):
     if tn in ("parfum", "perfume", "perfumes", "parfuns") and _titulo_eh_perfume(texto):
         return True
     if _termo_dyn_e_fone(termo) and _contem_termo(texto, TERMOS_FONE_BLOQUEIO):
+        return True
+    if _termo_dyn_e_tv(termo) and _contem_termo(texto, TERMOS_TV_BLOQUEIO):
         return True
     if _termo_dyn_e_jogo(termo) and _contem_termo(texto, _TERMOS_JOGO_PLATAFORMAS_DYN):
         try:
@@ -3070,6 +3091,13 @@ TERMOS_HEADSET_BLOQUEIO = [
 ]
 TERMOS_FONE_BLOQUEIO = [
     "fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws",
+    "headphone", "headphones", "headset", "headsets", "earphone", "earphones",
+    "airpods", "airpod", "galaxy buds", "redmi buds", "freebuds", "freebud",
+    "qcy", "haylou", "soundcore", "bowie", "gm2", "jbl wave", "jbl tune",
+]
+TERMOS_TV_BLOQUEIO = [
+    "smart tv", "smarttv", "televisor", "televisao", "tv",
+    "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled",
 ]
 TERMOS_COMIDA_LIXO_LIMPEZA = [
     "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
@@ -3247,8 +3275,11 @@ def _acessorio_mascara_categoria(texto, categoria):
         "ventoinha_fan": TERMOS_VENTOINHA_FAN + ["base refrigerada", "base de refrigeracao", "suporte cooler"],
         "ventilador": TERMOS_VENTILADOR_BLOQUEIO,
         "headset": TERMOS_HEADSET_BLOQUEIO,
-        "fone": TERMOS_FONE_BLOQUEIO,
-        "comida_lixo_limpeza": TERMOS_COMIDA_LIXO_LIMPEZA,
+    "fone": TERMOS_FONE_BLOQUEIO,
+    "tv": TERMOS_TV_BLOQUEIO,
+    "smart tv": TERMOS_TV_BLOQUEIO,
+    "televisor": TERMOS_TV_BLOQUEIO,
+    "comida_lixo_limpeza": TERMOS_COMIDA_LIXO_LIMPEZA,
         "pecas_automotivas": TERMOS_PECAS_AUTOMOTIVAS,
         "pneu": TERMOS_PNEU_BLOQUEIO,
         "processador": TERMOS_CPU_BLOQUEIO,
@@ -3655,9 +3686,9 @@ def sanitizar_titulo(texto):
         t = re.sub(r"\(\s*\)", "", t)
         t = re.sub(r"\[\s*\]", "", t)
         t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé])\b.*$", "", t).strip()
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
-
 
 def _remover_lixo_titulo(texto):
     """Remove frases de lixo do titulo (condicoes de pagamento, frete, chamada de canal).
@@ -3670,6 +3701,9 @@ def _remover_lixo_titulo(texto):
         r"^ou em\s+",
         r"^em\s+ate[s]?\s",
         r"^em\s+até[s]?\s",
+        r"ou em\s+$",
+        r"em\s+ate[s]?$",
+        r"em\s+até[s]?$",
         r"\b10x\b",
         r"\b12x\b",
         r"\bsem\s+juros\b",
@@ -4382,24 +4416,27 @@ def normalizar_link_produto(link):
             if m_ali2:
                 return f"https://pt.aliexpress.com/item/{m_ali2.group(1)}.html"
             return f"https://pt.aliexpress.com{re.sub(r'/+$', '', path) or '/'}"
-        q = []
-        drop_prefixes = (
-            "utm_", "matt_", "gclid_", "fbclid_", "mc_",
-            "aff_", "pd_rd_", "pf_rd_", "gads_", "mmp_", "uls_",
-        )
-        drop_exact = {
-            "tag","ref","ref_","aff","affiliate","afid","campanha","campaign","src","source",
-            "mkt","mc_cid","mc_eid","fbclid","gclid","igshid","si","_encoding","scm","spm",
-            "pd_rd_r","pd_rd_w","pd_rd_wg","pf_rd_p","pf_rd_r","psc","coupon","cupom",
-            "gads_t_sig","mmp_pid","uls_trackid","xptdk","sp_atk","srsltid","smtt",
-            "is_from_login","sh","spm_id_from",
-        }
-        for k, v in parse_qsl(parts.query, keep_blank_values=True):
-            kl = k.lower()
-            if kl.startswith(drop_prefixes) or kl in drop_exact:
-                continue
-            q.append((k, v))
-        query = urlencode(q, doseq=True)
+        if host_sem_www.startswith("centauro") or host_sem_www.endswith(".centauro.com.br"):
+            query = ""
+        else:
+            q = []
+            drop_prefixes = (
+                "utm_", "matt_", "gclid_", "fbclid_", "mc_",
+                "aff_", "pd_rd_", "pf_rd_", "gads_", "mmp_", "uls_",
+            )
+            drop_exact = {
+                "tag","ref","ref_","aff","affiliate","afid","campanha","campaign","src","source",
+                "mkt","mc_cid","mc_eid","fbclid","gclid","igshid","si","_encoding","scm","spm",
+                "pd_rd_r","pd_rd_w","pd_rd_wg","pf_rd_p","pf_rd_r","psc","coupon","cupom",
+                "gads_t_sig","mmp_pid","uls_trackid","xptdk","sp_atk","srsltid","smtt",
+                "is_from_login","sh","spm_id_from",
+            }
+            for k, v in parse_qsl(parts.query, keep_blank_values=True):
+                kl = k.lower()
+                if kl.startswith(drop_prefixes) or kl in drop_exact:
+                    continue
+                q.append((k, v))
+            query = urlencode(q, doseq=True)
         if path != "/" and path.endswith("/"):
             path = path[:-1]
         scheme = (parts.scheme or "https").lower()
@@ -7003,11 +7040,16 @@ async def motor_telegram():
                     if not data_ok_handler:
                         log.info("[CANAL] %s -> BARRADO: %s", titulo_ev, motivo_handler)
                         return
-                    enviado = await _processar_mensagem_telegram_recebida(client, chat_ev, msg, texto)
-                    if enviado:
-                        log.info("[CANAL] %s -> ENVIADO", titulo_ev)
-                    else:
-                        log.info("[CANAL] %s -> BARRADO", titulo_ev)
+                    async def _proc_nova_msg():
+                        try:
+                            enviado = await _processar_mensagem_telegram_recebida(client, chat_ev, msg, texto)
+                            if enviado:
+                                log.info("[CANAL] %s -> ENVIADO", titulo_ev)
+                            else:
+                                log.info("[CANAL] %s -> BARRADO", titulo_ev)
+                        except Exception as e_proc:
+                            log.error("Erro processando NewMessage async: %s", e_proc)
+                    asyncio.create_task(_proc_nova_msg())
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
@@ -7025,45 +7067,50 @@ async def motor_telegram():
                         await asyncio.sleep(_INTERVALO_TELEGRAM)
                         entidades = await descobrir_canais_telegram(client) or []
                         destino_ids = ids_chats_destino_telegram()
-                        for ent in entidades or []:
-                            if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
-                                continue
-                            try:
+                        sem_canais = asyncio.Semaphore(5)
+                        sem_msgs = asyncio.Semaphore(6)
+
+                        async def processar_canal(ent):
+                            async with sem_canais:
+                                if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
+                                    return
+                                mensagens = []
                                 async with _telethon_io_guard(timeout=45) as lock_ok:
                                     if not lock_ok:
-                                        continue
-                                    limite = 8
-                                    mensagens = []
-                                    async for msg in client.iter_messages(ent, limit=limite):
+                                        return
+                                    async for msg in client.iter_messages(ent, limit=8):
                                         mensagens.append(msg)
-                                    micro_pausa = _PAUSA_MICRO_SEGUNDOS / 1000.0
-                                    for msg in reversed(mensagens):
-                                        texto = _texto_mensagem_telethon(msg)
-                                        if not texto:
-                                            continue
-                                        if _eh_mensagem_propria_bot(texto):
-                                            continue
-                                        if _nome_eh_destino_bot(
-                                            getattr(ent, "username", None),
-                                            getattr(ent, "title", None),
-                                        ):
-                                            continue
-                                        data_ok, _ = _msg_data_valida_para_envio(getattr(msg, "date", None))
-                                        if not data_ok:
-                                            continue
-                                        enviado = await _processar_mensagem_telegram_recebida(client, ent, msg, texto)
-                                        if enviado:
-                                            pass
-                                        await asyncio.sleep(micro_pausa)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as e_canal:
-                                log.debug("Falha varrendo canal %s: %s", getattr(ent, "title", "?"), e_canal)
+
+                                async def processar_msg(msg, texto_msg):
+                                    async with sem_msgs:
+                                        try:
+                                            return await _processar_mensagem_telegram_recebida(client, ent, msg, texto_msg)
+                                        except Exception as e_msg:
+                                            log.debug("Erro processando msg canal 20s: %s", e_msg)
+                                            return False
+
+                                for msg in reversed(mensagens):
+                                    texto_msg = _texto_mensagem_telethon(msg)
+                                    if not texto_msg:
+                                        continue
+                                    if _eh_mensagem_propria_bot(texto_msg):
+                                        continue
+                                    if _nome_eh_destino_bot(
+                                        getattr(ent, "username", None),
+                                        getattr(ent, "title", None),
+                                    ):
+                                        continue
+                                    data_ok, _ = _msg_data_valida_para_envio(getattr(msg, "date", None))
+                                    if not data_ok:
+                                        continue
+                                    asyncio.create_task(processar_msg(msg, texto_msg))
+
+                        tasks = [asyncio.create_task(processar_canal(ent)) for ent in entidades or []]
+                        await asyncio.gather(*tasks, return_exceptions=True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e_linha:
                         log.warning("Erro no rastreador Telegram 20s: %s", e_linha)
-
             async def _rastrear_sites_30s():
                 while True:
                     try:
@@ -14390,4 +14437,7 @@ if __name__ == "__main__":
         log.error("Falha fatal no boot: %s", e)
         while True:
             time.sleep(60)
+
+
+
 
