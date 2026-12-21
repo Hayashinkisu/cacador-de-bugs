@@ -706,12 +706,7 @@ _SINONIMOS_TRAVAS_SISTEMA = {
         "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil",
         "barraca infantil",
     ),
-    "comida limpeza": (
-        "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
-        "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja",
-        "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante",
-        "papel higienico", "produto de limpeza", "limpeza",
-    ),
+
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
     "headset": ("headset", "headsets"),
@@ -797,8 +792,9 @@ def _desconto_comprovado_oferta(titulo, preco, preco_original=None):
     return ((ref - p) / ref) * 100.0 if ref > 0 else 0.0
 
 
-def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
-    """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
+def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None, chat_id=None):
+    """Funcao unica obrigatoria: decide se uma oferta pode ser enviada baseando-se APENAS
+    na lista dinamica do usuario sincronizada com o menu 🔒 Travas & Bloqueios no Telegram.
 
     Retorna (bloqueado: bool, motivo: str|None).
     """
@@ -806,54 +802,20 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
     if not texto:
         return True, "sem_titulo"
     try:
-        if _filtro_em_override(texto):
+        if _filtro_em_override(texto, chat_id=chat_id):
             return False, None
     except Exception:
         pass
     try:
-        bloq, motivo = aplicar_filtros_dinamicos(texto, preco, preco_original)
+        escopo = _ler_escopo_filtros(chat_id=chat_id)
+        bloq, motivo = aplicar_filtros_dinamicos(texto, preco, preco_original, chat_id=chat_id)
         if bloq:
             return True, motivo or "bloqueado_dinamico"
     except Exception:
         pass
 
-    trava = _trava_sistema_do_titulo(texto)
-    if trava:
-        modo = str(trava.get("modo") or "").strip().lower()
-        termo = _normalizar_para_termos(trava.get("termo"))
-        if modo == "ate":
-            try:
-                limite = float(trava.get("valor") or 0)
-                p = float(preco)
-            except (TypeError, ValueError):
-                return True, "bloqueado_ate_atingir_valor"
-            if p > limite + 1e-9:
-                return True, "bloqueado_ate_atingir_valor"
-            return False, None
-
-        if "placa mae" in termo:
-            try:
-                if preco is None or float(preco) > PRECO_MAX_PLACA_MAE:
-                    return True, "bloqueado_trava_so_bug_placa_mae"
-            except (TypeError, ValueError):
-                return True, "bloqueado_trava_so_bug_placa_mae"
-        if "ar condicionado" in termo:
-            try:
-                if preco is None or float(preco) > PRECO_MAX_AR_CONDICIONADO:
-                    return True, "bloqueado_trava_so_bug_ar_condicionado"
-            except (TypeError, ValueError):
-                return True, "bloqueado_trava_so_bug_ar_condicionado"
-        try:
-            if preco is None or float(preco) <= 0:
-                return True, "bloqueado_trava_so_bug"
-        except (TypeError, ValueError):
-            return True, "bloqueado_trava_so_bug"
-        desconto = _desconto_comprovado_oferta(texto, preco, preco_original)
-        if desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
-            return False, None
-        return True, "bloqueado_trava_so_bug"
-
-    # Produtos LIVRES: limiares v9.2 (0 / 0 / 10) - passam normalmente.
+    # Apos verificar filtros dinamicos do usuario, produtos livres passam sem exigir
+    # percentual fixo (v9.2: limiares 0/0/10).
     return False, None
 
 
@@ -1299,7 +1261,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Cafeteira", "modo": "bug"},
     {"termo": "Livro", "modo": "bug"},
     {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
-    {"termo": "Comida/Limpeza", "modo": "bug"},
+
     {"termo": "Ventoinha", "modo": "bug"},
     {"termo": "Ventilador", "modo": "bug"},
     {"termo": "Headset", "modo": "bug"},
@@ -5284,7 +5246,7 @@ def enviar_oferta_blindada(
                 _preco_orig_trava = _po_trava
         except Exception:
             _preco_orig_trava = None
-        bloqueado, motivo = validar_travas_e_bloqueios(titulo_eff, preco_num, _preco_orig_trava)
+        bloqueado, motivo = validar_travas_e_bloqueios(titulo_eff, preco_num, _preco_orig_trava, chat_id=None)
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
             return False
@@ -5994,7 +5956,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             return False
 
         chave = chave_dedup(texto, link_prod or link_envio)
-        _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q)
+        _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q, chat_id=None)
         if _bloq_travas:
             log.info("[CANAL] %s -> BARRADO: trava %s", titulo_hist or username_hist or "canal", _motivo_travas)
             log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
@@ -6083,7 +6045,7 @@ async def _processar_item_kabum_app(item):
         if not link_envio:
             return False
         texto_chave = f"{titulo} R$ {preco:.2f}"
-        bloq_kabum, motivo_kabum = validar_travas_e_bloqueios(titulo, preco_aval, preco_antigo)
+        bloq_kabum, motivo_kabum = validar_travas_e_bloqueios(titulo, preco_aval, preco_antigo, chat_id=None)
         if bloq_kabum:
             log.info("TRAVA v9.4 (KaBuM): bloqueado (%s) %s", motivo_kabum, titulo[:90])
             return False
@@ -9935,7 +9897,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 tipo = resultado.get("tipo")
                 _preco_trava = preco if preco is not None else preco_atual_q
                 _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(
-                    texto, _preco_trava, preco_antigo_q
+                    texto, _preco_trava, preco_antigo_q, chat_id=None
                 )
                 if _bloq_travas:
                     log.info("TRAVA v9.4 (Varredura): bloqueado (%s) origem=%s", _motivo_travas, origem)

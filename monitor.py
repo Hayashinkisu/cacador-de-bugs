@@ -234,7 +234,7 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Cafeteira", "modo": "bug"},
     {"termo": "Livro", "modo": "bug"},
     {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
-    {"termo": "Comida/Limpeza", "modo": "bug"},
+
     {"termo": "Ventoinha", "modo": "bug"},
     {"termo": "Ventilador", "modo": "bug"},
     {"termo": "Headset", "modo": "bug"},
@@ -3250,12 +3250,10 @@ def enviar_oferta_blindada(
             direto_simples = url_loja_direta(limpar_url(link_bruto))
             if direto_simples:
                 link_direto = _limpar_params_rastreio(direto_simples)
+        # Se ainda nao consegui resolver, usa o link bruto do canal
+        # (nao descarta a oferta - usa preco/imagem do canal)
         if not link_direto or not eh_link_loja(link_direto):
-            print(
-                f"[BLOQUEADO] monitor.py: bloqueado_link_nao_resolvido {link_bruto}",
-                file=sys.stderr,
-            )
-            return 0
+            link_direto = link_bruto  # usa link original do canal
         if link_direto != link_bruto:
             escapado = escapar_html(link_direto)
             texto = str(texto).replace(links[0], escapado)
@@ -3268,7 +3266,7 @@ def enviar_oferta_blindada(
                 valores_preco = precos_texto(texto_puro)
                 preco_val = min(valores_preco) if valores_preco else None
             bloq_trava, motivo_trava = validar_travas_e_bloqueios(
-                titulo_val, preco_val, preco_orig_val
+                titulo_val, preco_val, preco_orig_val, chat_id=chat_id
             )
             if bloq_trava:
                 print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
@@ -3290,10 +3288,17 @@ def enviar_oferta_blindada(
             print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
 
         if not imagem:
+            # Tenta extrair imagem da pagina do link direto
             try:
                 imagem = extrair_imagem_pagina(link_direto, timeout=3.0)
             except Exception as erro_img:
                 print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
+                # Se falhou com link resolvido, tenta com link original do canal
+                if link_direto != link_bruto:
+                    try:
+                        imagem = extrair_imagem_pagina(link_bruto, timeout=3.0)
+                    except Exception as erro_img2:
+                        print(f"[AVISO] monitor.py: falha og:image link original: {erro_img2}", file=sys.stderr)
                 imagem = None
 
         # Dedup real usando título e link reais (dentro do lock, mas operação rápida)
@@ -4002,7 +4007,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
     "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil", "skatenet", "patinete", "skate", "patins", "roller", "bicicleta infantil", "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil", "barraca infantil"),
-    "comida limpeza": ("comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante", "papel higienico", "produto de limpeza", "limpeza"),
+
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
     "headset": ("headset", "headsets"),

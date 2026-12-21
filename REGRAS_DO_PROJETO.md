@@ -1,17 +1,17 @@
 # [v9.5] Regras Invioláveis do Projeto
 
 ## 0. LEIS PÉTREAS IMUTÁVEIS DO PROJETO (NUNCA ALTERAR OU SOBRESCREVER)
-- **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS):** Nenhuma oferta de nenhuma fonte (canais Telegram, Mercado Livre, KaBuM!, Gatry, Pelando, Promobit, Hardmob ou Varredura Manual) pode ser enviada sem passar antes pela validação completa de `🔒 Travas & Bloqueios` (todas as 29 travas padrão + travas dinâmicas do usuário).
+- **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS DO USUÁRIO):** Todas as travas e bloqueios são gerenciados exclusivamente pelo usuário no menu `🔒 Travas & Bloqueios` dentro do `/comandos`. Não existe trava hardcoded no código-fonte; todo e qualquer bloqueio/trava do bot DEVE existir exclusivamente na lista dinâmica sincronizada com a mensagem fixada `BACKUP_FILTROS_DINAMICOS` no Telegram. Se o usuário apagar uma trava pelo botão `🔒 Travas & Bloqueios` no Telegram, o código JAMAIS deve recriar ou re-injectar aquela trava no próximo reinício ou deploy! Apenas se `BACKUP_FILTROS_DINAMICOS` ainda não existir pela primeira vez, inicializa a base sem `Comida/Limpeza` e `Kit Limpeza`.
 - **LEI PÉTREA 2 (ZERO REPETIÇÃO — SÓ REENVIA SE PREÇO NUMÉRICO BAIXAR, APAGANDO A ANTERIOR):** É estritamente proibido repetir qualquer promoção já enviada no mesmo dia (por ID da loja, URL limpa ou título normalizado), especialmente se vier sem preço (`Preço no link` / `preco <= 0`). A ÚNICA exceção permitida é quando o mesmo produto voltar com **preço numérico confirmado menor** (`preco_atual > 0` e `preco_atual <= preco_anterior * 0.95`), caso em que o bot **DEVE apagar a mensagem anterior (`delete_message`)** antes de enviar a nova com o valor atualizado.
 - **LEI PÉTREA 3 (NUNCA LER O PRÓPRIO GRUPO NEM MENSAGENS DO BOT):** O bot nunca lê mensagens dos grupos de destino (`Promos`, `Promos doida`, `@Promos`, `CHAT_ID`) nem mensagens próprias, e nunca exibe `(Canal: @Promos)`.
 - **LEI PÉTREA 4 (DESIGN PADRÃO IMUTÁVEL — SEMPRE COM FOTO + LEGENDA LIMPA):** Nunca altere o layout acordado das notificações: **Foto do produto** (buscar `og:image` / imagem da página da loja se a fonte não trouxer foto) + legenda limpa exatamente nesta ordem:
   `🔥 OFERTA ENCONTRADA`
   `<Nome limpo do produto>`
-  
+
   `R$ <Valor>`
-  
+
   `<Link direto e limpo da loja>`
-  
+
   `(Canal: @...)` ou `(Fonte: ...)`
 - **LEI PÉTREA 5 (SEMPRE LINK DIRETO E LIMPO DA LOJA — ZERO AGREGADOR, ENCURTADOR OU SDK):** Nunca envie links de Pelando, Gatry, Promobit, Hardmob, encurtadores (`encurtos.com`, `amzlink.to`, `bit.ly`, `meli.la`, `amzn.to`, `s.click.*`, `shope.ee`), links de telemetria (`deo.shopeemobile.com`, `shopee-trackingsdk`) ou URLs gigantes com `?gads_t_sig=` / `utm_` / `tag=`. Sempre normalize para a URL curta oficial da loja (`https://shopee.com.br/product/<shopid>/<itemid>`, `https://www.amazon.com.br/dp/<ASIN>`, `https://www.mercadolivre.com.br/p/<MLB>`, etc.); se não resolver até uma página real de produto da loja, **descarte a oferta imediatamente**.
 - **LEI PÉTREA 6 (PESQUISA AUTOMÁTICA CONTÍNUA 24H POR DIA — NUNCA PARAR):** Os loops de busca nas lojas diretas (Mercado Livre e KaBuM!), nos sites agregadores (Gatry, Pelando, Promobit, Hardmob) e no monitoramento dos canais do Telegram DEVEM rodar automaticamente 24 horas por dia, 7 dias por semana, com watchdog de auto-reinício caso qualquer tarefa pare, e keep-alive HTTP contínuo para impedir que o servidor do Render hiberne.
@@ -36,8 +36,8 @@
 - **Título limpo:** prefixos repetidos de `OFERTA ENCONTRADA`, `ALERTA PRIORITÁRIO`, `PRIORIDADE MÁXIMA`, `OFERTA EXCLUSIVA` e emojis duplicados são removidos recursivamente antes de salvar/enviar.
 - **Anti-repetição diária blindada:** dicionário persistente `enviados_hoje.json` indexado por ID canônico da loja (`amazon:<ASIN>`, `ml:<MLB>`, `ali:<ITEM_ID>`, `shopee:<shopid>_<itemid>`, `kabum:<CODIGO>`, `magalu:<ID>`), URL limpa canônica sem query string e assinatura normalizada do título. Sob lock global, se qualquer chave já existir hoje: sem preço (`None`/`<= 0`) ou preço `>=` anterior bloqueia 100% (`bloqueado_repetido_hoje`); só reenvia e apaga a mensagem anterior se houver preço numérico e queda real `>= 5%` (`preco_atual <= preco_anterior * 0.95`). Reserva gravada dentro do lock antes do `send_photo`/`send_message` e desfeita só em erro de envio.
 - **Rate-limit global:** no máximo 1 oferta a cada 3 segundos para o Telegram.
-- **Função única obrigatória:** `validar_travas_e_bloqueios(titulo, preco, preco_original, categoria)` é chamada imediatamente antes do envio em 100% dos pipelines (Telethon, Varredura Agora, Mercado Livre, KaBuM!/Open Box, Gatry, Pelando, Promobit, Hardmob). Mantém as 29 travas padrão, tetos `Ar Condicionado <= R$ 650` e `Placa-Mãe <= R$ 220`, modo Só Bug com desconto real comprovado `>= 60%` e produtos livres com limiares `0 / 0 / 10`.
-- **Travas padrão + backup fixado:** `_sincronizar_filtros_ao_iniciar()` faz merge (união) das 29 travas padrão com a mensagem fixada `BACKUP_FILTROS_DINAMICOS` e atualiza o pinned no Telegram.
+- **Função única obrigatória:** `validar_travas_e_bloqueios(titulo, preco, preco_original, categoria)` é chamada imediatamente antes do envio em 100% dos pipelines (Telethon, Varredura Agora, Mercado Livre, KaBuM!/Open Box, Gatry, Pelando, Promobit, Hardmob). Consulta APENAS os itens presentes na lista dinâmica do usuário (`🔒 Travas & Bloqueios` sincronizada com `BACKUP_FILTROS_DINAMICOS` no Telegram). Para cada item cadastrado pelo usuário lá, aplica o modo que o usuário escolheu no menu (`Bloqueio Total`, `Máx. R$ X` ou `Só Bug`), usando casamento inteligente de sinônimos apenas para os itens que **estiverem ativos** naquela lista do usuário. Produtos livres (fora da lista do usuário) são enviados sem exigir porcentagem fixa (`desconto_minimo_percentual = 0`). Não existem travas hardcoded no código - o sistema não recria travas removidas pelo usuário em reinicializações ou deploys.
+- **Travas padrão + backup fixado:** Ao iniciar no Render, o sistema lê a mensagem fixada `BACKUP_FILTROS_DINAMICOS` no Telegram como a base principal de travas. Se o usuário já salvou filtros lá, **PRESERVE 100% deles exatamente como o usuário configurou** (apenas adiciona novos termos padrão se a lista estiver completamente vazia, nunca removendo nada que o usuário cadastrou). Se `BACKUP_FILTROS_DINAMICOS` ainda não existir, inicia a base sem `Comida/Limpeza` e `Kit Limpeza`. O usuário tem controle total para adicionar, editar ou remover travas pelo menu `🔒 Travas & Bloqueios` no Telegram; remoções são definitivas e não são recriadas automaticamente. O merge entre travas padrão e do usuário segue a filosofia de "complete what's missing, never override what the user set".
 - **Links diretos da loja:** toda URL passa pelo resolvedor HTTP (`allow_redirects=True`, User-Agent de navegador, timeout 5s) desembrulhando agregadores e encurtadores (`encurtos.com`, `amzlink.to`, `amzn.to`, `meli.la`, `shope.ee`, `bit.ly`, `tinyurl.com`, `cutt.ly`, `s.click.aliexpress.com`, etc.), limpa parâmetros de rastreio (`tag=`, `utm_*`, `aff_*`, `pd_rd_*`, `pf_rd_*`) e descarta com `bloqueado_link_nao_resolvido` se o domínio final ainda for encurtador, agregador ou `t.me/`.
 - **Coletores isolados:** cada fonte roda em `try...except` individual para que erro/timeout de uma loja nunca interrompa as demais; keep-alive do Render ativo; `BOT_VERSION = "v9.4"`.
 
@@ -52,29 +52,26 @@ O agente **SOMENTE** poderá alterar qualquer parte do design quando o usuário 
 
 O único item que muda automaticamente a cada entrega é a tag de versão no cabeçalho (`[v8.6]`, `[v8.7]`...).
 
-## TRAVAS & BLOQUEIOS v8.9 (Prioridade Absoluta)
+## TRAVAS & BLOQUEIOS v9.5 (100% Gerenciável pelo Usuário)
 
-### Modo Bloqueio Total
-Bloqueia 100% de todas as ofertas sem exceção. Ativado quando o usuário configura a aba "Bloqueio Total" no painel.
+### Como funciona
+Todas as travas e bloqueios são gerenciados exclusivamente pelo usuário através do menu `🔒 Travas & Bloqueios` no Telegram (`/comandos`). O sistema consulta APENAS a lista dinâmica sincronizada com a mensagem fixada `BACKUP_FILTROS_DINAMICOS`. O usuário pode:
+- Adicionar novas travas com modo `Bloqueio Total`, `Máx. R$ X` ou `Só Bug`
+- Editar o valor/teto de qualquer trava existente
+- Remover qualquer trava previamente cadastrada
+- Selecionar o modo de cada trava (total, faixa de preço, ou somente bug)
 
-### Modo Máx. R$ X
-Bloqueia 100% se `preço > X`. O limite X é definido pelo usuário na configuração.
+As travas do usuário são 100% visíveis, editáveis e removíveis pelo botão **`🔒 Travas & Bloqueios`** dentro do `/comandos`. Se o usuário remover uma trava, ela não será recriada em reinicializações ou deploys.
 
-### Modo Só Bug
-Só libera se houver desconto real comprovado **>= 65%** sobre preço original válido. Se não houver preço original ou o produto estiver em faixa normal de mercado, bloqueia imediatamente com `bloqueado_trava_so_bug`.
-
-**Regras específicas por categoria (sem acentos/minúsculas):**
-- **Placa-Mãe:** Nunca liberar acima de R$ 220. Sinônimos: `placa mae`, `motherboard`, `b450`, `b550`, `b650`, `b850`, `a520`, `h610`, `b760`, `z790`, `am4`, `am5`, `lga 1700`, `lga 1851`.
-- **Ar Condicionado:** Nunca liberar acima de R$ 650. Sinônimos: `ar condicionado`, `split`, `inverter`, `btus`, `maxcomfort`.
-- **Brinquedo:** Sinônimos: `brinquedo`, `boneco`, `boneca`, `lego`, `hot wheels`, `nerf`, `funko`, `hasbro`, `mattel`, `barbie`, `pelucia`.
-- **Processador:** Sinônimos: `processador`, `cpu`, `ryzen`, `intel core`, `core i3`, `core i5`, `core i7`, `core i9`, `core ultra`, `xeon`.
+### Modos de trava
+- **Bloqueio Total:** Bloqueia 100% de todas as ofertas correspondentes ao termo, sem exceção.
+- **Máx. R$ X:** Bloqueia ofertas cujo preço ultrapassa o limite X definido pelo usuário.
+- **Só Bug:** Só libera a oferta se houver desconto real comprovado sobre preço original válido. O limiar de desconto pode ser configurado pelo usuário no menu.
 
 ### Integração com Filtros Dinâmicos
-As travas são verificadas **ANTES** de qualquer oferta ser enviada (both no webhook e no monitoramento de canais do Telegram). O sistema verifica:
-1. Categoria do produto contra limites de preço
-2. Existência de preço original no post
-3. Desconto real comprovado >= 65%
-4. Se todas as condições falham, bloqueia com `bloqueado_trava_so_bug`
+A validação única `validar_travas_e_bloqueios(...)` consulta APENAS os itens presentes na lista dinâmica do usuário (`🔒 Travas & Bloqueios`). Para cada item cadastrado pelo usuário lá, aplica o modo que o usuário escolheu no menu (`Bloqueio Total`, `Máx. R$ X` ou `Só Bug`), usando casamento inteligente de sinônimos apenas para os itens que **estiverem ativos** naquela lista do usuário. Exemplo: se `Peças Moto` estiver na lista do usuário, cobre moto/escapamento/capacete; se o usuário apagar `Peças Moto` pelo botão no Telegram, libera imediatamente sem precisar mexer no código.
+
+Não existe mais travas hardcoded no sistema (como bloqueios fixos para `Comida/Limpeza`, `Placa-Mãe`, `Ar Condicionado` etc.) - todas são gerenciadas pelo usuário via `BACKUP_FILTROS_DINAMICOS`.
 
 ## LINKS LIMPOS DA LOJA + ANTI-REPETIÇÃO POR ID/ASIN
 
