@@ -2242,7 +2242,9 @@ def extrair_preco(texto):
 def _parse_brl(bruto):
     if bruto is None:
         return None
-    s = str(bruto).strip()
+    s = str(bruto).strip().replace("R$", "").replace(" ", "")
+    if not s:
+        return None
     # formato BR: 1.697,30 ou 4.300 ou 1480 ou 99,90
     if "," in s and "." in s:
         # assume . milhar e , decimal
@@ -2253,7 +2255,7 @@ def _parse_brl(bruto):
     elif "." in s:
         # pode ser milhar (1.299) ou decimal; se 3 digitos apos ponto => milhar
         partes = s.split(".")
-        if len(partes) == 2 and len(partes[1]) == 3:
+        if len(partes) > 2 or (len(partes) == 2 and len(partes[1]) == 3):
             s = s.replace(".", "")
         # senao deixa como decimal
     try:
@@ -3052,6 +3054,16 @@ def _remover_frases_meme_inicio(texto):
     return t
 
 
+def sanitizar_titulo(texto):
+    t = str(texto or "")
+    for _ in range(3):
+        t = re.sub(r"\(\s*\)", "", t)
+        t = re.sub(r"\[\s*\]", "", t)
+        t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    return t
+
+
 def limpar_nome_produto(texto):
     """Remove assinaturas/hashtags/canais e tenta deixar nome do produto limpo."""
     if not texto:
@@ -3142,6 +3154,7 @@ def limpar_nome_produto(texto):
     # remove emojis/simbolos soltos para nome
     t_limpo = re.sub(r"[^\w\s?-?\-\.,/()%+]", " ", t, flags=re.UNICODE)
     t_limpo = re.sub(r"\s+", " ", t_limpo).strip()
+    t_limpo = sanitizar_titulo(t_limpo)
     if len(t_limpo) > 140:
         t_limpo = t_limpo[:137].rstrip() + "..."
     return t_limpo.strip() or t.strip() or "Oferta"
@@ -3347,9 +3360,7 @@ def _promocao_geral_livre_ok(preco, preco_antigo):
     desconto_min = float(CONFIG.get("desconto_minimo_percentual", 0) or 0)
     original_min = float(CONFIG.get("preco_original_minimo", 0) or 0)
     if preco is None:
-        if desconto_min > 0 or original_min > 0:
-            return False, "sem_preco"
-        return True, "promocao_geral_sem_preco"
+        return False, "sem_preco"
     try:
         atual = float(preco)
         original = float(preco_antigo) if preco_antigo is not None else 0.0
@@ -4177,43 +4188,101 @@ def _extrair_imagem_og_pagina(url, timeout=6):
 def _extrair_preco_pagina(url, timeout=4):
     if not url or not str(url).startswith(("http://", "https://")):
         return None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    }
+    def _num(valor):
+        if valor is None:
+            return None
+        if isinstance(valor, (int, float)):
+            return float(valor) if float(valor) > 0 else None
+        bruto = str(valor).replace("R$", "").strip()
+        if not bruto:
+            return None
+        v = _parse_brl(bruto)
+        if v is None or v <= 0:
+            return None
+        return v
+
+    m_ml = re.search(r"MLB-?(\d{6,})", str(url), flags=re.IGNORECASE)
+    if m_ml and _eh_url_mercadolivre(url):
+        mlb = "MLB" + m_ml.group(1)
+        for api in (
+            f"https://api.mercadolibre.com/items/{mlb}",
+            f"https://api.mercadolibre.com/products/{mlb}",
+        ):
+            try:
+                r_api = requests.get(api, timeout=timeout, headers=headers)
+                if getattr(r_api, "status_code", 0) != 200:
+                    continue
+                data = r_api.json() if getattr(r_api, "content", None) else {}
+                if not isinstance(data, dict):
+                    continue
+                candidatos = [
+                    data.get("price"),
+                    (data.get("buy_box_winner") or {}).get("price") if isinstance(data.get("buy_box_winner"), dict) else None,
+                    (data.get("sale_price") or {}).get("amount") if isinstance(data.get("sale_price"), dict) else None,
+                ]
+                for cand in candidatos:
+                    val = _num(cand)
+                    if val is not None:
+                        return round(val, 2)
+            except Exception:
+                continue
+
     try:
-        r = requests.get(
-            str(url),
-            timeout=timeout,
-            allow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-            },
-        )
+        r = requests.get(str(url), timeout=timeout, allow_redirects=True, headers=headers)
         if getattr(r, "status_code", 0) != 200:
             return None
         html_txt = str(getattr(r, "text", "") or "")
+
+        def _tentar_bruto(bruto):
+            txt = str(bruto or "").replace("R$", "").strip()
+            if not txt:
+                return None
+            v = _parse_brl(txt)
+            if v is None or v <= 0 or v > 1_000_000.0:
+                return None
+            return v
+
+        for tag in re.findall(r"<meta\b[^>]*>", html_txt, flags=re.IGNORECASE):
+            if not re.search(
+                r'(?:property|name|itemprop)\s*=\s*["\'](?:product:price:amount|og:price:amount|twitter:data1|price)["\']',
+                tag,
+                flags=re.IGNORECASE,
+            ):
+                continue
+            m_content = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            if m_content:
+                val = _tentar_bruto(m_content.group(1))
+                if val is not None:
+                    return round(val, 2)
         for pat in (
-            r'(?:property|name)\s*=\s*["\'](?:product:price:amount|og:price:amount|twitter:data1)["\'][^>]*content\s*=\s*["\']([^"\']+)["\']',
-            r'content\s*=\s*["\']([^"\']+)["\'][^>]*(?:property|name)\s*=\s*["\'](?:product:price:amount|og:price:amount)["\']',
-            r'"price"\s*:\s*"?(\d+(?:[.,]\d{1,2})?)"?',
-            r'itemprop\s*=\s*["\']price["\'][^>]*content\s*=\s*["\']([^"\']+)["\']',
+            r'"(?:price|priceAmount|priceToPay|salePrice|currentPrice|lowPrice)"\s*:\s*"([0-9]+(?:[.,][0-9]{1,2})?)"',
+            r'"(?:price|priceAmount|priceToPay|salePrice|currentPrice|lowPrice)"\s*:\s*([0-9]+(?:[.,][0-9]{1,2})?)',
+            r'"amount"\s*:\s*"([0-9]+(?:[.,][0-9]{1,2})?)"',
+            r'data-price\s*=\s*["\']([0-9.,]+)["\']',
+            r'class\s*=\s*["\'][^"\']*\ba-offscreen\b[^"\']*["\'][^>]*>\s*(?:R\$\s*)?([0-9.,]+)',
         ):
             for bruto in re.findall(pat, html_txt, flags=re.IGNORECASE):
-                try:
-                    txt = str(bruto or "").replace("R$", "").strip()
-                    if "," in txt:
-                        txt = txt.replace(".", "").replace(",", ".")
-                    val = float(txt)
-                    if 0.0 <= val <= 1_000_000.0:
-                        return val
-                except Exception:
-                    continue
+                val = _tentar_bruto(bruto)
+                if val is not None:
+                    return round(val, 2)
+        m_fracoes = re.findall(
+            r'andes-money-amount__fraction[^>]*>\s*([0-9.]+)\s*<',
+            html_txt,
+            flags=re.IGNORECASE,
+        )
+        for bruto in m_fracoes:
+            val = _tentar_bruto(bruto)
+            if val is not None:
+                return round(val, 2)
         for bruto in re.findall(r'R\$\s*([\d.]+(?:,\d{1,2})?)', html_txt):
-            try:
-                val = float(str(bruto).replace(".", "").replace(",", "."))
-                if 0.0 <= val <= 1_000_000.0:
-                    return val
-            except Exception:
-                continue
+            val = _tentar_bruto(bruto)
+            if val is not None:
+                return round(val, 2)
     except Exception as e:
         log.debug("Falha ao extrair preco da pagina %s: %s", url, e)
     return None
@@ -5042,6 +5111,9 @@ def enviar_oferta_blindada(
         preco_num = float(preco_eff) if preco_eff is not None else None
     except (TypeError, ValueError):
         preco_num = None
+    if not eh_teste_manual and (preco_num is None or not (preco_num > 0)):
+        log.info("TRAVA PRECO OBRIGATORIO: oferta sem preco valido descartada (%s)", origem)
+        return False
     link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
 
     # v8.9: trava global de link - somente URL direta de produto em loja oficial
@@ -5276,6 +5348,12 @@ def _nome_canal(canal=None, origem=""):
 
 
 def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=None, canal=None, preco_antigo=None, preco_anterior_produto=None):
+    try:
+        preco_val = float(preco) if preco is not None else None
+    except (TypeError, ValueError):
+        preco_val = None
+    if preco_val is None or not (preco_val > 0):
+        return ""
     texto_original = str(texto or "")
     # remove frases indesejadas do título
     for substr in ["Compre aqui", "Loja na Amazon", "Canal exclusivo", "Link do produto", "Preço ate"]:
@@ -5312,18 +5390,18 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
             pct = (preco_ref - preco) / preco_ref * 100.0
             linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_ref)} • -{pct:.0f}% OFF)")
         else:
-            linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+            linhas.append(formatar_preco(preco))
     elif eh_alerta_bug:
         if preco is not None and preco <= 0:
             linhas.append("DE GRAÇA (R$ 0,00)")
         else:
-            linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+            linhas.append(formatar_preco(preco))
     elif preco is not None and preco_anterior_produto is not None and preco_anterior_produto > preco:
         linhas.append(f"{formatar_preco(preco)} (baixou de {formatar_preco(preco_anterior_produto)})")
     elif preco is not None and preco_antigo is not None and preco_antigo > preco:
         linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_antigo)})")
     else:
-        linhas.append(formatar_preco(preco) if preco is not None else "Preço no link")
+        linhas.append(formatar_preco(preco))
     if cupom:
         linhas.append(f"Cupom: <code>{html.escape(str(cupom).strip())}</code>")
     linhas.append("")
@@ -5759,20 +5837,26 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
 
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
-        if (not ok and motivo == "sem_preco") or (ok and preco is None):
+
+        def _preco_invalido(valor):
+            try:
+                return valor is None or not (float(valor) > 0)
+            except (TypeError, ValueError):
+                return True
+
+        if _preco_invalido(preco):
             preco_pagina = await asyncio.to_thread(_extrair_preco_pagina, link_envio, timeout=4)
-            if preco_pagina is not None:
+            if preco_pagina is not None and not _preco_invalido(preco_pagina):
                 ok_pg, preco_pg, motivo_pg, tipo_pg = avaliar_oferta(
                     texto, preco=preco_pagina, preco_antigo=preco_antigo_q
                 )
-                if ok_pg:
-                    ok, preco, motivo, tipo = ok_pg, preco_pg, motivo_pg, tipo_pg
-            if not ok and motivo == "sem_preco":
-                ok, preco, motivo, tipo = True, None, "promocao_geral_sem_preco", None
-        if not ok:
+                ok, preco, motivo, tipo = ok_pg, preco_pg, motivo_pg, tipo_pg
+            else:
+                ok, preco, motivo, tipo = False, None, "sem_preco_valido", None
+        if (not ok) or _preco_invalido(preco):
             log.info(
                 "[CANAL] %s -> BARRADO: %s",
-                titulo_hist or username_hist or "canal", motivo,
+                titulo_hist or username_hist or "canal", motivo or "sem_preco_valido",
             )
             return False
 
@@ -9288,13 +9372,35 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         texto = str(item.get("texto") or "").strip()
         if not texto:
             continue
-        if somente_bugs and not _oferta_eh_bug_real(texto):
+        frente_item = item.get("_fonte_varredura") or "Portal"
+        preco_item = item.get("preco")
+        try:
+            preco_item_f = float(preco_item) if preco_item is not None else None
+        except (TypeError, ValueError):
+            preco_item_f = None
+        if (preco_item_f is None or preco_item_f <= 0) and frente_item == "Canais Telegram":
+            link_bruto_item = item.get("link") or extrair_primeiro_link(texto)
+            if link_bruto_item:
+                try:
+                    link_limpo_item = _limpar_link_para_envio(link_bruto_item, origem=item.get("origem") or "Canais Telegram")
+                    preco_pagina_item = _extrair_preco_pagina(link_limpo_item, timeout=4) if link_limpo_item else None
+                    if preco_pagina_item is not None and float(preco_pagina_item) > 0:
+                        preco_item_f = float(preco_pagina_item)
+                        item["preco"] = preco_item_f
+                except Exception as e_preco_item:
+                    log.debug("Varredura: falha recuperando preco da pagina do canal: %s", e_preco_item)
+        if preco_item_f is None or preco_item_f <= 0:
+            item["preco"] = None
+        if somente_bugs and not _oferta_eh_bug_real(texto, preco_item_f):
             continue
         total_analisados += 1
         if progresso is not None:
             progresso["analisadas"] = total_analisados
         try:
-            resultados = _resultados_oferta_por_destino(texto)
+            if preco_item_f is not None and preco_item_f > 0:
+                resultados = _resultados_oferta_por_destino(texto, preco=preco_item_f)
+            else:
+                resultados = _resultados_oferta_por_destino(texto)
         except Exception as e:
             log.debug("Varredura: erro avaliando oferta: %s", e)
             resultados = []

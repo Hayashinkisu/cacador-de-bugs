@@ -1197,6 +1197,7 @@ def nome_produto_telegram(texto):
             break
 
     nome = " ".join(partes).strip()
+    nome = sanitizar_titulo(nome)
     if not nome or titulo_generico(nome):
         return ""
     return nome[:200]
@@ -1281,8 +1282,19 @@ def link_valido(link):
     return link
 
 
+def sanitizar_titulo(texto):
+    t = str(texto or "")
+    for _ in range(3):
+        t = re.sub(r"\(\s*\)", "", t)
+        t = re.sub(r"\[\s*\]", "", t)
+        t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    return t
+
+
 def titulo_da_mensagem(texto, limite=140):
     for linha in str(texto or "").splitlines():
+        linha = sanitizar_titulo(linha)
         linha = " ".join(linha.split()).strip(" -|•")
         if linha:
             return linha[:limite]
