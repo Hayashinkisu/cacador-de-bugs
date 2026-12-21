@@ -135,7 +135,11 @@ _CALLBACK_COOLDOWN_SEGUNDOS = 8.0
 _CALLBACK_IDS_PROCESSADOS = collections.deque(maxlen=3000)
 _CALLBACK_IDS_SET = set()
 _CALLBACK_IDS_LOCK = threading.Lock()
+_AUTO_SCAN_LOCK = threading.Lock()
+_auto_scan_running = False
 _MANUAL_SCAN_GLOBAL_LOCK = threading.Lock()
+_manual_scan_started_at = None
+_MANUAL_SCAN_TTL_SEGUNDOS = 30.0
 _MANUAL_SCAN_ULTIMO_FIM = [0.0]
 _MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS = 8.0
 _TELETHON_IO_LOCK = None
@@ -8798,8 +8802,10 @@ def _adquirir_varredura_cooldown(chat_id):
         estado = _VARREDURA_COOLDOWN.get(chave)
         if estado:
             if estado.get("em_andamento"):
-                return False
-            if agora - float(estado.get("ts") or 0) < VARREDURA_COOLDOWN_SEGUNDOS:
+                if agora - float(estado.get("ts") or 0) < _MANUAL_SCAN_TTL_SEGUNDOS:
+                    return False
+                log.warning("Cooldown de varredura expirado (>%.0fs); liberando automaticamente.", _MANUAL_SCAN_TTL_SEGUNDOS)
+            elif agora - float(estado.get("ts") or 0) < VARREDURA_COOLDOWN_SEGUNDOS:
                 return False
         _VARREDURA_COOLDOWN[chave] = {"em_andamento": True, "ts": agora}
         if len(_VARREDURA_COOLDOWN) > 500:
@@ -9276,18 +9282,53 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
     return resultado
 
 
+def _auto_scan_tentar_iniciar():
+    global _auto_scan_running
+    with _AUTO_SCAN_LOCK:
+        if _auto_scan_running:
+            return False
+        _auto_scan_running = True
+        return True
+
+
+def _auto_scan_finalizar():
+    global _auto_scan_running
+    with _AUTO_SCAN_LOCK:
+        _auto_scan_running = False
+
+
+def _manual_scan_tentar_iniciar():
+    global _manual_scan_started_at
+    agora = time.monotonic()
+    with _MANUAL_SCAN_GLOBAL_LOCK:
+        if _manual_scan_started_at is not None:
+            idade = agora - float(_manual_scan_started_at)
+            if idade < _MANUAL_SCAN_TTL_SEGUNDOS:
+                return None
+            log.warning(
+                "Trava manual expirada (%.1fs >= %.0fs); liberando automaticamente.",
+                idade, _MANUAL_SCAN_TTL_SEGUNDOS,
+            )
+        _manual_scan_started_at = agora
+        return agora
+
+
+def _manual_scan_finalizar(token=None):
+    global _manual_scan_started_at
+    with _MANUAL_SCAN_GLOBAL_LOCK:
+        if token is None or _manual_scan_started_at == token:
+            _manual_scan_started_at = None
+
+
 def _executar_varredura_unificada_automatica():
     try:
-        if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
-            log.info("Ciclo automatico unificado 30s: varredura manual ativa; aguardando proximo ciclo.")
+        if not _auto_scan_tentar_iniciar():
+            log.info("Ciclo automatico unificado 30s: varredura automatica ja em andamento; aguardando proximo ciclo.")
             return None
         try:
             return _executar_varredura_multifonte(chat_id=None, manual=False, automatico=True)
         finally:
-            try:
-                _MANUAL_SCAN_GLOBAL_LOCK.release()
-            except Exception:
-                pass
+            _auto_scan_finalizar()
     except Exception as e:
         log.error("Erro no ciclo automatico unificado 30s (isolado): %s", e)
         return None
@@ -9299,24 +9340,19 @@ def _iniciar_varredura_manual(chat_id, escopo_chat=None, callback_data="painel_v
     if not ok_cb:
         log.info("Pesquisa (%s) ignorada por callback/cooldown ativo (anti-duplicacao).", callback_data)
         return None
-    if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+    manual_token = _manual_scan_tentar_iniciar()
+    if manual_token is None:
         _liberar_callback_cooldown(chat_id, callback_data)
         log.info("Pesquisa (%s) ignorada: outra varredura manual em andamento.", callback_data)
         return None
     agora = time.monotonic()
     if agora - float(_MANUAL_SCAN_ULTIMO_FIM[0] or 0.0) < _MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS:
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
         _liberar_callback_cooldown(chat_id, callback_data)
         log.info("Pesquisa (%s) ignorada por cooldown global de 8s.", callback_data)
         return None
     if not _adquirir_varredura_cooldown(chat_id):
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
         _liberar_callback_cooldown(chat_id, callback_data)
         _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
         return None
@@ -9346,10 +9382,7 @@ def _iniciar_varredura_manual(chat_id, escopo_chat=None, callback_data="painel_v
                 _liberar_callback_cooldown(chat_id, callback_data)
             except Exception:
                 pass
-            try:
-                _MANUAL_SCAN_GLOBAL_LOCK.release()
-            except Exception:
-                pass
+            _manual_scan_finalizar(manual_token)
 
     t = threading.Thread(target=_trabalho, name="varredura-manual", daemon=True)
     t.start()
@@ -9443,6 +9476,7 @@ async def _executar_varredura_botao_protegida(
     callback_data,
     somente_bugs,
     start_message_id,
+    manual_token=None,
 ):
     resultado = None
     erro = None
@@ -9470,10 +9504,7 @@ async def _executar_varredura_botao_protegida(
             _liberar_callback_cooldown(chat_id, callback_data)
         except Exception:
             pass
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
 
     futuro.add_done_callback(_finalizar_varredura)
     try:
@@ -9497,6 +9528,7 @@ def _agendar_varredura_botao_assincrona(
     callback_data,
     somente_bugs,
     start_message_id,
+    manual_token=None,
 ):
     async def _runner():
         tarefa = asyncio.create_task(
@@ -9506,6 +9538,7 @@ def _agendar_varredura_botao_assincrona(
                 callback_data,
                 somente_bugs,
                 start_message_id,
+                manual_token=manual_token,
             ),
             name=f"varredura-botao-{callback_data}",
         )
@@ -9524,24 +9557,19 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
     if not ok_cb:
         _bot_enviar_mensagem(chat_id, aviso_cb)
         return None
-    if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+    manual_token = _manual_scan_tentar_iniciar()
+    if manual_token is None:
         _liberar_callback_cooldown(chat_id, callback_data)
         _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
         return None
     agora = time.monotonic()
     if agora - float(_MANUAL_SCAN_ULTIMO_FIM[0] or 0.0) < _MANUAL_SCAN_COOLDOWN_GLOBAL_SEGUNDOS:
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
         _liberar_callback_cooldown(chat_id, callback_data)
         _bot_enviar_mensagem(chat_id, "⏳ Aguarde alguns segundos para iniciar nova varredura.")
         return None
     if not _adquirir_varredura_cooldown(chat_id):
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
         _liberar_callback_cooldown(chat_id, callback_data)
         _bot_enviar_mensagem(chat_id, "⏳ Varredura já em andamento...")
         return None
@@ -9561,13 +9589,11 @@ def _iniciar_pesquisa_bugs_em_thread(chat_id, escopo_chat=None, callback_data="p
             callback_data,
             somente_bugs,
             start_message_id,
+            manual_token=manual_token,
         )
     except Exception as e:
         log.error("Falha agendando varredura assincrona do botao: %s", e)
-        try:
-            _MANUAL_SCAN_GLOBAL_LOCK.release()
-        except Exception:
-            pass
+        _manual_scan_finalizar(manual_token)
         try:
             _liberar_varredura_cooldown(chat_id)
         except Exception:
@@ -11891,8 +11917,10 @@ def _adquirir_callback_cooldown(chat_id, callback_data):
         estado = _CALLBACK_COOLDOWN.get(chave)
         if estado:
             if estado.get("em_andamento"):
-                return False, aviso
-            if agora - float(estado.get("ts") or 0) < _CALLBACK_COOLDOWN_SEGUNDOS:
+                if agora - float(estado.get("ts") or 0) < _MANUAL_SCAN_TTL_SEGUNDOS:
+                    return False, aviso
+                log.warning("Callback cooldown expirado (>%.0fs); liberando automaticamente.", _MANUAL_SCAN_TTL_SEGUNDOS)
+            elif agora - float(estado.get("ts") or 0) < _CALLBACK_COOLDOWN_SEGUNDOS:
                 return False, aviso
         _CALLBACK_COOLDOWN[chave] = {"em_andamento": True, "ts": agora}
         if len(_CALLBACK_COOLDOWN) > 500:
@@ -11925,7 +11953,8 @@ def _iniciar_busca_monitoramento_em_thread(chat_id, termo, reply_to_message_id=N
 
 def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None, somente_bugs=True):
     try:
-        if not _MANUAL_SCAN_GLOBAL_LOCK.acquire(blocking=False):
+        manual_token = _manual_scan_tentar_iniciar()
+        if manual_token is None:
             return None
         try:
             return _executar_varredura_multifonte(
@@ -11936,10 +11965,7 @@ def _executar_pesquisa_bugs_agora(chat_id, escopo_chat=None, somente_bugs=True):
             )
         finally:
             _MANUAL_SCAN_ULTIMO_FIM[0] = time.monotonic()
-            try:
-                _MANUAL_SCAN_GLOBAL_LOCK.release()
-            except Exception:
-                pass
+            _manual_scan_finalizar(manual_token)
     except Exception as e:
         log.error("Erro na pesquisa de bugs (isolado): %s", e)
         return None
