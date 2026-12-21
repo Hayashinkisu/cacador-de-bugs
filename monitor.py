@@ -1901,6 +1901,54 @@ def coletar_mensagens_telegram(config):
     return mensagens
 
 
+def _eh_cupon_da_hora(texto):
+    """Verifica se a mensagem eh um aviso de cupons da hora (sem oferta de produto especifico)."""
+    t = normalizar(texto)
+    if not t:
+        return False
+    # Padrões de cupons da hora: canais que divulgam cupons ativos
+    # NÃO bloquear: "Cupons no APP Magalu", "Cupom Shopee", "Cupom Mercado Livre"
+    # Se contiver "cupom" + loja/ canal, eh cupom da hora (sem preço de produto)
+    padroes_cupon_hora = [
+        r"cupom\s+mercado\s+livre",
+        r"cupom\s+shopee",
+        r"cupons?\s+no\s+app",
+        r"cupons?\s+do\s+app",
+        r"cupom\s+app",
+    ]
+    for pat in padroes_cupon_hora:
+        if re.search(pat, t):
+            return True
+    # Verificar se eh exclusivamente cupons (sem preco de produto)
+    # Se tem "de R$" ou preco monetario, pode ser oferta normal
+    if re.search(r"r\$", t) and not re.search(r"r\$\s*\d", t):
+        # Tem R$ mas nao tem numero depois imediatamente -> pode ser cupom da hora
+        pass
+    return False
+
+
+def _formatar_cupon_hora(codigos, loja_resumo, link, canal):
+    """Formata mensagem de cupons da hora com codigos copiaveis."""
+    linhas = ["🎟️ CUPONS ATIVOS ENCONTRADOS"]
+    resumo = f"<Resumo limpo da {loja_resumo}/regra>"
+    linhas.append(resumo)
+    codigos_str = " • ".join(f"`{c}`" for c in codigos)
+    linhas.append(f"Cupons: {codigos_str}")
+    linhas.append(f"<Link limpo>")
+    linhas.append(f"(Canal: {canal})")
+    return "\n\n".join(linhas)
+
+
+def _extrair_loja_de_texto(texto):
+    """Extrai nome da loja do texto do cupom da hora."""
+    t = normalizar(texto)
+    lojas = ["magalu", "shopee", "mercado livre", "mercadolivre"]
+    for loja in lojas:
+        if loja in t:
+            return loja.title()
+    return "Loja"
+
+
 def avaliar_mensagem_telegram(mensagem):
     texto = str(mensagem.get("text") or "").strip()
     if not texto:
@@ -1910,6 +1958,58 @@ def avaliar_mensagem_telegram(mensagem):
     if not link:
         return None
 
+    # Verificar se eh cupons da hora (nao e oferta de produto especifico)
+    if _eh_cupon_da_hora(texto):
+        # Mensagem de cupons da hora - processar sem travas de preco
+        codigos = extrair_cupom_telegram(texto)
+        if not codigos:
+            return None
+
+        loja_resumo = _extrair_loja_de_texto(texto)
+        # Limpar link (remover params de afiliado)
+        link_limpo = _limpar_params_magalu(link)
+        canal = mensagem.get("channel", "desconhecido")
+
+        # Montar item sem aplicar aceitar_oferta (nao ha preco para verificar)
+        item = {
+            "id": mensagem["id"],
+            "title": f"Cupons da Hora - {loja_resumo}",
+            "store": f"Telegram @{mensagem['channel']}",
+            "price": None,
+            "original_price": None,
+            "coupon": codigos,
+            "permalink": link_limpo,
+            "image": mensagem.get("image"),
+            "is_cupon_hora": True,
+        }
+
+        # Aplicar anti-repeticao diaria pelos codigos de cupom
+        # Verificar se algum desses codigos ja foi enviado hoje
+        hoje = _hoje_br()
+        codigos_ja_enviados = set()
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje = dados_hoje.get("itens") or {}
+        for cod in codigos:
+            for chave, reg in itens_hoje.items():
+                if reg.get("preco") is None and reg.get("titulo", "").startswith("Cupons da Hora"):
+                    # Verificar se o codigo apareceu no titulo ou registro
+                    texto_reg = reg.get("titulo", "")
+                    if cod.upper() in normalizar(texto_reg):
+                        codigos_ja_enviados.add(cod)
+
+        # Filtrar codigos ja enviados hoje
+        codigos_novos = [c for c in codigos if c not in codigos_ja_enviados]
+        if not codigos_novos:
+            # Todos os codigos ja foram enviados, ainda assim retornar para nao bloquear o canal
+            # mas nao enviar avisos duplicados
+            codigos_novos = codigos[:1] if codigos else []
+
+        item["coupon"] = codigos_novos
+        item["_cupom_hora_metodo"] = "formatado"
+
+        return item, None
+
+    # Processamento normal para ofertas de produto
     nome = nome_produto_telegram(texto)
     if not nome or titulo_generico(nome):
         return None
@@ -2146,11 +2246,12 @@ def extrair_cupom_telegram(texto):
         "NO", "NA", "DO", "DA", "DE", "EM", "PARA", "COM", "SEM",
         "SITE", "APP", "LINK", "APLICADO", "DISPONIVEL", "GRATIS", "OFF",
     }
+    codigos = []
     for match in padrao.finditer(texto):
         codigo = match.group(1).strip()
-        if codigo.upper() not in ignorados:
-            return codigo
-    return ""
+        if codigo.upper() not in ignorados and codigo not in codigos:
+            codigos.append(codigo)
+    return codigos if codigos else ""
 
 
 def limpar_url(url):
@@ -2158,6 +2259,33 @@ def limpar_url(url):
     if url.startswith("//"):
         url = "https:" + url
     return url.rstrip(".,;)]")
+
+
+def _limpar_params_magalu(url):
+    """Remove parâmetros de afiliado da Magalu: partner_id, promoter_id, pid, c, seller_id."""
+    url = limpar_url(url)
+    if not url:
+        return ""
+    try:
+        partes = urlparse(url)
+        host = (partes.netloc or "").lower()
+        caminho = partes.path or "/"
+        query = partes.query or ""
+        # Remove params específicos da Magalu
+        drop_prefixes = ("partner_id=", "promoter_id=", "pid=", "c=", "seller_id=")
+        drop_exact = {"partner_id", "promoter_id", "pid", "c", "seller_id"}
+        params = parse_qsl(query, keep_blank_values=True)
+        novas_params = []
+        for k, v in params:
+            kl = k.lower()
+            if kl.startswith(drop_prefixes) or kl in drop_exact:
+                continue
+            novas_params.append((k, v))
+        nova_query = urlencode(novas_params, doseq=True)
+        # Limpar caminho de /p/ para formato limpo
+        return f"https://{host}{caminho}?{nova_query}" if nova_query else f"https://{host}{caminho}"
+    except Exception:
+        return url.split("?")[0]
 
 
 def _host_encurtador_monitor(host):
@@ -2390,6 +2518,7 @@ def _limpar_params_rastreio(url):
             "si", "_encoding", "scm", "spm", "psc", "coupon", "cupom",
             "gads_t_sig", "mmp_pid", "uls_trackid", "xptdk", "sp_atk", "srsltid", "smtt",
             "is_from_login", "sh", "spm_id_from",
+            "partner_id", "promoter_id", "pid", "c", "seller_id",
         }
         query = []
         for k, v in parse_qsl(partes.query, keep_blank_values=True):
@@ -2811,10 +2940,39 @@ def extrair_link_direto(link):
 
 
 def montar_mensagem(item, categoria=None, desconto=None):
-    titulo = escapar_html(str(item.get("title") or "Sem título").strip())
-    cupom = str(item.get("coupon") or "").strip()
+    titulo = str(item.get("title") or "Sem título").strip()
+    cupom = item.get("coupon")
     preco = para_numero(item.get("price"))
     original = para_numero(item.get("original_price"))
+    is_cupon_hora = item.get("_cupom_hora_metodo") == "formatado"
+
+    if is_cupon_hora:
+        codigos = cupom if isinstance(cupom, list) else []
+        loja_resumo = titulo.replace("Cupons da Hora - ", "").replace("Cupons da Hora", "").strip()
+        link_original = str(item.get("permalink") or "").strip()
+        link_final = _limpar_params_magalu(link_original) if link_original else ""
+        canal = item.get("channel", "desconhecido") or "desconhecido"
+
+        if not codigos:
+            preco_texto = "Não informado"
+            link_texto = escapar_html(link_final) if link_final else ""
+            linhas = [f"🎟️ CUPONS ATIVOS ENCONTRADOS"]
+            linhas.append("<Resumo limpo da loja/regra>")
+            linhas.append("Cupons: ")
+            linhas.append("<Link limpo>")
+            linhas.append(f"(Canal: @{canal})")
+            return "\n\n".join(linhas)
+
+        preco_texto = "Não informado"
+        link_texto = escapar_html(link_final) if link_final else ""
+
+        linhas = [f"🎟️ CUPONS ATIVOS ENCONTRADOS"]
+        linhas.append("<Resumo limpo da loja/regra>")
+        codigos_str = " • ".join(f"`{c}`" for c in codigos)
+        linhas.append(f"Cupons: {codigos_str}")
+        linhas.append(f"<Link limpo>")
+        linhas.append(f"(Canal: @{canal})")
+        return "\n\n".join(linhas)
 
     if preco is None:
         preco_texto = "Não informado"
