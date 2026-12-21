@@ -3222,10 +3222,12 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
 
 
 def _promocao_geral_livre_ok(preco, preco_antigo):
-    if preco is None:
-        return False, "sem_preco"
     desconto_min = float(CONFIG.get("desconto_minimo_percentual", 0) or 0)
     original_min = float(CONFIG.get("preco_original_minimo", 0) or 0)
+    if preco is None:
+        if desconto_min > 0 or original_min > 0:
+            return False, "sem_preco"
+        return True, "promocao_geral_sem_preco"
     try:
         atual = float(preco)
         original = float(preco_antigo) if preco_antigo is not None else 0.0
@@ -4022,6 +4024,22 @@ def _extrair_imagem_og_pagina(url, timeout=6):
                 if m:
                     candidatos.append(m.group(1))
         base = getattr(r, "url", None) or str(url)
+        # Fallbacks especificos: Amazon (hiRes/large/landingImage/data-old-hires) e JSON-LD
+        try:
+            for pat in (
+                r'"hiRes"\s*:\s*"([^"]+)"',
+                r'"large"\s*:\s*"([^"]+)"',
+                r'data-old-hires\s*=\s*["\']([^"\']+)["\']',
+                r'id\s*=\s*["\']landingImage["\'][^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
+                r'<img[^>]*id\s*=\s*["\']landingImage["\'][^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
+                r'"image"\s*:\s*"([^"]+)"',
+                r'"image"\s*:\s*\[\s*"([^"]+)"',
+                r'itemprop\s*=\s*["\']image["\'][^>]*\bcontent\s*=\s*["\']([^"\']+)["\']',
+            ):
+                for cand in re.findall(pat, html_txt, flags=re.IGNORECASE):
+                    candidatos.append(html.unescape(str(cand or "")).replace("\\/", "/"))
+        except Exception:
+            pass
         for cand in candidatos:
             img = html.unescape(str(cand or "")).strip().replace("\\/", "/")
             if not img or img.startswith("data:"):
@@ -4031,6 +4049,51 @@ def _extrair_imagem_og_pagina(url, timeout=6):
                 return img
     except Exception as e:
         log.debug("Falha ao extrair og:image de %s: %s", url, e)
+    return None
+
+
+def _extrair_preco_pagina(url, timeout=4):
+    if not url or not str(url).startswith(("http://", "https://")):
+        return None
+    try:
+        r = requests.get(
+            str(url),
+            timeout=timeout,
+            allow_redirects=True,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+            },
+        )
+        if getattr(r, "status_code", 0) != 200:
+            return None
+        html_txt = str(getattr(r, "text", "") or "")
+        for pat in (
+            r'(?:property|name)\s*=\s*["\'](?:product:price:amount|og:price:amount|twitter:data1)["\'][^>]*content\s*=\s*["\']([^"\']+)["\']',
+            r'content\s*=\s*["\']([^"\']+)["\'][^>]*(?:property|name)\s*=\s*["\'](?:product:price:amount|og:price:amount)["\']',
+            r'"price"\s*:\s*"?(\d+(?:[.,]\d{1,2})?)"?',
+            r'itemprop\s*=\s*["\']price["\'][^>]*content\s*=\s*["\']([^"\']+)["\']',
+        ):
+            for bruto in re.findall(pat, html_txt, flags=re.IGNORECASE):
+                try:
+                    txt = str(bruto or "").replace("R$", "").strip()
+                    if "," in txt:
+                        txt = txt.replace(".", "").replace(",", ".")
+                    val = float(txt)
+                    if 0.0 <= val <= 1_000_000.0:
+                        return val
+                except Exception:
+                    continue
+        for bruto in re.findall(r'R\$\s*([\d.]+(?:,\d{1,2})?)', html_txt):
+            try:
+                val = float(str(bruto).replace(".", "").replace(",", "."))
+                if 0.0 <= val <= 1_000_000.0:
+                    return val
+            except Exception:
+                continue
+    except Exception as e:
+        log.debug("Falha ao extrair preco da pagina %s: %s", url, e)
     return None
 
 
@@ -5520,12 +5583,9 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             "ts": time.time(),
         }
         if not _registrar_historico_telegram(registro):
+            log.info("[CANAL] %s -> BARRADO: historico duplicado", titulo_hist or username_hist or "canal")
             return False
 
-        ok, preco, motivo, tipo = mensagem_elegivel(texto)
-        if not ok:
-            log.debug("Descarte canal Telegram (%s): %s", origem_hist, motivo)
-            return False
         username = getattr(chat, "username", None)
         if username:
             link = f"https://t.me/{username}/{msg.id}"
@@ -5537,35 +5597,78 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             origem = f"Telegram {titulo}"
             canal = f"@{titulo}" if titulo else origem
         urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
-        link_ext = urls_msg[0] if urls_msg else ""
         link_cupom = extrair_link_cupom(texto)
-        link_final = link_cupom if (link_cupom and "cupom" in normalizar(texto[:50]).lower()) else link_ext
-        if link_cupom and link_cupom == link_final:
-            outros = [u for u in urls_msg if u != link_cupom]
-            link_prod = outros[0] if outros else ""
-        else:
-            link_prod = link_ext
         cupom = extrair_cupom(texto)
-        chave = chave_dedup(texto, link_prod or link_ext)
-        link_bruto_envio = link_prod or link_ext
-        link_envio = await asyncio.to_thread(_limpar_link_para_envio, link_bruto_envio, origem=origem)
+        candidatos_url = []
+        for u in list(urls_msg) + list(urls_registro):
+            if u and u not in candidatos_url:
+                candidatos_url.append(u)
+        if link_cupom and link_cupom in candidatos_url:
+            candidatos_url = [u for u in candidatos_url if u != link_cupom] + [link_cupom]
+        link_prod = ""
+        link_envio = ""
+        for cand in candidatos_url:
+            try:
+                limpo = await asyncio.to_thread(_limpar_link_para_envio, cand, origem=origem)
+            except Exception:
+                limpo = ""
+            if limpo and _eh_link_produto_direto(limpo):
+                link_prod = cand
+                link_envio = limpo
+                break
+        if not link_envio and candidatos_url:
+            try:
+                fallback_link = await asyncio.to_thread(
+                    _link_fallback_oferta, candidatos_url[0], {"link": candidatos_url[0]}
+                )
+            except Exception:
+                fallback_link = ""
+            if fallback_link and _eh_link_produto_direto(fallback_link):
+                link_prod = candidatos_url[0]
+                link_envio = fallback_link
         if not link_envio:
-            if not link_bruto_envio:
+            if not candidatos_url:
                 _registrar_link_bloqueado(origem, texto[:180], "sem_link_produto")
-            log.info("Oferta Telegram descartada sem link valido de loja (%s): %s", origem, link_bruto_envio)
+            log.info(
+                "[CANAL] %s -> BARRADO: sem link valido de loja (%s)",
+                titulo_hist or username_hist or "canal", (candidatos_url[:1] or [""])[0],
+            )
             return False
+
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+        ok, preco, motivo, tipo = mensagem_elegivel(texto)
+        if (not ok and motivo == "sem_preco") or (ok and preco is None):
+            preco_pagina = await asyncio.to_thread(_extrair_preco_pagina, link_envio, timeout=4)
+            if preco_pagina is not None:
+                ok_pg, preco_pg, motivo_pg, tipo_pg = avaliar_oferta(
+                    texto, preco=preco_pagina, preco_antigo=preco_antigo_q
+                )
+                if ok_pg:
+                    ok, preco, motivo, tipo = ok_pg, preco_pg, motivo_pg, tipo_pg
+            if not ok and motivo == "sem_preco":
+                ok, preco, motivo, tipo = True, None, "promocao_geral_sem_preco", None
+        if not ok:
+            log.info(
+                "[CANAL] %s -> BARRADO: %s",
+                titulo_hist or username_hist or "canal", motivo,
+            )
+            return False
+
+        chave = chave_dedup(texto, link_prod or link_envio)
         _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q)
         if _bloq_travas:
+            log.info("[CANAL] %s -> BARRADO: trava %s", titulo_hist or username_hist or "canal", _motivo_travas)
             log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
             return False
         async with _get_produtos_async_lock():
             deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
-                texto, preco, link_prod or link_ext
+                texto, preco, link_prod or link_envio
             )
             if not deve_enviar:
+                log.info("[CANAL] %s -> BARRADO: repetido/bloqueado dedup", titulo_hist or username_hist or "canal")
                 return False
             if not assinatura_prod and ja_enviado(chave):
+                log.info("[CANAL] %s -> BARRADO: ja enviado", titulo_hist or username_hist or "canal")
                 return False
             alerta = formatar_alerta_telegram(
                 texto, link_envio, preco, origem, tipo=tipo, cupom=cupom,
@@ -5577,9 +5680,12 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         if foto is None:
             try:
                 if getattr(msg, "photo", None) or getattr(msg, "media", None):
-                    buf = io.BytesIO()
-                    await client.download_media(msg, file=buf)
-                    b = buf.getvalue()
+                    try:
+                        buf = io.BytesIO()
+                        await client.download_media(msg, file=buf)
+                        b = buf.getvalue()
+                    except Exception:
+                        b = await client.download_media(msg, file=bytes)
                     if b and len(b) > 1000:
                         foto = b
             except Exception as e:
@@ -5599,6 +5705,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             tipo=tipo,
         ):
             desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            log.info("[CANAL] %s -> BARRADO: falha envio/foto obrigatoria", titulo_hist or username_hist or "canal")
             return False
         return True
     except Exception as e:
@@ -5940,7 +6047,7 @@ async def motor_telegram():
                 except Exception as e:
                     log.debug("Hidratacao inicial dedup falhou (%s): %s", cid_alvo, e)
 
-            @client.on(events.NewMessage(chats=entidades if entidades else None))
+            @client.on(events.NewMessage(incoming=True))
             async def handler(event):
                 try:
                     if getattr(event, "out", False):
@@ -5954,23 +6061,32 @@ async def motor_telegram():
                     if _eh_mensagem_propria_bot(texto):
                         return
                     chat_ev = await event.get_chat()
+                    tipo_chat = type(chat_ev).__name__
                     username_ev = getattr(chat_ev, "username", None)
-                    titulo_ev = getattr(chat_ev, "title", None) or getattr(chat_ev, "first_name", None)
-                    origem_ev = f"Telegram @{username_ev}" if username_ev else f"Telegram {titulo_ev or 'canal'}"
+                    titulo_ev = getattr(chat_ev, "title", None) or getattr(chat_ev, "first_name", None) or "canal"
+                    if tipo_chat == "User" or getattr(chat_ev, "bot", False):
+                        log.debug("[CANAL] %s -> BARRADO: chat privado/bot", titulo_ev)
+                        return
+                    origem_ev = f"Telegram @{username_ev}" if username_ev else f"Telegram {titulo_ev}"
                     if _esta_canal_banido(username_ev, titulo_ev, origem_ev):
-                        log.info("TRAVA SAIDA: mensagem de canal banido descartada (%s)", origem_ev)
+                        log.info("[CANAL] %s -> BARRADO: canal banido", titulo_ev)
                         return
                     if _nome_eh_destino_bot(username_ev, titulo_ev):
-                        log.info("TRAVA AUTO-LEITURA: evento do proprio grupo de destino ignorado (%s)", origem_ev)
+                        log.info("[CANAL] %s -> BARRADO: grupo de destino", titulo_ev)
                         return
-                    # TRAVA BOOT REPLAY: mensagem antiga descartada antes de processar
+                    if not _canal_telegram_permitido_para_leitura(chat_ev):
+                        log.info("[CANAL] %s -> BARRADO: canal nao permitido", titulo_ev)
+                        return
                     data_msg_handler = getattr(msg, "date", None)
                     data_ok_handler, motivo_handler = _msg_data_valida_para_envio(data_msg_handler)
                     if not data_ok_handler:
-                        log.info("TRAVA BOOT REPLAY: mensagem recebida descartada (%s) de %s", motivo_handler, origem_ev)
+                        log.info("[CANAL] %s -> BARRADO: %s", titulo_ev, motivo_handler)
                         return
-                    chat = await event.get_chat()
-                    await _processar_mensagem_telegram_recebida(client, chat, msg, texto)
+                    enviado = await _processar_mensagem_telegram_recebida(client, chat_ev, msg, texto)
+                    if enviado:
+                        log.info("[CANAL] %s -> ENVIADO", titulo_ev)
+                    else:
+                        log.info("[CANAL] %s -> BARRADO", titulo_ev)
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
@@ -8320,6 +8436,124 @@ def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL, jane
     return out
 
 
+def _item_ml_para_varredura(it, origem_padrao="Mercado Livre"):
+    if not isinstance(it, dict):
+        return None
+    if it.get("texto") and it.get("link"):
+        novo = dict(it)
+        novo.setdefault("origem", origem_padrao)
+        novo.setdefault("canal", f"Fonte: {origem_padrao}")
+        return novo
+    titulo = str(it.get("title") or it.get("titulo") or "").strip()
+    link = str(it.get("permalink") or it.get("link") or it.get("url") or "").strip()
+    if not titulo or not link:
+        return None
+    try:
+        preco = float(it.get("price"))
+    except (TypeError, ValueError):
+        preco = None
+    if preco is None:
+        preco = extrair_preco(titulo)
+    original = it.get("original_price")
+    try:
+        original = float(original) if original is not None else None
+    except (TypeError, ValueError):
+        original = None
+    valores = [v for v in (original, preco) if v is not None]
+    texto = _montar_texto_card(titulo, valores, "", origem_padrao)
+    return {
+        "texto": texto,
+        "titulo": titulo,
+        "preco": preco,
+        "link": link,
+        "link_cupom": "",
+        "cupom": "",
+        "foto": it.get("image") or it.get("thumbnail") or it.get("foto"),
+        "origem": origem_padrao,
+        "canal": f"Fonte: {origem_padrao}",
+        "loja": "mercadolivre" if "livre" in origem_padrao.lower() else origem_padrao.lower(),
+        "ts": it.get("ts") or time.time(),
+    }
+
+
+def _coletar_ml_varredura_manual(max_items=30):
+    itens = []
+    vistos = set()
+    funcoes = (
+        lambda: buscar_mercado_livre_ofertas(max_items=max_items),
+        lambda: _buscar_ml_api_queries(),
+    )
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="ml-manual")
+    futuros = [executor.submit(fn) for fn in funcoes]
+    try:
+        for fut in concurrent.futures.as_completed(futuros, timeout=9):
+            try:
+                brutos = fut.result() or []
+            except Exception as e:
+                log.debug("Varredura ML manual: fonte falhou: %s", e)
+                continue
+            for it in brutos:
+                conv = _item_ml_para_varredura(it)
+                if not conv:
+                    continue
+                chave = url_limpa_dedup(conv.get("link") or "") or conv.get("link") or conv.get("titulo")
+                if chave in vistos:
+                    continue
+                vistos.add(chave)
+                itens.append(conv)
+                if len(itens) >= max_items:
+                    return itens
+    except concurrent.futures.TimeoutError:
+        log.warning("Varredura ML manual: timeout interno de 9s.")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return itens
+
+
+def _coletar_kabum_varredura_manual(max_items=30):
+    try:
+        import monitor as _monitor_kabum
+        brutos = _monitor_kabum._coletar_ofertas_kabum_sync(timeout=10)
+    except Exception as e:
+        log.debug("Varredura KaBuM manual indisponivel: %s", e)
+        return []
+    itens = []
+    for it in brutos or []:
+        if not isinstance(it, dict):
+            continue
+        titulo = str(it.get("title") or "").strip()
+        link = str(it.get("url") or it.get("permalink") or "").strip()
+        try:
+            preco = float(it.get("price"))
+        except (TypeError, ValueError):
+            preco = None
+        if not titulo or not link or preco is None:
+            continue
+        try:
+            original = float(it.get("original_price"))
+        except (TypeError, ValueError):
+            original = None
+        valores = [v for v in (original, preco) if v is not None]
+        texto = _montar_texto_card(titulo, valores, "", "KaBuM!")
+        itens.append({
+            "texto": texto,
+            "titulo": titulo,
+            "preco": preco,
+            "link": link,
+            "link_cupom": "",
+            "cupom": "",
+            "foto": it.get("image"),
+            "origem": "KaBuM!",
+            "canal": "Fonte: KaBuM!",
+            "loja": "kabum",
+            "ts": time.time(),
+            "is_openbox": bool(it.get("is_openbox")),
+        })
+        if len(itens) >= max_items:
+            break
+    return itens
+
+
 def buscar_ofertas_ciclo_rapido(max_items=40):
     fontes = [
         ("Pelando", buscar_pelando),
@@ -8626,14 +8860,26 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
     janela_seg = max(60.0, janela_min * 60.0)
     limite_canal = VARREDURA_MANUAL_LIMITE_CANAL if manual else VARREDURA_AUTO_LIMITE_CANAL
     max_por_fonte = VARREDURA_MANUAL_MAX_POR_FONTE if manual else 40
-    fontes = [
-        ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=limite_canal, janela_segundos=janela_seg)),
-        ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
-        ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
-        ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
-        ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
-    ]
-    timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18, "Hardmob": 18}
+    if manual:
+        fontes = [
+            ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=15, janela_segundos=janela_seg)),
+            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
+            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
+            ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
+            ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
+            ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
+            ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
+        ]
+        timeouts = {nome: 12.0 for nome, _fn in fontes}
+    else:
+        fontes = [
+            ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=limite_canal, janela_segundos=janela_seg)),
+            ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
+            ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
+            ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
+            ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
+        ]
+        timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18, "Hardmob": 18}
     por_fonte = {
         nome: {
             "coletadas": 0,
@@ -8787,8 +9033,12 @@ def _pontuacao_varredura(texto, resultados):
     return (prioridade, -desconto, float(preco_atual) if preco_atual is not None else 1e12)
 
 
-def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, somente_bugs=False, automatico=False):
+def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, somente_bugs=False, automatico=False, progresso=None):
     inicio = time.time()
+    if progresso is not None:
+        progresso.setdefault("analisadas", 0)
+        progresso.setdefault("enviadas", 0)
+        progresso.setdefault("bloqueadas", 0)
     janela_min = 120 if manual else VARREDURA_AUTO_JANELA_MINUTOS
     itens, por_fonte = coletar_ofertas_completas(janela_min, modo_apenas_bugs=somente_bugs)
     total_analisados = 0
@@ -8807,6 +9057,8 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         if somente_bugs and not _oferta_eh_bug_real(texto):
             continue
         total_analisados += 1
+        if progresso is not None:
+            progresso["analisadas"] = total_analisados
         try:
             resultados = _resultados_oferta_por_destino(texto)
         except Exception as e:
@@ -8819,6 +9071,8 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
             ]
         if not resultados:
             total_bloqueadas += 1
+            if progresso is not None:
+                progresso["bloqueadas"] = total_bloqueadas
             continue
         total_aprovadas += 1
         frente = item.get("_fonte_varredura") or "Portal"
@@ -8935,6 +9189,8 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 )
                 if enviado_ok_var:
                     total_enviadas += 1
+                    if progresso is not None:
+                        progresso["enviadas"] = total_enviadas
                     enviada_agora = True
                     if frente in por_fonte:
                         por_fonte[frente]["enviadas"] += 1
@@ -8995,6 +9251,10 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         "por_fonte": por_fonte,
         "duracao": round(time.time() - inicio, 3),
     }
+    if progresso is not None:
+        progresso["analisadas"] = total_analisados
+        progresso["enviadas"] = total_enviadas
+        progresso["bloqueadas"] = total_bloqueadas
     destino_resumo = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if destino_resumo and not automatico:
         try:
@@ -9138,7 +9398,7 @@ def _editar_ou_enviar_relatorio(chat_id, message_id, texto):
     return _bot_enviar_mensagem(chat_id, str(texto or "")[:4096])
 
 
-def _montar_relatorio_varredura_botao(resultado, erro=None, somente_bugs=False):
+def _montar_relatorio_varredura_botao(resultado, erro=None, somente_bugs=False, progresso=None):
     titulo = "🐛 Relatório da Busca por Bugs" if somente_bugs else "🔎 Relatório da Varredura Agora"
     linhas = [f"<b>{titulo}</b>"]
     if isinstance(resultado, dict):
@@ -9157,6 +9417,13 @@ def _montar_relatorio_varredura_botao(resultado, erro=None, somente_bugs=False):
         linhas.append(f"⚠️ Falhas de envio: <b>{falhas}</b>")
         if duracao is not None:
             linhas.append(f"⏱️ Tempo: <b>{float(duracao):.1f}s</b>")
+    elif isinstance(progresso, dict):
+        analisadas = int(progresso.get("analisadas") or 0)
+        enviadas = int(progresso.get("enviadas") or 0)
+        bloqueadas = int(progresso.get("bloqueadas") or 0)
+        linhas.append(f"📊 Ofertas analisadas: <b>{analisadas}</b>")
+        linhas.append(f"📤 Ofertas enviadas: <b>{enviadas}</b>")
+        linhas.append(f"🚫 Barradas por travas/repetição: <b>{bloqueadas}</b>")
     else:
         linhas.append("📊 Ofertas analisadas: <b>0</b>")
         linhas.append("📤 Ofertas enviadas: <b>0</b>")
@@ -9179,6 +9446,7 @@ async def _executar_varredura_botao_protegida(
 ):
     resultado = None
     erro = None
+    progresso = {"analisadas": 0, "enviadas": 0, "bloqueadas": 0}
     loop = asyncio.get_running_loop()
     futuro = loop.run_in_executor(
         None,
@@ -9188,6 +9456,7 @@ async def _executar_varredura_botao_protegida(
             escopo_chat=escopo_chat,
             somente_bugs=somente_bugs,
             automatico=True,
+            progresso=progresso,
         ),
     )
 
@@ -9213,7 +9482,9 @@ async def _executar_varredura_botao_protegida(
         erro = "Tempo limite de 45s excedido; a varredura continua em segundo plano."
     except Exception as e:
         erro = f"{type(e).__name__}: {e}"
-    relatorio = _montar_relatorio_varredura_botao(resultado, erro=erro, somente_bugs=somente_bugs)
+    relatorio = _montar_relatorio_varredura_botao(
+        resultado, erro=erro, somente_bugs=somente_bugs, progresso=progresso
+    )
     try:
         await asyncio.to_thread(_editar_ou_enviar_relatorio, chat_id, start_message_id, relatorio)
     except Exception as e_rep:

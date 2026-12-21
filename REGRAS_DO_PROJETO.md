@@ -15,6 +15,12 @@
   `(Canal: @...)` ou `(Fonte: ...)`
 - **LEI PÉTREA 5 (SEMPRE LINK DIRETO E LIMPO DA LOJA — ZERO AGREGADOR, ENCURTADOR OU SDK):** Nunca envie links de Pelando, Gatry, Promobit, Hardmob, encurtadores (`encurtos.com`, `amzlink.to`, `bit.ly`, `meli.la`, `amzn.to`, `s.click.*`, `shope.ee`), links de telemetria (`deo.shopeemobile.com`, `shopee-trackingsdk`) ou URLs gigantes com `?gads_t_sig=` / `utm_` / `tag=`. Sempre normalize para a URL curta oficial da loja (`https://shopee.com.br/product/<shopid>/<itemid>`, `https://www.amazon.com.br/dp/<ASIN>`, `https://www.mercadolivre.com.br/p/<MLB>`, etc.); se não resolver até uma página real de produto da loja, **descarte a oferta imediatamente**.
 - **LEI PÉTREA 6 (PESQUISA AUTOMÁTICA CONTÍNUA 24H POR DIA — NUNCA PARAR):** Os loops de busca nas lojas diretas (Mercado Livre e KaBuM!), nos sites agregadores (Gatry, Pelando, Promobit, Hardmob) e no monitoramento dos canais do Telegram DEVEM rodar automaticamente 24 horas por dia, 7 dias por semana, com watchdog de auto-reinício caso qualquer tarefa pare, e keep-alive HTTP contínuo para impedir que o servidor do Render hiberne.
+- **LEI PÉTREA 7 (PAINEL `/comandos` INTOCÁVEL — SEM ALTERAÇÕES NÃO AUTORIZADAS):** É proibido alterar o painel `/comandos`, seus botões inline, textos de menu, emojis, estrutura ou o `BACKUP_FILTROS_DINAMICOS` sem pedido expresso do usuário. Correções de captura, varredura, timeout, links, foto ou travas jamais podem modificar o painel.
+
+## REGRA ABSOLUTA DE BACKUP ESTÁVEL INTOCÁVEL
+- O arquivo `Projeto Jarvis\BACKUP_ESTAVEL_INTOCAVEL.zip` contém a versão estável com o painel e o `BACKUP_FILTROS_DINAMICOS` funcionando e **NUNCA** deve ser sobrescrito, apagado ou modificado automaticamente; alterações nele só com pedido explícito do usuário.
+- Zips intermediários antigos (`Backup_Completo_Bot_Telegram_Jarvis_v9.*.zip`) devem ser removidos da pasta `Projeto Jarvis`, mantendo o backup estável intacto.
+- Após validar uma correção em produção (`status: live`), salvar a versão validada em `Projeto Jarvis\BACKUP_PRODUCAO_ATUAL.zip` sem tocar no `BACKUP_ESTAVEL_INTOCAVEL.zip`.
 
 ## [v9.5] PESQUISA CONTÍNUA 24H, BOTÕES E FALLBACK DE FOTO
 
