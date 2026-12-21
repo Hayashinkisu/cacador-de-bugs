@@ -10,6 +10,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -20,6 +21,37 @@ ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
 BOT_VERSION = "v9.5"
+_TZ_BR = ZoneInfo("America/Sao_Paulo")
+
+
+def _hoje_br():
+    return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
+
+
+_BUSCA_INTERNET_CONTAGEM = {
+    "ML": 0, "KaBuM": 0, "Pelando": 0, "Gatry": 0, "Promobit": 0, "Hardmob": 0,
+}
+
+
+def _registrar_busca_internet_mon(fonte, quantidade):
+    chave = str(fonte or "").strip()
+    if chave not in _BUSCA_INTERNET_CONTAGEM:
+        return
+    try:
+        total = int(quantidade or 0)
+    except (TypeError, ValueError):
+        total = 0
+    _BUSCA_INTERNET_CONTAGEM[chave] = max(0, total)
+
+
+def _log_busca_internet_mon():
+    c = _BUSCA_INTERNET_CONTAGEM
+    print(
+        f"[BUSCA INTERNET] ML: {c.get('ML', 0)} | KaBuM: {c.get('KaBuM', 0)} | "
+        f"Pelando: {c.get('Pelando', 0)} | Gatry: {c.get('Gatry', 0)} | "
+        f"Promobit: {c.get('Promobit', 0)} | Hardmob: {c.get('Hardmob', 0)}",
+        flush=True,
+    )
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -161,7 +193,9 @@ TERMOS_LIQUIDIFICADOR = ("liquidificador", "liquidificadores", "mixer", "blender
 TERMOS_PARFUM = ("parfum", "parfuns", "perfume", "perfumes")
 TERMO_TRAVA_BRINQUEDOS_AGRUPADA = (
     "Brinquedo, lego, hot wheels, infantil, boneca, boneco, mini moto, "
-    "triciclo, carrinho elétrico, nerf, pelúcia"
+    "triciclo, carrinho elétrico, nerf, pelúcia, skatenet, patinete, skate, "
+    "patins, roller, bicicleta infantil, hoverboard, velocipede, gangorra, "
+    "escorregador, piscina infantil, barraca infantil"
 )
 TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
@@ -235,6 +269,27 @@ PALAVRAS_PRODUTO_IGNORADAS = {
     "link",
 }
 
+CHROME_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+}
+
 REEF_SESSION = requests.Session()
 REEF_SESSION.headers.update(
     {
@@ -248,52 +303,34 @@ TELEGRAM_SESSION = requests.Session()
 PROMOBIT_SESSION = requests.Session()
 PROMOBIT_SESSION.headers.update(
     {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "pt-BR,pt;q=0.9",
+        **CHROME_HEADERS,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": "https://www.promobit.com.br/",
     }
 )
 
 PAGE_SESSION = requests.Session()
 PAGE_SESSION.headers.update(
     {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "pt-BR,pt;q=0.9",
+        **CHROME_HEADERS,
+        "Referer": "https://www.google.com/",
     }
 )
 
 PELANDO_SESSION = requests.Session()
 PELANDO_SESSION.headers.update(
     {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0 Safari/537.36"
-        ),
-        "Accept": "application/json",
-        "Accept-Language": "pt-BR,pt;q=0.9",
+        **CHROME_HEADERS,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.pelando.com.br/",
     }
 )
 
 TELEGRAM_PUBLICO_SESSION = requests.Session()
 TELEGRAM_PUBLICO_SESSION.headers.update(
     {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml",
-        "Accept-Language": "pt-BR,pt;q=0.9",
+        **CHROME_HEADERS,
+        "Referer": "https://t.me/",
     }
 )
 
@@ -301,6 +338,35 @@ TELEGRAM_PUBLICO_SESSION.headers.update(
 def normalizar(texto):
     texto = unicodedata.normalize("NFKD", str(texto or ""))
     return "".join(c for c in texto if not unicodedata.combining(c)).lower()
+
+
+TERMOS_PARFUM_DIRETOS = (
+    "parfum", "perfume", "perfumes", "edp", "edt", "edc", "eau de parfum",
+    "eau de toilette", "eau de cologne", "colonia", "deo colonia",
+    "desodorante colonia", "fragrancia", "body splash",
+)
+TERMOS_PARFUM_MARCAS = (
+    "paco rabanne", "carolina herrera", "dior", "chanel", "malbec",
+    "eudora", "boticario", "natura",
+)
+
+
+def _titulo_eh_perfume(texto):
+    norm = re.sub(r"[^a-z0-9]+", " ", normalizar(texto)).strip()
+    if not norm:
+        return False
+    for termo in TERMOS_PARFUM_DIRETOS:
+        tn = re.sub(r"[^a-z0-9]+", " ", normalizar(termo)).strip()
+        if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+            return True
+    if "perfumaria" in norm or "parfumaria" in norm:
+        return True
+    if re.search(r"\b\d+\s*(?:ml|mililitros?)\b", norm):
+        for termo in TERMOS_PARFUM_MARCAS:
+            tn = re.sub(r"[^a-z0-9]+", " ", normalizar(termo)).strip()
+            if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+                return True
+    return False
 
 
 def para_numero(valor):
@@ -428,23 +494,32 @@ def carregar_config():
 
 
 def carregar_alertados():
-    dados = carregar_json(ALERTADOS_PATH, [])
-    if not isinstance(dados, list):
-        print("[AVISO] alertados.json inválido; iniciando uma nova lista.", file=sys.stderr)
-        return set()
-    return {str(item) for item in dados if item is not None}
+    dados = carregar_json(ALERTADOS_PATH, {})
+    hoje = _hoje_br()
+    if (
+        isinstance(dados, dict)
+        and dados.get("data") == hoje
+        and isinstance(dados.get("ids"), list)
+    ):
+        return {str(item) for item in dados.get("ids") if item is not None}
+    return set()
 
 
 def salvar_alertados(ids):
     temporario = ALERTADOS_PATH.with_name(ALERTADOS_PATH.name + ".tmp")
     with temporario.open("w", encoding="utf-8") as arquivo:
-        json.dump(sorted(ids), arquivo, ensure_ascii=False, indent=2)
+        json.dump(
+            {"data": _hoje_br(), "ids": sorted(str(i) for i in ids if i is not None)},
+            arquivo,
+            ensure_ascii=False,
+            indent=2,
+        )
         arquivo.write("\n")
     temporario.replace(ALERTADOS_PATH)
 
 
 def _carregar_enviados_hoje_mon():
-    hoje = time.strftime("%Y-%m-%d")
+    hoje = _hoje_br()
     dados = carregar_json(ENVIADOS_HOJE_MON_PATH, {})
     if not isinstance(dados, dict) or dados.get("data") != hoje:
         return {"data": hoje, "itens": {}}
@@ -455,6 +530,9 @@ def _carregar_enviados_hoje_mon():
 
 def _salvar_enviados_hoje_mon(dados):
     try:
+        if not isinstance(dados, dict):
+            dados = {"data": _hoje_br(), "itens": {}}
+        dados["data"] = _hoje_br()
         temporario = ENVIADOS_HOJE_MON_PATH.with_name(ENVIADOS_HOJE_MON_PATH.name + ".tmp")
         with temporario.open("w", encoding="utf-8") as arquivo:
             json.dump(dados, arquivo, ensure_ascii=False, indent=2)
@@ -565,7 +643,7 @@ def classificar_regras(titulo):
         limites.append(LIMITE_MICROONDAS)
     if any(termo in normal for termo in TERMOS_LIQUIDIFICADOR):
         limites.append(LIMITE_LIQUIDIFICADOR)
-    if any(termo in normal for termo in TERMOS_PARFUM):
+    if _titulo_eh_perfume(titulo) or any(termo in normal for termo in TERMOS_PARFUM):
         limites.append(LIMITE_PARFUM)
 
     return prioridade_notebook, (min(limites) if limites else None)
@@ -1316,18 +1394,128 @@ def promobit_requisitar(url):
 
 
 def promobit_extrair_next_data(texto):
-    encontrado = re.search(
-        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
-        texto,
-        re.DOTALL,
-    )
-    if not encontrado:
+    for encontrado in re.finditer(
+        r'<script\b([^>]*)>(.*?)</script>',
+        str(texto or ""),
+        re.DOTALL | re.IGNORECASE,
+    ):
+        attrs = encontrado.group(1).lower()
+        if "__next_data__" not in attrs and "application/json" not in attrs:
+            continue
+        try:
+            return json.loads(encontrado.group(2).strip())
+        except json.JSONDecodeError as erro:
+            print(f"[ERRO] Promobit JSON inválido: {erro}", file=sys.stderr)
+            continue
+    return None
+
+
+def _scripts_json_monitor(texto):
+    dados = []
+    for encontrado in re.finditer(
+        r'<script\b([^>]*)>(.*?)</script>',
+        str(texto or ""),
+        re.DOTALL | re.IGNORECASE,
+    ):
+        attrs = encontrado.group(1).lower()
+        if "ld+json" not in attrs and "__next_data__" not in attrs:
+            continue
+        corpo = encontrado.group(2).strip()
+        if not corpo:
+            continue
+        try:
+            obj = json.loads(corpo)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, (dict, list)):
+            dados.append(obj)
+    return dados
+
+
+def _percorrer_dicts_json(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for valor in obj.values():
+            yield from _percorrer_dicts_json(valor)
+    elif isinstance(obj, list):
+        for valor in obj:
+            yield from _percorrer_dicts_json(valor)
+
+
+def _preco_json_mon(valor):
+    if isinstance(valor, bool) or valor is None:
         return None
-    try:
-        return json.loads(encontrado.group(1))
-    except json.JSONDecodeError as erro:
-        print(f"[ERRO] Promobit JSON inválido: {erro}", file=sys.stderr)
+    if isinstance(valor, dict):
+        for chave in ("price", "amount", "value", "salePrice", "currentPrice", "lowPrice"):
+            preco = _preco_json_mon(valor.get(chave))
+            if preco is not None:
+                return preco
         return None
+    if isinstance(valor, (int, float)):
+        return float(valor) if float(valor) > 0 else None
+    preco = converter_preco_br(str(valor))
+    return preco if preco is not None and preco > 0 else None
+
+
+def _extrair_ofertas_promobit_json_alternativo(texto):
+    ofertas = []
+    vistos = set()
+    for raiz in _scripts_json_monitor(texto):
+        for d in _percorrer_dicts_json(raiz):
+            titulo = str(d.get("offerTitle") or d.get("title") or d.get("name") or "").strip()
+            if len(titulo) < 6:
+                continue
+            preco = None
+            for chave in ("offerPrice", "price", "offers", "preco", "salePrice"):
+                preco = _preco_json_mon(d.get(chave))
+                if preco is not None:
+                    break
+            if preco is None:
+                continue
+            slug = str(d.get("offerSlug") or d.get("slug") or "").strip()
+            url = str(d.get("permalink") or d.get("url") or d.get("offerUrl") or "").strip()
+            if not slug and url:
+                m_slug = re.search(r"/oferta/([^/?#]+)", url)
+                if m_slug:
+                    slug = m_slug.group(1)
+            if not slug:
+                continue
+            oferta_id = str(d.get("offerId") or d.get("id") or slug).strip()
+            if not oferta_id or oferta_id in vistos:
+                continue
+            vistos.add(oferta_id)
+            antigo = None
+            for chave in ("offerOldPrice", "originalPrice", "oldPrice", "listPrice"):
+                antigo = _preco_json_mon(d.get(chave))
+                if antigo is not None:
+                    break
+            loja_nome = str(d.get("storeName") or d.get("store") or d.get("merchant") or "").strip()
+            loja_slug = str(d.get("storeParam") or d.get("storeSlug") or "").strip().lower()
+            if not loja_slug:
+                for nome, slug_loja in PROMOBIT_LOJAS.items():
+                    if loja_nome and nome.lower() in loja_nome.lower():
+                        loja_slug = slug_loja
+                        loja_nome = nome
+                        break
+            foto = d.get("offerPhoto") or d.get("image") or d.get("photo") or ""
+            if isinstance(foto, dict):
+                foto = foto.get("url") or foto.get("src") or ""
+            ofertas.append({
+                "offerId": oferta_id,
+                "offerTitle": titulo,
+                "offerPrice": preco,
+                "offerOldPrice": antigo,
+                "offerSlug": slug,
+                "offerPhoto": foto,
+                "storeName": loja_nome,
+                "storeParam": loja_slug,
+                "categoryId": d.get("categoryId"),
+                "categoryName": d.get("categoryName") or "Categoria não informada",
+                "offerStatusName": d.get("offerStatusName") or "ativa",
+                "offerPriceType": d.get("offerPriceType") or "NORMAL",
+                "offerCoupon": d.get("offerCoupon") or d.get("coupon") or "",
+            })
+    return ofertas
 
 
 def urls_promobit(config):
@@ -1357,31 +1545,37 @@ def coletar_ofertas_promobit(config):
         if not texto:
             continue
 
-        dados = promobit_extrair_next_data(texto)
-        if not isinstance(dados, dict):
-            print(f"[AVISO] Promobit sem __NEXT_DATA__: {url}", file=sys.stderr)
-            continue
-
-        props = dados.get("props")
-        if not isinstance(props, dict):
-            props = {}
-        page_props = props.get("pageProps")
-        if not isinstance(page_props, dict):
-            page_props = {}
-
-        grupos = []
-        server_offers = page_props.get("serverOffers")
-        if isinstance(server_offers, dict):
-            grupos.append(server_offers.get("offers"))
-        grupos.append(page_props.get("serverFeaturedOffers"))
-
         total_pagina = 0
-        for grupo in grupos:
-            if not isinstance(grupo, list):
-                continue
-            for oferta in grupo:
-                if not isinstance(oferta, dict):
+        dados = promobit_extrair_next_data(texto)
+        if isinstance(dados, dict):
+            props = dados.get("props")
+            if not isinstance(props, dict):
+                props = {}
+            page_props = props.get("pageProps")
+            if not isinstance(page_props, dict):
+                page_props = {}
+
+            grupos = []
+            server_offers = page_props.get("serverOffers")
+            if isinstance(server_offers, dict):
+                grupos.append(server_offers.get("offers"))
+            grupos.append(page_props.get("serverFeaturedOffers"))
+
+            for grupo in grupos:
+                if not isinstance(grupo, list):
                     continue
+                for oferta in grupo:
+                    if not isinstance(oferta, dict):
+                        continue
+                    oferta_id = str(oferta.get("offerId") or "").strip()
+                    if not oferta_id or oferta_id in vistos:
+                        continue
+                    vistos.add(oferta_id)
+                    ofertas.append(oferta)
+                    total_pagina += 1
+
+        if total_pagina == 0:
+            for oferta in _extrair_ofertas_promobit_json_alternativo(texto):
                 oferta_id = str(oferta.get("offerId") or "").strip()
                 if not oferta_id or oferta_id in vistos:
                     continue
@@ -1389,6 +1583,8 @@ def coletar_ofertas_promobit(config):
                 ofertas.append(oferta)
                 total_pagina += 1
 
+        if total_pagina == 0:
+            print(f"[AVISO] Promobit sem __NEXT_DATA__/JSON-LD: {url}", file=sys.stderr)
         print(f"[INFO] Promobit {url}: {total_pagina} oferta(s)")
 
     return ofertas
@@ -2847,6 +3043,7 @@ def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
         if avaliado is not None:
             candidatos.append(avaliado)
 
+    _registrar_busca_internet_mon("Promobit", len(candidatos))
     candidatos.sort(
         key=lambda candidato: (
             bool(candidato[0].get("prioridade_maxima")),
@@ -2897,6 +3094,7 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
         if not ja_alertado(item, alertados):
             candidatos.append((item, desconto))
 
+    _registrar_busca_internet_mon("Pelando", len(candidatos))
     candidatos.sort(
         key=lambda candidato: (
             bool(candidato[0].get("prioridade_maxima")),
@@ -3162,6 +3360,7 @@ def _executar_ciclo_monitor():
         print("[ERRO] Nenhuma fonte de dados foi executada.", file=sys.stderr)
         return 1
 
+    _log_busca_internet_mon()
     print(f"[INFO] Finalizado: {total_alertas} alerta(s) enviado(s).")
     return 0
 
@@ -3176,12 +3375,13 @@ KABUM_API_OPENBOX = (
 KABUM_INTERVALO_SEGUNDOS = 240
 KABUM_TIMEOUT = 10.0
 KABUM_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
+    **CHROME_HEADERS,
     "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "pt-BR,pt;q=0.9",
+    "Referer": "https://www.kabum.com.br/",
+    "Origin": "https://www.kabum.com.br",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
 }
 KABUM_RUIDO_MODELO = {
     "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "no", "na",
@@ -3342,8 +3542,16 @@ def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
 _SINONIMOS_TRAVAS_MONITOR = {
     "micro ondas": ("micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas"),
     "liquidificador": ("liquidificador", "liquidificadores", "mixer", "blender"),
-    "parfum": ("parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia"),
-    "perfume": ("perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia"),
+    "parfum": (
+        "parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia",
+        "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
+        "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+    ),
+    "perfume": (
+        "perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia",
+        "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
+        "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+    ),
     "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
     "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
     "jogos de pc": ("jogo", "jogos", "game", "games", "jogos de pc", "midia fisica", "dlc", "gift card", "steam", "nuuvem", "epic games", "ea fc", "fifa", "gta", "resident evil"),
@@ -3356,7 +3564,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
-    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil"),
+    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil", "skatenet", "patinete", "skate", "patins", "roller", "bicicleta infantil", "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil", "barraca infantil"),
     "comida limpeza": ("comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante", "papel higienico", "produto de limpeza", "limpeza"),
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
@@ -3377,6 +3585,8 @@ def _kabum_termo_combina(termo, texto_norm):
         tn = re.sub(r"[^a-z0-9]+", " ", normalizar(parte)).strip()
         if not tn:
             continue
+        if tn in ("parfum", "perfume", "perfumes", "parfuns") and _titulo_eh_perfume(texto_norm):
+            return True
         candidatos = [tn, *(re.sub(r"[^a-z0-9]+", " ", normalizar(s)).strip() for s in _SINONIMOS_TRAVAS_MONITOR.get(tn, ()))]
         for cand in candidatos:
             if cand and re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
@@ -3485,7 +3695,7 @@ def _kabum_consultar_dedup(catalogo, chat_id, canonical_id, aliases, preco):
     if not isinstance(bucket, dict):
         bucket = {}
         catalogo[str(chat_id)] = bucket
-    hoje = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    hoje = _hoje_br()
     for chave in list(bucket.keys()):
         info = bucket.get(chave)
         if not isinstance(info, dict) or info.get("dia") != hoje:
@@ -3536,7 +3746,7 @@ def _kabum_reservar_envio(catalogo, chat_id, canonical_id, preco, aliases):
     bucket[str(canonical_id)] = {
         "preco": float(preco),
         "message_id": None,
-        "dia": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "dia": _hoje_br(),
         "ts": reserva["ts"],
         "aliases": [str(a) for a in aliases or [] if a and a != canonical_id],
         "status": "em_envio",
@@ -3576,7 +3786,7 @@ def _kabum_registrar_envio(catalogo, chat_id, canonical_id, preco, message_id, a
     bucket[str(canonical_id)] = {
         "preco": float(preco),
         "message_id": int(message_id) if message_id else None,
-        "dia": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "dia": _hoje_br(),
         "ts": time.time(),
         "aliases": [str(a) for a in aliases or [] if a and a != canonical_id],
         "status": "enviado",
@@ -3624,6 +3834,8 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
     while True:
         try:
             itens = await coletar_ofertas_kabum_async(timeout=timeout)
+            _registrar_busca_internet_mon("KaBuM", len(itens or []))
+            _log_busca_internet_mon()
             async with LOCK:
                 catalogo = _kabum_catalogo_carregar()
                 for item in itens or []:
