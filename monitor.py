@@ -1968,6 +1968,103 @@ def coletar_ofertas_pelando():
     return ofertas
 
 
+def coletar_ofertas_adrenaline():
+    """Coleta ofertas do feed RSS do Adrenaline For Sale.
+    Timeout de 4s para nao pesar na RAM do Render."""
+    url = "https://forum.adrenaline.com.br/forums/for-sale.221/index.rss"
+    try:
+        import feedparser
+        feed = feedparser.parse(url, timeout=4.0)
+        ofertas = []
+        if feed.bozo:
+            return ofertas
+        for entry in feed.entries:
+            try:
+                titulo = str(entry.get("title") or "").strip()
+                link = str(entry.get("link") or "").strip()
+                if not titulo or not link:
+                    continue
+                # Extrair preco do titulo se houver
+                preco = None
+                m = re.search(r"r\$\s*([0-9.,]+)", titulo)
+                if m:
+                    preco = converter_preco_br(m.group(1))
+                # Extrair imagem
+                imagem = entry.get("image") or entry.get("enclosure")
+                if isinstance(imagem, dict):
+                    imagem = imagem.get("link") or imagem.get("href")
+                elif isinstance(imagem, str):
+                    imagem = imagem
+                else:
+                    imagem = None
+                ofertas.append({
+                    "title": titulo,
+                    "link": link,
+                    "price": preco,
+                    "image": imagem,
+                    "source": "adrenaline",
+                })
+            except Exception:
+                continue
+        return ofertas
+    except Exception:
+        return []
+
+
+def coletar_ofertas_pechinchou():
+    """Coleta ofertas recentes do Pechinchou.com.br.
+    Timeout de 4s para nao pesar na RAM do Render."""
+    try:
+        resposta = PAGE_SESSION.get("https://pechinchou.com.br/", timeout=4.0)
+        if resposta.status_code != 200:
+            return []
+        texto = resposta.text or ""
+        ofertas = []
+        # Extrair blocos de ofertas (procurar por estruturas de produto)
+        for match in re.finditer(
+            r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+            texto,
+            re.DOTALL | re.IGNORECASE,
+        ):
+            bloco = match.group(1)
+            try:
+                # Extrair titulo
+                titulo_match = re.search(
+                    r'<[^>]+class="[^"]*title[^"]*"[^>]*>(.*?)</[^>]+>',
+                    bloco,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                if not titulo or len(titulo) < 6:
+                    continue
+                # Extrair link da loja
+                link_match = re.search(
+                    r'href="([^"]+)"',
+                    bloco,
+                )
+                link = str(link_match.group(1)).strip() if link_match else ""
+                if not link:
+                    continue
+                # Extrair preco
+                preco_match = re.search(
+                    r'R\$\s*([0-9.,]+)',
+                    bloco,
+                )
+                preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                ofertas.append({
+                    "title": titulo,
+                    "link": link,
+                    "price": preco,
+                    "image": None,
+                    "source": "pechinchou",
+                })
+            except Exception:
+                continue
+        return ofertas
+    except Exception:
+        return []
+
+
 def avaliar_oferta_pelando(oferta):
     titulo = str(oferta.get("title") or "").strip()
     preco = preco_flexivel(oferta.get("price"))
