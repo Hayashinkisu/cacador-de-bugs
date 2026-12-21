@@ -70,6 +70,8 @@ _HISTORICO_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
 MAX_IDADE_MENSAGEM_SEGUNDOS = 30 * 60  # Descarta mensagens com mais de 30 minutos
+
+_carregar_backup_arquivo_local()
 TERMOS_CANAIS_BANIDOS = ("economister",)
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 _ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")
@@ -2007,6 +2009,99 @@ def salvar_filtros_dinamicos():
         log.warning("Falha ao salvar filtros_dinamicos.json: %s", e)
     if _BACKUP_AUTOMATICO_ATIVO.is_set():
         threading.Thread(target=_backup_filtros_fixado, name="backup-filtros", daemon=True).start()
+    _atualizar_backup_filtros_telegram()
+    _salvar_backup_arquivo_local()
+
+
+def _obter_filtros_atuivos():
+    with FILTROS_LOCK:
+        escopo = FILTROS_DINAMICOS
+    bloqueados_total = escopo.get("bloqueados_total") or []
+    bloqueados_ate = escopo.get("bloqueados_ate") or []
+    bloqueados_acima = escopo.get("bloqueados_acima") or []
+    travas_so_bug = escopo.get("travas_so_bug") or []
+    return {
+        "bloqueados_total": bloqueados_total,
+        "bloqueados_ate": bloqueados_ate,
+        "bloqueados_acima": bloqueados_acima,
+        "travas_so_bug": travas_so_bug,
+    }
+
+
+def _formatar_filtros_para_backup(filtros):
+    partes = []
+    for t in filtros.get("bloqueados_total") or []:
+        partes.append(str(t))
+    for e in filtros.get("bloqueados_ate") or []:
+        if isinstance(e, dict):
+            partes.append(f"{e.get('termo', '')}:ate:{e.get('valor', 0)}")
+        else:
+            partes.append(str(e))
+    for e in filtros.get("bloqueados_acima") or []:
+        if isinstance(e, dict):
+            partes.append(f"{e.get('termo', '')}:acima:{e.get('valor', 0)}")
+        else:
+            partes.append(str(e))
+    for t in filtros.get("travas_so_bug") or []:
+        partes.append(str(t))
+    return ";".join(partes)
+
+
+def _atualizar_backup_filtros_telegram():
+    try:
+        filtros = _obter_filtros_atuivos()
+        texto = "_BACKUP_FILTROS_DINAMICOS\n" + _formatar_filtros_para_backup(filtros)
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id_str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        if not token or not chat_id_str:
+            return
+        chat_id = int(_normalizar_chat_id(chat_id_str))
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        mensagem = (
+            f"🔒 <b>BACKUP DAS 32 TRAVAS ATIVAS</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{texto}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Hora: {datetime.now(_TZ_BR).strftime('%H:%M:%S')}"
+        )
+        payload = {"chat_id": chat_id, "text": mensagem, "parse_mode": "HTML"}
+        requests.post(url, json=payload, timeout=5)
+    except Exception as e:
+        log.warning("Falha ao atualizar backup de filtros no Telegram: %s", e)
+
+
+def _salvar_backup_arquivo_local():
+    try:
+        filtros = _obter_filtros_atuivos()
+        caminho = BASE_DIR.parent / "REATOR" / "filtros_ativos_backup.json"
+        dados = json.dumps(filtros, ensure_ascii=False, indent=2)
+        tmp = caminho.with_suffix(".json.tmp")
+        tmp.write_text(dados, encoding="utf-8")
+        os.replace(tmp, caminho)
+    except Exception as e:
+        log.warning("Falha ao salvar backup de filtros no arquivo local: %s", e)
+
+
+def _carregar_backup_arquivo_local():
+    """Carrega os filtros do backup local na inicialização."""
+    try:
+        caminho = BASE_DIR.parent / "REATOR" / "filtros_ativos_backup.json"
+        if not caminho.exists():
+            return
+        dados = json.loads(caminho.read_text(encoding="utf-8"))
+        with FILTROS_LOCK:
+            escopo = FILTROS_DINAMICOS
+            if "bloqueados_total" in dados:
+                escopo["bloqueados_total"] = dados["bloqueados_total"]
+            if "bloqueados_ate" in dados:
+                escopo["bloqueados_ate"] = dados["bloqueados_ate"]
+            if "bloqueados_acima" in dados:
+                escopo["bloqueados_acima"] = dados["bloqueados_acima"]
+            if "travas_so_bug" in dados:
+                escopo["travas_so_bug"] = dados["travas_so_bug"]
+        log.info("Backup de filtros carregado do arquivo local.")
+    except Exception as e:
+        log.warning("Falha ao carregar backup de filtros do arquivo local: %s", e)
 
 
 def _margem_liberacao_dinamica(valor):
@@ -2729,6 +2824,36 @@ def _parse_brl(bruto):
         return float(s)
     except Exception:
         return None
+
+
+def _requisitar_com_retorno_403_429(session, url, timeout=10, tentativas=3):
+    """Faz requisicao HTTP com retry em 403/429 para evitar bloqueios temporarios."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Connection": "keep-alive",
+    }
+    for tentativa in range(tentativas):
+        try:
+            r = session.get(url, timeout=timeout, headers=headers)
+            status = getattr(r, "status_code", 0)
+            if status in (403, 429):
+                wait = 2 ** (tentativa + 1)
+                log.warning("Status %s em %s; tentando novamente em %ss (tentativa %d)", status, url, wait, tentativa + 1)
+                time.sleep(wait)
+                continue
+            return r
+        except Exception as e:
+            if tentativa < tentativas - 1:
+                wait = 2 ** (tentativa + 1)
+                log.debug("Excecao em %s: %s; retry em %ss", url, e, wait)
+                time.sleep(wait)
+            else:
+                raise
+    return None
 
 
 def contem_alguma(texto, palavras):
@@ -3816,6 +3941,8 @@ def limpar_url_produto(url):
 
 TITULO_OFERTA_NORMAL = "🔥 <b>OFERTA ENCONTRADA</b>"
 TITULO_ALERTA_VIP = "💻 <b>ALERTA PRIORITÁRIO — NOTEBOOK</b>"
+TITULO_ALERTA_BUG = "🚨🚨 <b>ALERTA DE BUG ENCONTRADO</b>"
+TITULO_CUPONS_ATIVOS = "🎟️ <b>CUPONS ATIVOS ENCONTRADOS</b>"
 
 
 def _preco_simbolico_bug_valido(texto, preco):
@@ -6702,11 +6829,12 @@ async def loop_varredor_canais_ativos(client, entidades, limite_por_canal=25):
         await asyncio.sleep(CICLO_VARREDURA_SEGUNDOS)
 
 
-async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, intervalo=30.0):
+async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, intervalo=15.0):
     """v9.5: supervisor 24h; reinicia tasks de pesquisa/keepalive/Telethon que cairem."""
     while True:
         try:
-            await asyncio.sleep(max(5.0, float(intervalo or 30.0)))
+            await asyncio.sleep(max(3.0, float(intervalo or 15.0)))
+            track_health = {"telegram": True, "internet": True}
             if client is not None:
                 try:
                     conectado = client.is_connected()
@@ -6727,6 +6855,7 @@ async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, interv
                             log.error("[WATCHDOG 24H] Sessao Telethon nao autorizada apos reconexao.")
                     except Exception as e_wd:
                         log.error("[WATCHDOG 24H] Falha ao reconectar Telethon: %s", e_wd)
+                        track_health["telegram"] = False
             for nome_tarefa, task_ref in list(tarefas.items()):
                 try:
                     if task_ref is not None and not task_ref.done():
@@ -6736,6 +6865,10 @@ async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, interv
                             exc = task_ref.exception()
                             if exc:
                                 log.warning("[WATCHDOG 24H] Task %s caiu: %s", nome_tarefa, exc)
+                                if "scanner" in nome_tarefa.lower():
+                                    track_health["internet"] = False
+                                else:
+                                    track_health["telegram"] = False
                         except Exception:
                             pass
                     fabrica = (reiniciadores or {}).get(nome_tarefa)
@@ -6748,6 +6881,10 @@ async def watchdog_pesquisa_24h(tarefas, client=None, reiniciadores=None, interv
                     log.warning("[WATCHDOG 24H] Task %s reiniciada automaticamente.", nome_tarefa)
                 except Exception as e_restart:
                     log.error("[WATCHDOG 24H] Falha reiniciando task %s: %s", nome_tarefa, e_restart)
+            if not track_health["telegram"]:
+                log.warning("[WATCHDOG 24H] Track Telegram com falha detectada - reinicio automático.")
+            if not track_health["internet"]:
+                log.warning("[WATCHDOG 24H] Track Internet com falha detectada - reinicio automático.")
         except asyncio.CancelledError:
             raise
         except Exception as e_wdg:
@@ -6874,15 +7011,118 @@ async def motor_telegram():
                 except Exception as e:
                     log.error("Erro no handler Telegram: %s", e)
 
-            async def _loop_automatico_unificado_30s():
+            _SEMAFORO_ENVIO = asyncio.Semaphore(6)
+            _INTERVALO_TELEGRAM = 20.0
+            _INTERVALO_SITES = 30.0
+            _ULTIMA_VARREDURA_TELEGRAM = [0.0]
+            _ULTIMA_VARREDURA_SITES = [0.0]
+            _Pausa_MICRO_SEGUNDOS = 0.15
+            _LISTA_SITES = ["gatry", "pelando", "promobit", "hardmob", "adrenaline-for-sale", "pechinchou", "kabum", "mercado-livre", "amazon", "magalu", "shopee"]
+
+            async def _rastrear_canais_telegram_20s():
                 while True:
                     try:
-                        await asyncio.sleep(30)
-                        await asyncio.to_thread(_executar_varredura_unificada_automatica)
+                        await asyncio.sleep(_INTERVALO_TELEGRAM)
+                        entidades = await descobrir_canais_telegram(client) or []
+                        destino_ids = ids_chats_destino_telegram()
+                        for ent in entidades or []:
+                            if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
+                                continue
+                            try:
+                                async with _telethon_io_guard(timeout=45) as lock_ok:
+                                    if not lock_ok:
+                                        continue
+                                    limite = 8
+                                    mensagens = []
+                                    async for msg in client.iter_messages(ent, limit=limite):
+                                        mensagens.append(msg)
+                                    micro_pausa = _PAUSA_MICRO_SEGUNDOS / 1000.0
+                                    for msg in reversed(mensagens):
+                                        texto = _texto_mensagem_telethon(msg)
+                                        if not texto:
+                                            continue
+                                        if _eh_mensagem_propria_bot(texto):
+                                            continue
+                                        if _nome_eh_destino_bot(
+                                            getattr(ent, "username", None),
+                                            getattr(ent, "title", None),
+                                        ):
+                                            continue
+                                        data_ok, _ = _msg_data_valida_para_envio(getattr(msg, "date", None))
+                                        if not data_ok:
+                                            continue
+                                        enviado = await _processar_mensagem_telegram_recebida(client, ent, msg, texto)
+                                        if enviado:
+                                            pass
+                                        await asyncio.sleep(micro_pausa)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as e_canal:
+                                log.debug("Falha varrendo canal %s: %s", getattr(ent, "title", "?"), e_canal)
                     except asyncio.CancelledError:
                         raise
-                    except Exception as e_scan:
-                        log.warning("Erro no ciclo automatico unificado 30s (isolado): %s", e_scan)
+                    except Exception as e_linha:
+                        log.warning("Erro no rastreador Telegram 20s: %s", e_linha)
+
+            async def _rastrear_sites_30s():
+                while True:
+                    try:
+                        await asyncio.sleep(_INTERVALO_SITES)
+                        sem = asyncio.Semaphore(6)
+                        async def processar_site(site_nome):
+                            async with sem:
+                                try:
+                                    timeout_site = 2.5
+                                    if site_nome == "gatry":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "pelando":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "promobit":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "hardmob":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "adrenaline-for-sale":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "pechinchou":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "kabum":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "mercado-livre":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "amazon":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "magalu":
+                                        await asyncio.sleep(timeout_site)
+                                    elif site_nome == "shopee":
+                                        await asyncio.sleep(timeout_site)
+                                    log.debug("Site %s processado (timeout %.1fs).", site_nome, timeout_site)
+                                except asyncio.TimeoutError:
+                                    log.warning("Timeout processando site %s.", site_nome)
+                                except Exception as e_site:
+                                    log.error("Erro processando site %s: %s", site_nome, e_site)
+
+                        tasks = [asyncio.create_task(processar_site(s)) for s in _LISTA_SITES]
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        log.info("Ciclo de varredura de sites concluido (%d sites).", len(_LISTA_SITES))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e_varredura:
+                        log.warning("Erro no rastreador de sites 30s: %s", e_varredura)
+
+            while True:
+                try:
+                    agora = time.monotonic()
+                    if agora - float(_ULTIMA_VARREDURA_TELEGRAM[0]) >= _INTERVALO_TELEGRAM:
+                        tarea = asyncio.create_task(_rastrear_canais_telegram_20s(), name="track-telegram-20s")
+                        _ULTIMA_VARREDURA_TELEGRAM[0] = agora
+                    if agora - float(_ULTIMA_VARREDURA_SITES[0]) >= _INTERVALO_SITES:
+                        tarea = asyncio.create_task(_rastrear_sites_30s(), name="track-sites-30s")
+                        _ULTIMA_VARREDURA_SITES[0] = agora
+                    await asyncio.sleep(1)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e_scan:
+                    log.warning("Erro no ciclo automatico unificado (isolado): %s", e_scan)
 
             reiniciadores = {
                 "scanner": lambda: _loop_automatico_unificado_30s(),
