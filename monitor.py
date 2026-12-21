@@ -159,6 +159,10 @@ LIMITE_PARFUM = 100.0
 TERMOS_MICROONDAS = ("micro-ondas", "microondas", "micro ondas", "forno de microondas")
 TERMOS_LIQUIDIFICADOR = ("liquidificador", "liquidificadores", "mixer", "blender")
 TERMOS_PARFUM = ("parfum", "parfuns", "perfume", "perfumes")
+TERMO_TRAVA_BRINQUEDOS_AGRUPADA = (
+    "Brinquedo, lego, hot wheels, infantil, boneca, boneco, mini moto, "
+    "triciclo, carrinho elétrico, nerf, pelúcia"
+)
 TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
     {"termo": "Liquidificador", "modo": "ate", "valor": 100.0},
@@ -176,7 +180,7 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Fechadura Digital", "modo": "bug"},
     {"termo": "Cafeteira", "modo": "bug"},
     {"termo": "Livro", "modo": "bug"},
-    {"termo": "Brinquedo", "modo": "bug"},
+    {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
     {"termo": "Comida/Limpeza", "modo": "bug"},
     {"termo": "Ventoinha", "modo": "bug"},
     {"termo": "Ventilador", "modo": "bug"},
@@ -3340,7 +3344,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
-    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro"),
+    "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil"),
     "comida limpeza": ("comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado", "chocolate", "cafe", "arroz", "feijao", "leite", "whey", "creatina", "cerveja", "refrigerante", "saco de lixo", "lixo", "detergente", "sabao", "amaciante", "papel higienico", "produto de limpeza", "limpeza"),
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
@@ -3357,13 +3361,14 @@ _SINONIMOS_TRAVAS_MONITOR = {
 
 
 def _kabum_termo_combina(termo, texto_norm):
-    tn = re.sub(r"[^a-z0-9]+", " ", normalizar(str(termo or ""))).strip()
-    if not tn:
-        return False
-    candidatos = [tn, *(re.sub(r"[^a-z0-9]+", " ", normalizar(s)).strip() for s in _SINONIMOS_TRAVAS_MONITOR.get(tn, ()))]
-    for cand in candidatos:
-        if cand and re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
-            return True
+    for parte in [p.strip() for p in str(termo or "").split(",") if p.strip()]:
+        tn = re.sub(r"[^a-z0-9]+", " ", normalizar(parte)).strip()
+        if not tn:
+            continue
+        candidatos = [tn, *(re.sub(r"[^a-z0-9]+", " ", normalizar(s)).strip() for s in _SINONIMOS_TRAVAS_MONITOR.get(tn, ()))]
+        for cand in candidatos:
+            if cand and re.search(r"(?<![a-z0-9])" + re.escape(cand) + r"(?:s|es)?(?![a-z0-9])", texto_norm):
+                return True
     return False
 
 
@@ -3387,8 +3392,6 @@ def _kabum_passa_travas(item):
         return False, "sem_preco"
     if titulo_ignorado(titulo) or titulo_generico(titulo):
         return False, "titulo_ignorado"
-    if not preco_dentro_limite(titulo, preco):
-        return False, "limite_categoria"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
     if _kabum_termo_combina("brinquedo", texto_norm):
         original_brinq = para_numero(item.get("original_price"))
@@ -3397,6 +3400,8 @@ def _kabum_passa_travas(item):
             desconto_brinq = (original_brinq - preco) / original_brinq * 100.0
         if desconto_brinq is None or desconto_brinq < LIMIAR_DESCONTO_SO_BUG_MONITOR:
             return False, "bloqueado_trava_so_bug"
+    if not preco_dentro_limite(titulo, preco):
+        return False, "limite_categoria"
     filtros = _kabum_listas_filtros_dinamicos()
     for termo in filtros.get("total") or []:
         if _kabum_termo_combina(termo, texto_norm):

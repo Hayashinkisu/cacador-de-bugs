@@ -628,7 +628,7 @@ _SINONIMOS_TRAVAS_SISTEMA = {
         "brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf",
         "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "playmobil",
         "mini moto", "moto eletrica infantil", "triciclo infantil", "carrinho eletrico",
-        "pista infantil", "jogo de tabuleiro",
+        "pista infantil", "jogo de tabuleiro", "infantil", "triciclo",
     ),
     "comida limpeza": (
         "comida", "comidas", "alimento", "alimentos", "biscoito", "bolacha", "achocolatado",
@@ -670,7 +670,8 @@ def _trava_sistema_do_titulo(titulo):
     for padrao in _TRAVAS_SISTEMA_PADRAO:
         termo = str(padrao.get("termo") or "").strip()
         tn = _normalizar_para_termos(termo)
-        sinonimos = [termo, *_SINONIMOS_TRAVAS_SISTEMA.get(tn, ())]
+        partes = [p.strip() for p in str(termo).split(",") if p.strip()]
+        sinonimos = [termo, *partes, *_SINONIMOS_TRAVAS_SISTEMA.get(tn, ())]
         try:
             if _contem_termo(texto, sinonimos):
                 return padrao
@@ -1166,6 +1167,11 @@ def _contem_termo(texto, termos):
     return False
 
 
+TERMO_TRAVA_BRINQUEDOS_AGRUPADA = (
+    "Brinquedo, lego, hot wheels, infantil, boneca, boneco, mini moto, "
+    "triciclo, carrinho elétrico, nerf, pelúcia"
+)
+
 _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
     {"termo": "Liquidificador", "modo": "ate", "valor": 100.0},
@@ -1183,7 +1189,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Fechadura Digital", "modo": "bug"},
     {"termo": "Cafeteira", "modo": "bug"},
     {"termo": "Livro", "modo": "bug"},
-    {"termo": "Brinquedo", "modo": "bug"},
+    {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
     {"termo": "Comida/Limpeza", "modo": "bug"},
     {"termo": "Ventoinha", "modo": "bug"},
     {"termo": "Ventilador", "modo": "bug"},
@@ -1250,6 +1256,22 @@ def _normalizar_lista_termos(valor):
         if termo and termo not in termos:
             termos.append(termo)
     return termos
+
+
+def _normalizar_lista_travas_so_bug(valor):
+    termos = _normalizar_lista_termos(valor)
+    grupo_norm = _normalizar_para_termos(TERMO_TRAVA_BRINQUEDOS_AGRUPADA)
+    saida = []
+    tem_brinquedo = False
+    for termo in termos:
+        tn = _normalizar_para_termos(termo)
+        if tn == "brinquedo" or tn == grupo_norm:
+            tem_brinquedo = True
+            continue
+        saida.append(termo)
+    if tem_brinquedo:
+        saida.append(TERMO_TRAVA_BRINQUEDOS_AGRUPADA)
+    return saida
 
 
 def _normalizar_lista_limites(valor):
@@ -1333,7 +1355,7 @@ def _normalizar_filtros_escopo(dados):
     base["bloqueados_acima"] = _normalizar_lista_limites(dados.get("bloqueados_acima"))
     base["desativados_temporarios"] = _normalizar_desativados(dados.get("desativados_temporarios"))
     base["liberados_override"] = _normalizar_lista_termos(dados.get("liberados_override"))
-    base["travas_so_bug"] = _normalizar_lista_termos(dados.get("travas_so_bug"))
+    base["travas_so_bug"] = _normalizar_lista_travas_so_bug(dados.get("travas_so_bug"))
     alertas = dados.get("alertas_monitorados")
     if isinstance(alertas, list):
         base["alertas_monitorados"] = [dict(a) for a in alertas if isinstance(a, dict)]
@@ -1736,7 +1758,8 @@ def _termo_dyn_e_fone(termo):
 def _termo_dyn_combina(termo, texto):
     """v8.7: travas de jogos (ex: 'jogos de pc') casam tambem com plataformas/lojas/titulos.
     v9.0: trava 'Fone de Ouvido' casa com fone/earbuds/tws."""
-    if _contem_termo(texto, [termo]):
+    partes = [p.strip() for p in str(termo or "").split(",") if p.strip()]
+    if _contem_termo(texto, partes or [termo]):
         return True
     if _termo_dyn_e_fone(termo) and _contem_termo(texto, TERMOS_FONE_BLOQUEIO):
         return True
@@ -10652,7 +10675,8 @@ def _sincronizar_travas_padrao_escopo(escopo):
         for entrada in escopo.get(chave) or []:
             if isinstance(entrada, dict):
                 dyn.add(_normalizar_para_termos(entrada.get("termo")))
-    so_bug = [str(x) for x in (escopo.get("travas_so_bug") or []) if str(x or "").strip()]
+    so_bug = _normalizar_lista_travas_so_bug(escopo.get("travas_so_bug") or [])
+    escopo["travas_so_bug"] = so_bug
     so_bug_norm = {_normalizar_para_termos(x) for x in so_bug}
     alterou = False
     for padrao in _TRAVAS_SISTEMA_PADRAO:
@@ -11891,7 +11915,7 @@ def _montar_itens_travas_e_bloqueios(chat_id=None):
             "edit_cb": f"edit_alerta:{a['aid']}",
             "del_cb": f"del_alerta:{a['aid']}",
         })
-    for termo_so_bug in dados.get("travas_so_bug") or []:
+    for termo_so_bug in _normalizar_lista_travas_so_bug(dados.get("travas_so_bug") or []):
         tn = _normalizar_para_termos(termo_so_bug)
         if not tn or tn in liberados or tn in termos_dyn or tn in vistos:
             continue
