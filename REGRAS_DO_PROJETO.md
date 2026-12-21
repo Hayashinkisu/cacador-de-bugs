@@ -4,8 +4,8 @@
 - **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS):** Nenhuma oferta de nenhuma fonte (canais Telegram, Mercado Livre, KaBuM!, Gatry, Pelando, Promobit, Hardmob ou Varredura Manual) pode ser enviada sem passar antes pela validação completa de `🔒 Travas & Bloqueios` (todas as 29 travas padrão + travas dinâmicas do usuário).
 - **LEI PÉTREA 2 (ZERO REPETIÇÃO — SÓ REENVIA SE PREÇO NUMÉRICO BAIXAR, APAGANDO A ANTERIOR):** É estritamente proibido repetir qualquer promoção já enviada no mesmo dia (por ID da loja, URL limpa ou título normalizado), especialmente se vier sem preço (`Preço no link` / `preco <= 0`). A ÚNICA exceção permitida é quando o mesmo produto voltar com **preço numérico confirmado menor** (`preco_atual > 0` e `preco_atual <= preco_anterior * 0.95`), caso em que o bot **DEVE apagar a mensagem anterior (`delete_message`)** antes de enviar a nova com o valor atualizado.
 - **LEI PÉTREA 3 (NUNCA LER O PRÓPRIO GRUPO NEM MENSAGENS DO BOT):** O bot nunca lê mensagens dos grupos de destino (`Promos`, `Promos doida`, `@Promos`, `CHAT_ID`) nem mensagens próprias, e nunca exibe `(Canal: @Promos)`.
-- **LEI PÉTREA 4 (DESIGN PADRÃO IMUTÁVEL — SEMPRE COM FOTO + LEGENDA LIMPA):** Nunca altere o layout acordado das notificações: **Foto do produto** (buscar `og:image` / imagem da página da loja se a fonte não trouxer foto) + legenda limpa exatamente nesta ordem:
-  `🔥 OFERTA ENCONTRADA`
+- **LEI P?TREA 4 (DESIGN PADR?O IMUT?VEL ? FOTO 100% OBRIGAT?RIA + LEGENDA LIMPA):** **NENHUMA oferta pode ser enviada sem foto (`send_photo` obrigat?rio).** Se n?o houver foto v?lida (fonte, `og:image`/`twitter:image` da loja, ou API do Mercado Livre para `pictures/thumbnail`), a oferta deve ser **descartada** (nunca `send_message` sem foto). Links do AliExpress devem ser cortados no `.html` (sem `?invitationCode`/tracking). Legenda limpa exatamente nesta ordem:
+  `?? OFERTA ENCONTRADA`
   `<Nome limpo do produto>`
   
   `R$ <Valor>`
