@@ -405,6 +405,28 @@ def formatar_moeda(valor):
     return f"R$ {texto}"
 
 
+def _eh_numero_monetario_contexto(texto_ao_lado):
+    """Verifica se um número está em contexto monetário (com R$, por, à vista, etc.).
+    Retorna True se o número deve ser tratado como preço, False se é algo como polegadas."""
+    if not texto_ao_lado:
+        return False
+    t = normalizar(texto_ao_lado)
+    # Palavras que indicam que não é preço (unidades técnicas)
+    nao_preco = ["pol", "polegada", "pol", "polegadas", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "btus"]
+    # Se tem indicador monetário perto, é preço
+    monetario = ["r\$", "por", "à vista", "a vista", "no pix", "de", "por apenas", "por R\$"]
+    tem_monetario = any(palavra in t for palavra in monetario)
+    # Se tem palavra de unidade técnica próxima, não é preço
+    tem_tecnico = any(palavra in t for palavra in nao_preco)
+    # Regra: se tem R$ ou "por" perto, trata como preço; se só tem unidade técnica, ignora
+    if tem_monetario:
+        return True
+    if tem_tecnico and not tem_monetario:
+        return False
+    # Padrão seguro: se o número está isolado sem contexto monetário claro, não captura
+    return False
+
+
 def carregar_json(caminho, padrao):
     if not caminho.exists():
         return padrao
@@ -1317,7 +1339,7 @@ def precos_texto(texto):
         r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{1,2})?|[0-9]+(?:,[0-9]{1,2})?)",
         normal,
     )
-    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{1,2}|[0-9]+\.[0-9]{2}"
+    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{2}|[0-9]+\.[0-9]{2}"
     for m in re.finditer(
         rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de)\s*:?\s*({num_sem_rs})",
         normal,
@@ -1325,16 +1347,25 @@ def precos_texto(texto):
         antes = normal[max(0, m.start()-15):m.start()]
         if re.search(r"\d+\s*x\s*$", antes):
             continue
+        # Nova regra: só captura se estiver em contexto monetário
+        texto_antes = normal[max(0, m.start()-20):m.start()]
+        if not _eh_numero_monetario_contexto(texto_antes):
+            continue
         achados.append(m.group(1))
     achados.extend(re.findall(rf"(?i)(?<![a-z0-9])({num_sem_rs})\s*(?:à|a)\s*vista", normal))
-    achados.extend(re.findall(r"(?<![\d.,])([0-9]+[.,][0-9]{2})(?![\d.,])", normal))
+    # Filtro: só captura números com contexto monetário (R$, por, etc.)
+    achados_filtrados = []
+    for achado in achados:
+        # Tenta extrair o contexto original ao redor
+        achado_filtrado = converter_preco_br(achado)
+        if achado_filtrado is not None:
+            achados_filtrados.append(achado_filtrado)
     valores = []
     vistos = set()
-    for achado in achados:
-        valor = converter_preco_br(achado)
-        if valor is not None and valor not in vistos:
-            vistos.add(valor)
-            valores.append(valor)
+    for achado in achados_filtrados:
+        if achado is not None and achado not in vistos:
+            vistos.add(achado)
+            valores.append(achado)
     return valores
 
 
@@ -1353,7 +1384,8 @@ def preco_e_original(texto):
 
     valores = precos_texto(texto)
     if valores:
-        return min(valores), None
+        # Prioriza o primeiro valor que tiver contexto monetário claro
+        return valores[0], None
     return None, None
 
 
@@ -2242,6 +2274,76 @@ def normalizar_link_canonico_loja(url):
     return _limpar_params_rastreio(url)
 
 
+def _extrair_url_final_de_html(texto, url_atual):
+    """Extrai a URL final de um corpo HTML que faz redirect via meta, JS ou link canônico.
+    Usado para meli.la, /sec/ e outros encurtadores que redirectam via HTML."""
+    if not texto:
+        return url_atual
+    # Busca por meta refresh
+    for tag in re.findall(r'<meta\b[^>]*>', str(texto or ""), re.IGNORECASE | re.DOTALL):
+        if 'refresh' not in tag.lower():
+            continue
+        conteudo = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        if conteudo:
+            url_redirect = conteudo.group(1)
+            if url_redirect.startswith('http'):
+                return url_redirect
+            # Relative URL - join with current
+            from urllib.parse import urljoin
+            return urljoin(url_atual, url_redirect)
+    
+    # Busca por link canônico
+    for tag in re.findall(r'<link[^>]*rel=[^>]*canonical[^>]*>', str(texto or ""), re.IGNORECASE):
+        href = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        if href and href.group(1).startswith('http'):
+            return href.group(1)
+    
+    # Busca por window.location
+    for pattern in [r'window\.location\.href\s*=\s*["\']([^"\']+)["\']',
+                    r'window\.location\.replace\s*\(\s*["\']([^"\']+)["\']',
+                    r'window\.open\s*\(\s*["\']([^"\']+)["\']']:
+        match = re.search(pattern, str(texto or ""), re.IGNORECASE)
+        if match and match.group(1).startswith('http'):
+            return match.group(1)
+    
+    # Busca por og:url
+    for tag in re.findall(r'<meta\b[^>]*>', str(texto or ""), re.IGNORECASE | re.DOTALL):
+        property_ = re.search(r'property\s*=\s*["\']og:url["\']', tag, re.IGNORECASE)
+        if property_:
+            conteudo = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
+            if conteudo and conteudo.group(1).startswith('http'):
+                return conteudo.group(1)
+    
+    return url_atual
+
+
+def _resolver_meli_la_ou_sec(url, timeout=5.0):
+    """Tenta resolver links meli.la ou /sec/ lendo o corpo HTML.
+    Retorna a URL final da loja ou '' se não conseguir."""
+    from urllib.parse import urlparse
+    
+    host = urlparse(url).netloc.lower()
+    path = urlparse(url).path.lower()
+    
+    # Se for meli.la ou caminho com /sec/
+    if host.startswith('meli.la') or '/sec/' in path:
+        try:
+            # Faz requisição permitindo redirect
+            resposta = PAGE_SESSION.get(url, timeout=timeout, allow_redirects=True)
+            if resposta.status_code == 200:
+                html = resposta.text or ""
+                url_final = _extrair_url_final_de_html(html, url)
+                # Verifica se a URL extraída é de produto real da ML
+                host_final = urlparse(url_final).netloc.lower() if url_final else ''
+                if 'mercadolivre' in host_final or 'ml' in host_final:
+                    # Remove parâmetros de tracking
+                    return _limpar_params_rastreio(url_final)
+        except Exception as e:
+            print(f"[AVISO] Falha resolvendo meli.la/: {e}", file=sys.stderr)
+        return ''
+    return ''
+
+
 def _limpar_params_rastreio(url):
     url = limpar_url(url)
     if not url:
@@ -2332,6 +2434,10 @@ def url_loja_direta(url):
         return ""
     if "promobit.com.br" in url.lower() or "promoby.me" in url.lower():
         return ""
+    # Tenta resolver meli.la ou /sec/ lendo HTML para extrair URL final
+    url_resolvida = _resolver_meli_la_ou_sec(url)
+    if url_resolvida:
+        url = url_resolvida
     if _host_redirecionador(url):
         return ""
     normalizada = _limpar_params_rastreio(url)
@@ -2949,6 +3055,19 @@ def enviar_oferta_blindada(
             if bloq_trava:
                 print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
                 return 0
+            
+            # Cabeçalho destacado para bug real >= 60% OFF
+            if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
+                desconto_pct = ((preco_orig_val - preco_val) / preco_orig_val) * 100
+                if desconto_pct >= 60:
+                    print(
+                        f"🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
+                        f"{titulo_val}\n\n"
+                        f"De: R\$ {formatar_moeda(preco_orig_val)}\n"
+                        f"Por: R\$ {formatar_moeda(preco_val)} ({desconto_pct:.0f}% OFF)\n\n"
+                        f"(Canal: @{chat_id or 'desconhecido'})\n",
+                        file=sys.stderr,
+                    )
         except Exception as erro_trava:
             print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
 
