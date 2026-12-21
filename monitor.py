@@ -243,10 +243,28 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Processador", "modo": "bug"},
     {"termo": "Monitor", "modo": "bug"},
     {"termo": "Peças Auto", "modo": "bug"},
+    {"termo": "Peças Moto", "modo": "bug"},
     {"termo": "Jogos / Mídia Física", "modo": "bug"},
     {"termo": "Placa-Mãe", "modo": "bug"},
     {"termo": "Acessório / Peça", "modo": "bug"},
 ]
+# Termos para "Peças Moto" (junto com Peças Auto em modo Só Bug)
+_TERMOS_PECAS_MOTO = (
+    "moto", "cg titan", "escapamento", "ponteira", "kit relacao", "capacete",
+    "bauleto", "carenagem", "guidão", "pecas auto", "automotivo", "carro",
+    "amortecedor", "pastilha de freio", "bateria automotiva", "oleo motor",
+    "farol", "lente", "vidro", "espelho", "pneu moto", "kit corrente",
+)
+# Novos termos expandidos para reconhecer jogos de console/PC em modo Só Bug
+_SINONIMOS_JOGOS_CONSOLE = (
+    "ps5", "ps4", "playstation", "xbox", "series x", "series s", "nintendo switch",
+    "switch 2", "midia fisica", "mídia física", "edicao padrao", "edição padrão",
+    "deluxe edition", "steelbook", "jogo ", "game ", "ascensao do ronin",
+    "ascensão do ronin", "rise of the ronin", "god of war", "spider-man",
+    "the last of us", "horizon", "elden ring", "ea sports fc", "fifa", "gta",
+    "resident evil", "final fantasy", "gran turismo", "zelda", "mario",
+    "pokémon", "pokemon",
+)
 
 PALAVRAS_VAZIAS = {
     "a",
@@ -411,19 +429,36 @@ def _eh_numero_monetario_contexto(texto_ao_lado):
     if not texto_ao_lado:
         return False
     t = normalizar(texto_ao_lado)
-    # Palavras que indicam que não é preço (unidades técnicas)
-    nao_preco = ["pol", "polegada", "pol", "polegadas", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "btus"]
-    # Se tem indicador monetário perto, é preço
-    monetario = ["r\$", "por", "à vista", "a vista", "no pix", "de", "por apenas", "por R\$"]
-    tem_monetario = any(palavra in t for palavra in monetario)
-    # Se tem palavra de unidade técnica próxima, não é preço
-    tem_tecnico = any(palavra in t for palavra in nao_preco)
-    # Regra: se tem R$ ou "por" perto, trata como preço; se só tem unidade técnica, ignora
-    if tem_monetario:
+    # Palavras que indicam que NÃO é preço (unidades técnicas / especificações de produto)
+    nao_preco = ["pol", "polegada", "pol", "polegadas", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "volts", "btus",
+                 "tela", "display", "amoled", "oled", "ips", "screen", "monitor", "processador", "cpu", "ram", "ssd",
+                 "bateria", "câmera", "camera", "zooom", "foco", "resolucao", "resolution", "refresh", "hz"]
+    # Indicadores monetários que DEVEM aparecer imediatamente antes do número para ser aceito como preço
+    monetario_exigente = ["r$", "brl", "por ", "a partir de ", "por R$", "por BRL", "sai por", "fica por", "agora por"]
+    # Palavras que indicam que não é preço (unidades técnicas isoladas)
+    nao_preco_simples = ["pol", "polegada", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "btus"]
+    tem_tecnico = any(palavra in t for palavra in nao_preco_simples)
+    # Verificar se há indicador monetário explícito imediatamente antes do número
+    tem_monetario_explicito = any(t.startswith(palavra.strip()) or " " + t.startswith(palavra.strip()) for palavra in monetario_exigente)
+    # Verificar se o número está próximo a especificação técnica (sem indicador monetário)
+    # Padrões onde número vem após palavras de especificação
+    padroes_especificacao = [
+        r"(?<![a-z])(?:tela|display|screen|monitor)\s+r?\$?\s*\d",  # "tela R$ 6.59" ou "tela 6.59"
+        r"(?<![a-z])(?:amoled|oled|ips)\s+r?\$?\s*\d",  # "amoled R$ 6.59"
+        r"(?<![a-z])(?:polegadas|pol)\s+r?\$?\s*\d",  # "polegadas 6.59"
+        r"(?<![a-z])(?:hz|mp|mah|gb|tb|w|watts|kg|litros|cm|mm|metros|v)\s+r?\$?\s*\d",  # specs with units
+    ]
+    # Se tem indicador monetário explícito, trata como preço
+    if tem_monetario_explicito:
+        # Mas ainda verificar se não tem especificação técnica próxima
+        for padrao in padroes_especificacao:
+            if re.search(padrao, t):
+                return False
         return True
-    if tem_tecnico and not tem_monetario:
+    # Se tem palavra de unidade técnica próxima SEM indicador monetário -> bloqueia 100%
+    if tem_tecnico and not tem_monetario_explicito:
         return False
-    # Padrão seguro: se o número está isolado sem contexto monetário claro, não captura
+    # Se é número isolado sem contexto monetário claro -> não captura
     return False
 
 
@@ -709,6 +744,14 @@ def _titulo_casa_trava_sistema(titulo, normal=None):
         termo = re.sub(r"[^a-z0-9]+", " ", normalizar(str(padrao.get("termo") or ""))).strip()
         if termo and termo in tnorm:
             return True
+    # Verificar jogos de console/PC expandidos
+    for termo in _SINONIMOS_JOGOS_CONSOLE:
+        if termo.lower() in tnorm:
+            return True
+    # Verificar Peças Moto (junto com Peças Auto)
+    for termo in _TERMOS_PECAS_MOTO:
+        if termo.lower() in tnorm:
+            return True
     return False
 
 
@@ -774,6 +817,23 @@ def aceitar_oferta(item, desconto=None):
     bug = bool(PALAVRAS_BUG.search(normal))
     prioridade, limite = classificar_regras(titulo)
     trava_sistema = _titulo_casa_trava_sistema(titulo, normal)
+    
+    # Bloqueio expandido: jogos de console/PC em preço normal (sem bug)
+    # Se o título contiver termos de jogos de console/PC, bloqueia imediatamente
+    normal_lower = normal.lower()
+    termos_bloqueio_jogo = [
+        "ps5", "ps4", "playstation", "xbox", "series x", "series s",
+        "nintendo switch", "switch 2", "midia fisica", "mídia física",
+        "god of war", "spider-man", "the last of us", "horizon",
+        "elden ring", "ea sports fc", "fifa", "gta", "resident evil",
+        "final fantasy", "gran turismo", "zelda", "mario", "pokémon", "pokemon",
+        "ascensao do ronin", "ascensão do ronin", "rise of the ronin",
+    ]
+    tem_jogo = any(termo in normal_lower for termo in termos_bloqueio_jogo)
+    if tem_jogo and not prioridade and limite is None:
+        # Jogo em preço normal sem prioridade/limite -> bloqueia imediatamente
+        return None
+    
     promocao_geral_livre = not (prioridade or limite is not None or trava_sistema)
 
     if promocao_geral_livre:
@@ -3261,12 +3321,16 @@ def enviar_oferta_blindada(
                 preco_antigo_num = float(preco_antigo) if preco_antigo is not None else None
             except (TypeError, ValueError):
                 preco_antigo_num = None
-            pode_reenviar = (
-                preco_val is not None and preco_val > 0
-                and preco_antigo_num is not None and preco_antigo_num > 0
-                and preco_val <= preco_antigo_num * 0.95
-            )
-            if not pode_reenviar:
+            # NÃO considerar preço bugado < R$ 50 em eletrônico como queda de preço
+    preco_val_limpo = preco_val if preco_val is None or preco_val >= 50 else None
+    preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
+    
+    pode_reenviar = (
+        preco_val_limpo is not None and preco_val_limpo > 0
+        and preco_antigo_limpo is not None and preco_antigo_limpo > 0
+        and preco_val_limpo <= preco_antigo_limpo * 0.95
+    )
+    if not pode_reenviar:
                 print(
                     f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
                     file=sys.stderr,
