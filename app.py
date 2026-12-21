@@ -69,7 +69,7 @@ PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
-MAX_IDADE_MENSAGEM_SEGUNDOS = 60 * 60  # Descarta mensagens com mais de 60 minutos
+MAX_IDADE_MENSAGEM_SEGUNDOS = 30 * 60  # Descarta mensagens com mais de 30 minutos
 TERMOS_CANAIS_BANIDOS = ("economister",)
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 _ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")
@@ -597,8 +597,8 @@ def _titulo_eh_livro(texto):
     Quando 'Livro' estiver na lista do usuario: reconhecer também livros conhecidos sem a palavra 'livro' no titulo."""
     t = _normalizar_para_termos(texto)
     termos_livro = (
-        "diario de anne frank", "diário de anne frank", "harry potter", "senhor dos aneis",
-        "pequeno principe", "box", "capa dura", "editora", "principis",
+        "livro", "devocional", "biblia", "bíblia", "diario de anne frank", "diário de anne frank",
+        "harry potter", "senhor dos aneis", "pequeno principe", "capa dura", "editora", "principis",
         "companhiadasletras", "intrinseca", "sextante", "rocco", "harpercollins",
         "darkside", "manga", "mangá", "hq", "quadrinhos",
     )
@@ -610,11 +610,11 @@ def _titulo_eh_livro(texto):
 
 
 def _titulo_eh_cafe(texto):
-    """Verifica se o titulo eh de café, reconhecendo marcas e termos de cafe."""
+    """Verifica se o titulo eh de cafe, reconhecendo marcas e termos de cafe."""
     t = _normalizar_para_termos(texto)
     termos_cafe = (
-        "3 coracoes", "3 corações", "pilao", "pilão", "melitta", "nescafe", "nescafé",
-        "dolce gusto", "lor", "l'or", "orfeu", "baggio", "cappuccino",
+        "cafe", "café", "cafeteira", "3 coracoes", "3 corações", "pilao", "pilão", "melitta",
+        "nescafe", "nescafé", "dolce gusto", "lor", "l'or", "orfeu", "baggio", "cappuccino",
         "capsula de cafe", "cafe soluvel", "café solúvel", "cafe torrado", "café torrado",
     )
     for termo in termos_cafe:
@@ -4587,12 +4587,10 @@ def _normalizar_timestamp_msg(msg_date):
 
 
 def _msg_data_valida_para_envio(msg_date):
-    """Descarta qualquer mensagem anterior ao BOOT_TIME ou com mais de 20 minutos."""
+    """Descarta mensagens com mais de 30 minutos de atraso."""
     ts = _normalizar_timestamp_msg(msg_date)
     if ts is None:
         return True, "sem_data"
-    if ts < BOOT_TIME.timestamp():
-        return False, f"anterior_ao_boot({ts:.0f}<{BOOT_TIME.timestamp():.0f})"
     idade = time.time() - ts
     if idade > MAX_IDADE_MENSAGEM_SEGUNDOS:
         return False, f"mensagem_antiga({int(idade)}s>{MAX_IDADE_MENSAGEM_SEGUNDOS}s)"

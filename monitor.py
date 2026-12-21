@@ -615,6 +615,16 @@ def _ja_enviado_hoje_canonico(chave):
         return chave in itens_hoje
 
 
+def _ja_enviado_hoje_canonico_rapido(chaves, itens_hoje):
+    """Verifica rapidamente se alguma das chaves ja foi enviada hoje.
+    Faz reload do dados_hoje para garantir visao mais atual.
+    """
+    with _ENVIO_LOCK:
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje_atual = dados_hoje.get("itens") or {}
+        return any(c in itens_hoje_atual for c in chaves)
+
+
 def _salvar_enviados_hoje_mon(dados):
     try:
         if not isinstance(dados, dict):
@@ -2577,13 +2587,13 @@ def _limpar_params_rastreio(url):
                 return f"https://www.kabum.com.br/produto/{m.group(1)}"
             return f"https://www.kabum.com.br{re.sub(r'/+$', '', caminho)}"
         if "magazineluiza" in host_sem_www or "magalu" in host_sem_www or host_sem_www.endswith(".magazineluiza.com.br") or host_sem_www.endswith(".magalu.com"):
-            return f"https://www.magazineluiza.com.br{re.sub(r'/+$', '', caminho)}?{}"
+            return f"https://www.magazineluiza.com.br{re.sub(r'/+$', '', caminho)}"
         if "centauro" in host_sem_www:
-            return f"https://www.centauro.com.br{re.sub(r'/+$', '', caminho)}?{}"
+            return f"https://www.centauro.com.br{re.sub(r'/+$', '', caminho)}"
         if "nike" in host_sem_www or "adidas" in host_sem_www:
-            return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}?{}"
+            return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}"
         if "netshoes" in host_sem_www:
-            return f"https://www.netshoes.com.br{re.sub(r'/+$', '', caminho)}?{}"
+            return f"https://www.netshoes.com.br{re.sub(r'/+$', '', caminho)}"
         drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_", "gads_", "mmp_", "uls_")
         drop_exact = {
             "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
@@ -3340,22 +3350,22 @@ def enviar_oferta_blindada(
             except (TypeError, ValueError):
                 preco_antigo_num = None
             # NÃO considerar preço bugado < R$ 50 em eletrônico como queda de preço
-    preco_val_limpo = preco_val if preco_val is None or preco_val >= 50 else None
-    preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
-    
-    pode_reenviar = (
-        preco_val_limpo is not None and preco_val_limpo > 0
-        and preco_antigo_limpo is not None and preco_antigo_limpo > 0
-        and preco_val_limpo <= preco_antigo_limpo * 0.95
-    )
-    if not pode_reenviar:
-                print(
-                    f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
-                    file=sys.stderr,
-                )
-                return 0
-            vistos_del = set()
-            for chave_ant in chaves_antigas_mon:
+        preco_val_limpo = preco_val if preco_val is None or preco_val >= 50 else None
+        preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
+        
+        pode_reenviar = (
+            preco_val_limpo is not None and preco_val_limpo > 0
+            and preco_antigo_limpo is not None and preco_antigo_limpo > 0
+            and preco_val_limpo <= preco_antigo_limpo * 0.95
+        )
+        if not pode_reenviar:
+            print(
+                f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
+                file=sys.stderr,
+            )
+            return 0
+        vistos_del = set()
+        for chave_ant in chaves_antigas_mon:
                 reg_ant = itens_hoje.get(chave_ant) or {}
                 par = (str(reg_ant.get("chat_id") or chat_id), reg_ant.get("message_id"))
                 if par[1] and par not in vistos_del:
