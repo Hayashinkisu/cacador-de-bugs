@@ -592,6 +592,55 @@ def _categoria_para_so_bug(texto):
     return None
 
 
+def _titulo_eh_livro(texto):
+    """Verifica se o titulo eh de livro, reconhecendo termos conhecidos sem a palavra 'livro'.
+    Quando 'Livro' estiver na lista do usuario: reconhecer também livros conhecidos sem a palavra 'livro' no titulo."""
+    t = _normalizar_para_termos(texto)
+    termos_livro = (
+        "diario de anne frank", "diário de anne frank", "harry potter", "senhor dos aneis",
+        "pequeno principe", "box", "capa dura", "editora", "principis",
+        "companhiadasletras", "intrinseca", "sextante", "rocco", "harpercollins",
+        "darkside", "manga", "mangá", "hq", "quadrinhos",
+    )
+    for termo in termos_livro:
+        tn = _normalizar_para_termos(termo)
+        if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", t):
+            return True
+    return False
+
+
+def _titulo_eh_cafe(texto):
+    """Verifica se o titulo eh de café, reconhecendo marcas e termos de cafe."""
+    t = _normalizar_para_termos(texto)
+    termos_cafe = (
+        "3 coracoes", "3 corações", "pilao", "pilão", "melitta", "nescafe", "nescafé",
+        "dolce gusto", "lor", "l'or", "orfeu", "baggio", "cappuccino",
+        "capsula de cafe", "cafe soluvel", "café solúvel", "cafe torrado", "café torrado",
+    )
+    for termo in termos_cafe:
+        tn = _normalizar_para_termos(termo)
+        if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", t):
+            return True
+    return False
+
+
+def _titulo_eh_cafe_sem_preco_normal(texto):
+    """Verifica se eh café sem preço normal (bloquear preço normal como R$ 20,61)."""
+    t = _normalizar_para_termos(texto)
+    # Bloquear se tiver termo de café e preço tipo R$ 20,61 (preço normal sem desconto extremo)
+    precos = re.findall(r"r\$\s*[0-9]+(?:[.,][0-9]{2})?", t)
+    if precos:
+        for p in precos:
+            try:
+                val = float(p.replace("R$", "").strip().replace(" ", "").replace(",", "."))
+                # Preços em torno de 20-50 reais sao considerados preço normal de café
+                if 15 <= val <= 100:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _check_trava_so_bug(titulo, preco, chat_id=None):
     """Verifica travas absolutas do modo Só Bug.
     Retorna (bloqueado, motivo) - se bloqueado, motivo é o tipo do bloqueio.
@@ -623,6 +672,59 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
 
         if categoria == "ar_condicionado" and preco_f > PRECO_MAX_AR_CONDICIONADO:
             return True, f"bloqueado_trava_so_bug_ar_condicionado_acima_de_{PRECO_MAX_AR_CONDICIONADO}"
+
+    # BLINDAR REGRA SÓ BUG COM RECONHECIMENTO INTELIGENTE PARA LIVRO E CAFÉ
+    try:
+        escopo = _ler_escopo_filtros(chat_id=chat_id)
+        travas_so_bug = escopo.get("travas_so_bug") or []
+        if travas_so_bug:
+            titulo_norm = _normalizar_para_termos_so_bug(titulo)
+            termo_so_bug_encontrado = False
+            termo_cafe_encontrado = False
+            termo_livro_encontrado = False
+
+            for termo_bug in travas_so_bug:
+                if isinstance(termo_bug, dict):
+                    termo_str = termo_bug.get("termo", "")
+                else:
+                    termo_str = str(termo_bug or "")
+                termo_norm = _normalizar_para_termos_so_bug(termo_str)
+                if termo_norm and termo_norm in titulo_norm:
+                    termo_so_bug_encontrado = True
+
+                if "café" in termo_norm or "cafe" in termo_norm:
+                    if _titulo_eh_cafe(titulo):
+                        termo_cafe_encontrado = True
+                if "livro" in termo_norm:
+                    if _titulo_eh_livro(titulo):
+                        termo_livro_encontrado = True
+
+            if termo_livro_encontrado:
+                if _titulo_eh_livro(titulo):
+                    return False, None
+
+            if termo_cafe_encontrado:
+                tem_preco_original_no_texto = bool(re.search(r"de\s*r\$|\boriginal\b|antes\s*[:=]\s*r\$|--|->", texto, re.IGNORECASE))
+
+                preco_valor = float(preco) if preco else 0
+                preco_inflado_sem_desconto = False
+                if preco_valor > 0:
+                    if not tem_preco_original_no_texto:
+                        preco_inflado_sem_desconto = True
+
+                if not tem_preco_original_no_texto and not preco_inflado_sem_desconto:
+                    if preco_valor <= 50:
+                        return True, "bloqueado_sobug_cafe_preco_normal"
+                    desconto_real_65 = False
+                    if preco_original is not None and preco_original > 0 and preco_valor > 0:
+                        if preco_original > preco_valor and preco_valor <= preco_original * 0.35:
+                            desconto_real_65 = True
+                    if not desconto_real_65:
+                        return True, "bloqueado_sobug_cafe_sem_desconto_real"
+                    return False, None
+
+    except Exception:
+        pass
 
     # Verificar se tem desconto real comprovado >= 65%
     # Se não tem preço original, bloqueia imediatamente

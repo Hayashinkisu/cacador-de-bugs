@@ -2571,12 +2571,25 @@ def _limpar_params_rastreio(url):
             if m_ali2:
                 return f"https://pt.aliexpress.com/item/{m_ali2.group(1)}.html"
             return f"https://pt.aliexpress.com{re.sub(r'/+$', '', caminho) or '/'}"
+        if "kabum" in host_sem_www or "kabu" in host_sem_www:
+            m = re.search(r"/produto/(\d+)", caminho)
+            if m:
+                return f"https://www.kabum.com.br/produto/{m.group(1)}"
+            return f"https://www.kabum.com.br{re.sub(r'/+$', '', caminho)}"
+        if "magazineluiza" in host_sem_www or "magalu" in host_sem_www or host_sem_www.endswith(".magazineluiza.com.br") or host_sem_www.endswith(".magalu.com"):
+            return f"https://www.magazineluiza.com.br{re.sub(r'/+$', '', caminho)}?{}"
+        if "centauro" in host_sem_www:
+            return f"https://www.centauro.com.br{re.sub(r'/+$', '', caminho)}?{}"
+        if "nike" in host_sem_www or "adidas" in host_sem_www:
+            return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}?{}"
+        if "netshoes" in host_sem_www:
+            return f"https://www.netshoes.com.br{re.sub(r'/+$', '', caminho)}?{}"
         drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_", "gads_", "mmp_", "uls_")
         drop_exact = {
             "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
             "src", "source", "mkt", "mc_cid", "mc_eid", "fbclid", "gclid", "igshid",
             "si", "_encoding", "scm", "spm", "psc", "coupon", "cupom",
-            "gads_t_sig", "mmp_pid", "uls_trackid", "xptdk", "sp_atk", "srsltid", "smtt",
+            "gads_t_sig", "mmp_pid", "uls_trackid", "xptdk", "srsltid", "smtt",
             "is_from_login", "sh", "spm_id_from",
             "partner_id", "promoter_id", "pid", "c", "seller_id",
         }
@@ -4363,8 +4376,8 @@ async def loop_keepalive_monitor(intervalo=240):
         await asyncio.sleep(max(30.0, float(intervalo)))
 
 
-async def loop_pesquisa_24h_monitor(intervalo=300):
-    """v9.5: pesquisa continua 24h em lojas/agregadores/canais."""
+async def loop_pesquisa_24h_monitor(intervalo=30):
+    """v9.5: pesquisa continua 24h em lojas/agregadores/canais a cada 30 segundos."""
     while True:
         try:
             await asyncio.to_thread(_executar_ciclo_monitor)
@@ -4372,7 +4385,7 @@ async def loop_pesquisa_24h_monitor(intervalo=300):
             raise
         except Exception as erro:
             print(f"[AVISO] Loop pesquisa 24h monitor: {erro}", file=sys.stderr)
-        await asyncio.sleep(max(30.0, float(intervalo)))
+        await asyncio.sleep(max(1.0, float(intervalo)))
 
 
 async def loop_coletor_kabum_monitor(intervalo=KABUM_INTERVALO_SEGUNDOS):
