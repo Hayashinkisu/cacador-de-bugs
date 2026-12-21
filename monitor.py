@@ -19,7 +19,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.7"
+BOT_VERSION = "v9.5"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"
@@ -1056,7 +1056,7 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5.0):
         f"https://api.mercadolibre.com/products/{mlb}",
     ):
         try:
-            r = PAGE_SESSION.get(api, timeout=min(float(timeout or 5.0), 5.0), headers=headers, allow_redirects=True)
+            r = PAGE_SESSION.get(api, timeout=timeout, headers=headers, allow_redirects=True)
             if getattr(r, "status_code", 0) != 200:
                 continue
             data = r.json() if getattr(r, "content", b"") else {}
@@ -1075,25 +1075,16 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5.0):
     return None
 
 
-def extrair_imagem_pagina(link, timeout=5.0):
+def extrair_imagem_pagina(link, timeout=3.0):
     link = str(link or "").strip()
     if not link.startswith(("http://", "https://")):
         return None
 
+    resposta = None
     try:
-        resposta = PAGE_SESSION.get(
-            link,
-            timeout=min(float(timeout or 5.0), 5.0),
-            allow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-            },
-        )
+        resposta = PAGE_SESSION.get(link, timeout=min(float(timeout or 3.0), 3.0), allow_redirects=True)
     except (requests.RequestException, OSError) as erro:
         print(f"[AVISO] Imagem da página {link}: {erro}", file=sys.stderr)
-        resposta = None
 
     if resposta is not None and getattr(resposta, "status_code", 0) == 200:
         base = resposta.url or link
@@ -2018,18 +2009,20 @@ def _limpar_params_rastreio(url):
                     return f"https://produto.mercadolivre.com.br{limpo}"
                 return f"https://www.mercadolivre.com.br{limpo}"
         if "aliexpress" in host_sem_www:
-            m = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", caminho, flags=re.IGNORECASE) or re.search(r"/item/(\d+)", caminho, flags=re.IGNORECASE)
-            if m:
-                return f"https://pt.aliexpress.com/item/{m.group(1)}.html"
-            caminho_limpo = re.sub(r"/+$", "", caminho) or "/"
-            return urlunsplit((partes.scheme or "https", host_sem_www, caminho_limpo, "", ""))
+            m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", caminho, flags=re.IGNORECASE)
+            if m_ali:
+                return f"https://pt.aliexpress.com/item/{m_ali.group(1)}.html"
+            m_ali2 = re.search(r"/item/(\d+)", caminho, flags=re.IGNORECASE)
+            if m_ali2:
+                return f"https://pt.aliexpress.com/item/{m_ali2.group(1)}.html"
+            return f"https://pt.aliexpress.com{re.sub(r'/+$', '', caminho) or '/'}"
         drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_", "gads_", "mmp_", "uls_")
         drop_exact = {
             "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
             "src", "source", "mkt", "mc_cid", "mc_eid", "fbclid", "gclid", "igshid",
             "si", "_encoding", "scm", "spm", "psc", "coupon", "cupom",
             "gads_t_sig", "mmp_pid", "uls_trackid", "xptdk", "sp_atk", "srsltid", "smtt",
-            "is_from_login", "sh", "spm_id_from", "invitationcode", "afsmartredirect", "gcp", "gatewayadapt",
+            "is_from_login", "sh", "spm_id_from",
         }
         query = []
         for k, v in parse_qsl(partes.query, keep_blank_values=True):
@@ -2039,10 +2032,7 @@ def _limpar_params_rastreio(url):
             query.append((k, v))
         if caminho != "/" and caminho.endswith("/"):
             caminho = caminho[:-1]
-        url_final = urlunsplit((partes.scheme or "https", host_sem_www, caminho, urlencode(query, doseq=True), ""))
-        if len(url_final) > 120 and query:
-            url_final = urlunsplit((partes.scheme or "https", host_sem_www, caminho, "", ""))
-        return url_final
+        return urlunsplit((partes.scheme or "https", host_sem_www, caminho, urlencode(query, doseq=True), ""))
     except Exception:
         return url.split("#")[0]
 
@@ -2796,18 +2786,6 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
             mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
             if mid:
                 return mid
-
-    if permitir_texto:
-        return enviar_telegram_api(
-            token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": texto[:4000],
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False,
-            },
-        )
 
     print(
         "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
@@ -3602,7 +3580,7 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
             async with LOCK:
                 catalogo = _kabum_catalogo_carregar()
                 for item in itens or []:
-                    passa, _motivo = validar_travas_e_bloqueios(str(item.get("title") or ""), para_numero(item.get("price")), para_numero(item.get("original_price")))
+                    passa, _motivo = _kabum_passa_travas(item)
                     if not passa:
                         continue
                     canonical_id = str(item.get("item_id") or item.get("id") or "")
