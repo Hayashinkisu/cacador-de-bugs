@@ -814,6 +814,47 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
     except Exception:
         pass
 
+    # BLINDAR REGRA SÓ BUG PARA ITENS MARCADOS COMO SÓ BUG NA LISTA DO USUARIO
+    try:
+        travas_so_bug = escopo.get("travas_so_bug") or []
+        if travas_so_bug:
+            titulo_norm = _normalizar_para_termos_so_bug(texto)
+
+            termo_so_bug_encontrado = False
+            for termo_bug in travas_so_bug:
+                if isinstance(termo_bug, dict):
+                    termo_str = termo_bug.get("termo", "")
+                else:
+                    termo_str = str(termo_bug or "")
+                termo_norm = _normalizar_para_termos_so_bug(termo_str)
+                if termo_norm and termo_norm in titulo_norm:
+                    termo_so_bug_encontrado = True
+                    break
+
+            if termo_so_bug_encontrado:
+                tem_preco_original_no_texto = bool(re.search(r"de\s*r\$|\boriginal\b|antes\s*[:=]\s*r\$|--|->", texto, re.IGNORECASE))
+
+                desconto_real_65 = False
+                if preco_original is not None and preco_original > 0 and preco is not None and preco > 0:
+                    if preco_original > preco and preco <= preco_original * 0.35:
+                        desconto_real_65 = True
+
+                preco_inflado_sem_desconto = False
+                if preco_original is not None and preco_original > 0 and preco is not None and preco > 0:
+                    if preco_original > preco * 3 and not desconto_real_65:
+                        preco_inflado_sem_desconto = True
+
+                if not desconto_real_65:
+                    if not tem_preco_original_no_texto:
+                        return True, "bloqueado_sobug_sem_preco_original_no_texto"
+                    if preco_inflado_sem_desconto:
+                        return True, "bloqueado_sobug_preco_inflado"
+                    return True, "bloqueado_sobug_sem_desconto_real"
+
+                return False, None
+    except Exception:
+        pass
+
     # Apos verificar filtros dinamicos do usuario, produtos livres passam sem exigir
     # percentual fixo (v9.2: limiares 0/0/10).
     return False, None
@@ -1092,7 +1133,7 @@ def carregar_config():
         "preco_minimo": 1,
         "desconto_minimo_percentual": 0,
         "preco_original_minimo": 0,
-        "preco_minimo_seguranca": 10,
+        "preco_minimo_seguranca": 1,
         "preco_maximo_loq": 4300,
         "bug_extremo_preco_min": 1,
         "bug_extremo_preco_max": 150,

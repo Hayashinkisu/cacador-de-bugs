@@ -128,7 +128,7 @@ PROMOBIT_LINK_TIMEOUT = 4
 PADROES_CONFIG = {
     "desconto_minimo_percentual": 0.0,
     "preco_original_minimo": 0.0,
-    "preco_minimo_seguranca": 10.0,
+    "preco_minimo_seguranca": 1.0,
     "nota_minima_produto": 4.5,
     "avaliacoes_minimas": 50.0,
     "reefapi_max_pages": 5.0,
