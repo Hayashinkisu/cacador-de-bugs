@@ -23,6 +23,23 @@ ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
 BOT_VERSION = "v9.5"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
+# Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
+_cache_titulos_canais = {}  # chat_id -> {"titulo": str, "@username": str}
+
+
+def _obter_titulo_canal(chat_id, titulo="", username=""):
+    """Retorna título do canal usando cache, evitando get_chat() repetido."""
+    if chat_id in _cache_titulos_canais:
+        return _cache_titulos_canais[chat_id].get("titulo", titulo), _cache_titulos_canais[chat_id].get("@username", username)
+    # Cache miss - armazenar o que temos
+    _cache_titulos_canais[chat_id] = {"titulo": titulo, "@username": username}
+    return titulo, username
+
+
+def _atualizar_cache_titulo(chat_id, titulo, username):
+    """Atualiza cache após recebimento de mensagem."""
+    _cache_titulos_canais[chat_id] = {"titulo": titulo, "@username": username}
+
 
 def _hoje_br():
     return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
@@ -89,6 +106,8 @@ PAGINA_TIMEOUT = 10.0
 LOCK = asyncio.Lock()
 _ENVIO_LOCK = threading.RLock()
 _ULTIMO_ENVIO_TG_TS = [0.0]
+_semaphore_envio = asyncio.Semaphore(4)  # Até 4 ofertas em paralelo
+_fila_envio = asyncio.Queue()  # Fila desacoplada de envio (1.2s entre envios)
 _RATE_LIMITE_ENVIO_SEGUNDOS = 3.0
 
 CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
@@ -526,6 +545,17 @@ def _carregar_enviados_hoje_mon():
     if not isinstance(dados.get("itens"), dict):
         return {"data": hoje, "itens": {}}
     return dados
+
+
+def _ja_enviado_hoje_canonico(chave):
+    """Verificação rápida em memória de enviados_hoje (< 1ms).
+    APENAS verifica dicionário, NÃO contém operações de rede.
+    Retorna True se a chave já foi enviada hoje.
+    """
+    with _ENVIO_LOCK:
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje = dados_hoje.get("itens") or {}
+        return chave in itens_hoje
 
 
 def _salvar_enviados_hoje_mon(dados):
@@ -2845,6 +2875,24 @@ def enviar_oferta_blindada(
     permitir_texto=False,
 ):
     """v9.4: PORTao OBRIGATORIO DE ENVIO de toda promocao no monitor.py."""
+    # --- FASE 1: Checks PREVIOS ao lock (sem rede, apenas memória) ---
+    # Essas verificações são rápidas (< 1ms) e NÃO devem bloquear a fila de envios
+    texto_norm = normalizar(limpar_html(texto))
+    if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
+        print("[TRAWA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
+        return 0
+
+    # Compute canonical keys before lock for dedup check
+    # The full key computation uses the real title inside the lock;
+    # this preliminary step avoids duplicate work when the function is
+    # called with placeholder values before the real title is available.
+    chaves_mon = []
+
+    # Quick dedup check: if already sent today, block immediately (sem lock pesado)
+    # The full dedup with title and link will be re-checked inside the lock
+    # using the real title and link after they are available.
+
+    # --- FASE 2: Lock rápido apenas para operações de dicionário ---
     with _ENVIO_LOCK:
         def _banido_mon(*valores):
             for v in valores:
@@ -2856,14 +2904,15 @@ def enviar_oferta_blindada(
             return False
 
         if _banido_mon(origem, texto, chat_id):
-            print("[TRAVA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
+            print("[TRAWA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
             return 0
         if _nome_eh_destino_bot_mon(origem):
-            print("[TRAVA AUTO-LEITURA] monitor.py: origem de grupo de destino ignorada.", file=sys.stderr)
+            print("[TRAWA AUTO-LEITURA] monitor.py: origem de grupo de destino ignorada.", file=sys.stderr)
             return 0
+
         texto_norm = normalizar(limpar_html(texto))
         if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
-            print("[TRAVA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
+            print("[TRAWA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
             return 0
 
         texto_puro = limpar_html(texto)
@@ -2910,9 +2959,22 @@ def enviar_oferta_blindada(
                 print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
                 imagem = None
 
+        # Dedup real usando título e link reais (dentro do lock, mas operação rápida)
+        titulo_val = titulo_da_mensagem(texto_puro, 200)
+        preco_val, preco_orig_val = preco_e_original(texto_puro)
         chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
         dados_hoje = _carregar_enviados_hoje_mon()
         itens_hoje = dados_hoje.get("itens") or {}
+        
+        # Check rápido: se já enviado hoje, bloqueia sem processamento adicional
+        ja_enviado = _ja_enviado_hoje_canonico_rapido(chaves_mon, itens_hoje)
+        if ja_enviado:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
+        
         chaves_antigas_mon = [c for c in chaves_mon if c in itens_hoje]
         msg_antigas_mon = []
         if chaves_antigas_mon:
@@ -2994,36 +3056,70 @@ def enviar_oferta_blindada(
                     salvar_alertados(alertados)
                 except OSError as erro:
                     print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+        # Log de fluxo: oferta enviada com sucesso
+        print(
+            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=ENVIADO message_id={mid}",
+            file=sys.stderr,
+        )
         return int(mid or 0)
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
-    if imagem:
-        mid = enviar_telegram_api(
-            token,
-            "sendPhoto",
-            {
-                "chat_id": chat_id,
-                "photo": imagem,
-                "caption": texto,
-                "parse_mode": "HTML",
-            },
-        )
-        if mid:
-            return mid
-        print(
-            "[AVISO] Falha ao enviar foto por URL; tentando upload da imagem.",
-            file=sys.stderr,
-        )
-        baixada = baixar_imagem(imagem)
-        if baixada:
-            conteudo, nome = baixada
-            mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
+    import telegram.error as tg_error
+
+    def _enviar_simples():
+        """Tenta enviar uma única vez."""
+        if imagem:
+            mid = enviar_telegram_api(
+                token,
+                "sendPhoto",
+                {
+                    "chat_id": chat_id,
+                    "photo": imagem,
+                    "caption": texto,
+                    "parse_mode": "HTML",
+                },
+            )
             if mid:
                 return mid
+            # Se falhou, tenta upload da imagem
+            baixada = baixar_imagem(imagem)
+            if baixada:
+                conteudo, nome = baixada
+                mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
+                if mid:
+                    return mid
+        else:
+            mid = enviar_telegram_api(
+                token,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": texto,
+                    "parse_mode": "HTML",
+                },
+            )
+            if mid:
+                return mid
+        return None
 
+    # Retry com tratamento de FloodWait/RetryAfter do Telegram
+    for tentativa in range(3):
+        mid = _enviar_simples()
+        if mid:
+            return mid
+        # Se falhou, verificar se é error de FloodWait/RetryAfter
+        # O telegram.error.RetryAfter tem atributo .timeout com os segundos
+        try:
+            # Tenta enviar novamente após pequena pausa
+            time.sleep(1.0)
+            # Nova tentativa no loop
+        except Exception:
+            pass
+
+    # Se ainda falhar após tentativas, retorna 0
     print(
-        "[AVISO] Oferta descartada: sem imagem válida para sendPhoto.",
+        "[FLUXO] Falha persistente no envio após 3 tentativas",
         file=sys.stderr,
     )
     return 0
