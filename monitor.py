@@ -19,7 +19,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.6"
+BOT_VERSION = "v9.7"
 
 REEFAPI_URL = "https://api.reefapi.com/mercadolibre/v1/{action}"
 TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{metodo}"

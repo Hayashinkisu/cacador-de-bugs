@@ -41,7 +41,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.6"
+BOT_VERSION = "v9.7"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -10210,27 +10210,50 @@ def _sincronizar_travas_padrao_escopo(escopo):
     return alterou
 
 
+def _filtros_tem_conteudo_relevante(dados):
+    if not isinstance(dados, dict):
+        return False
+    for chave in ("bloqueados_total", "bloqueados_ate", "bloqueados_acima", "travas_so_bug", "alertas_monitorados", "liberados_override", "travas_padrao_customizadas"):
+        val = dados.get(chave)
+        if isinstance(val, list) and len(val) > 0:
+            return True
+        if isinstance(val, dict) and len(val) > 0:
+            return True
+    grupos = dados.get("grupos")
+    if isinstance(grupos, dict):
+        for cfg in grupos.values():
+            if isinstance(cfg, dict) and _filtros_tem_conteudo_relevante(cfg):
+                return True
+    return False
+
+
 def _sincronizar_filtros_ao_iniciar():
     token = _token_bot_telegram()
     chat_id = _backup_chat_id()
+    restaurou_backup = False
     if token and chat_id:
         try:
-            _restaurar_filtros_do_backup()
+            restaurou_backup = bool(_restaurar_filtros_do_backup())
         except Exception as e:
             log.warning("Falha ao mesclar backup fixado de filtros: %s", e)
     alterou = False
     try:
         with FILTROS_LOCK:
             alterou = _sincronizar_travas_padrao_escopo(FILTROS_DINAMICOS)
+            estado_atual = _normalizar_filtros_dinamicos(FILTROS_DINAMICOS)
         _gravar_filtros_dinamicos_arquivo()
     except Exception as e:
         log.warning("Falha ao sincronizar travas padrao: %s", e)
-    if token and chat_id:
+        estado_atual = {}
+    # Nunca fixar backup vazio no boot; so atualiza se houver conteudo real ou se restaurou backup valido.
+    if token and chat_id and _filtros_tem_conteudo_relevante(estado_atual):
         try:
             _backup_filtros_fixado()
         except Exception as e:
             log.warning("Falha ao atualizar backup fixado: %s", e)
-    log.info("Travas padrao sincronizadas (%d itens; alterou=%s).", len(_TRAVAS_SISTEMA_PADRAO), alterou)
+    else:
+        log.info("Backup fixado nao sobrescrito no boot (estado vazio/sem conteudo relevante).")
+    log.info("Travas padrao sincronizadas (%d itens; alterou=%s; restaurou_backup=%s).", len(_TRAVAS_SISTEMA_PADRAO), alterou, bool(restaurou_backup))
     return alterou
 
 
@@ -10255,9 +10278,13 @@ def _restaurar_filtros_do_backup():
     }
     if not isinstance(dados, dict) or not (set(dados.keys()) & chaves_validas):
         return False
+    remoto = _normalizar_filtros_dinamicos(dados)
+    # Protecao: backup vazio nao pode apagar estado local/padrao.
+    if not _filtros_tem_conteudo_relevante(remoto):
+        log.warning("BACKUP_FILTROS_DINAMICOS vazio/sem regras ignorado para evitar zerar travas.")
+        return False
     with FILTROS_LOCK:
         atual = _normalizar_filtros_dinamicos(FILTROS_DINAMICOS)
-        remoto = _normalizar_filtros_dinamicos(dados)
         unido = _unir_filtros_dinamicos(atual, remoto)
         FILTROS_DINAMICOS.clear()
         FILTROS_DINAMICOS.update(unido)
@@ -11823,12 +11850,24 @@ def _aplicar_acao_painel(chat_id, escopo_chat, desc, acao):
 
 
 def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
+    try:
+        return _processar_comando_texto_impl(chat_id, texto, message_id=message_id, user_id=user_id)
+    except Exception as e:
+        log.error("Erro ao processar comando (%s): %s", texto, e)
+        try:
+            _bot_enviar_mensagem(chat_id, "⚠️ Erro interno ao processar comando. Tente novamente em instantes.", reply_to_message_id=message_id)
+        except Exception:
+            pass
+        return None
+
+
+def _processar_comando_texto_impl(chat_id, texto, message_id=None, user_id=None):
     cmd, args = _extrair_comando_bot(texto)
     if not cmd:
         return None
     if not _comando_autorizado(chat_id, user_id=user_id):
         if str(texto or "").strip().startswith("/"):
-            resposta = "â›” Este chat nÃ£o estÃ¡ autorizado a usar os comandos do robÃ´."
+            resposta = "⛔ Este chat não está autorizado a usar os comandos do robô."
             _bot_enviar_mensagem(chat_id, resposta, reply_to_message_id=message_id)
             return resposta
         return None
@@ -11848,8 +11887,12 @@ def processar_comando_texto(chat_id, texto, message_id=None, user_id=None):
     if cmd == "varredura":
         return _iniciar_varredura_multifonte(chat_id)
     if cmd in ("comandos", "filtros", "lista", "painel"):
-        texto_painel, teclado, _ = _montar_painel_comandos(escopo_chat)
-        return enviar(texto_painel, markup=teclado, reply_to=message_id)
+        try:
+            texto_painel, teclado, _ = _montar_painel_comandos(escopo_chat)
+            return enviar(texto_painel, markup=teclado, reply_to=message_id)
+        except Exception as e:
+            log.error("Erro ao montar /comandos: %s", e)
+            return enviar(AJUDA_COMANDOS, reply_to=message_id)
     if cmd == "monitorando":
         return enviar(executar_comando_monitorando(chat_id=escopo_chat), reply_to=message_id)
     if cmd == "cancelar":
@@ -12417,9 +12460,15 @@ def motor_comandos_telegram():
         _sincronizar_filtros_ao_iniciar()
     except Exception as e:
         log.warning("Falha ao sincronizar filtros no boot: %s", e)
+    try:
+        _bot_api("deleteWebhook", {"drop_pending_updates": False}, timeout=15)
+        log.info("Webhook Telegram removido (drop_pending_updates=False).")
+    except Exception as e:
+        log.warning("Falha ao remover webhook Telegram: %s", e)
     _BACKUP_AUTOMATICO_ATIVO.set()
     log.info("Motor de comandos Telegram ATIVO (Bot API getUpdates).")
     offset = 0
+    conflitos = 0
     while True:
         try:
             updates = _bot_api(
@@ -12428,6 +12477,7 @@ def motor_comandos_telegram():
                 timeout=35,
             )
             if isinstance(updates, list):
+                conflitos = 0
                 for update in updates:
                     if not isinstance(update, dict):
                         continue
@@ -12440,8 +12490,15 @@ def motor_comandos_telegram():
                     except Exception as e:
                         log.error("Erro processando update Telegram: %s", e)
             else:
-                time.sleep(5)
+                time.sleep(2)
         except Exception as e:
+            msg = str(e)
+            if "Conflict" in msg or "conflict" in msg or "terminated by other getUpdates" in msg:
+                conflitos += 1
+                espera = min(30, 2 * conflitos)
+                log.warning("Conflito getUpdates (%s/inf): %s. Aguardando %ss...", conflitos, msg[:200], espera)
+                time.sleep(espera)
+                continue
             log.error("Erro no motor de comandos Telegram: %s", e)
             time.sleep(5)
 
