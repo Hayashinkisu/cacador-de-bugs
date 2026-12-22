@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.4"
+BOT_VERSION = "v10.5"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1124,7 +1124,7 @@ def _desconto_bug_comprovado(texto, preco, preco_original=None):
             m = re.search(
                 r"de\s*:?\s*r\$\s*([0-9.,]+).{0,80}?(?:por|sai por|agora|caiu para)\s*:?\s*r\$\s*([0-9.,]+)",
                 texto,
-                re.IGNORECASE,
+                re.IGNORECASE | re.DOTALL,
             )
             if m:
                 orig_m = _parse_brl(m.group(1))
@@ -1318,6 +1318,50 @@ def _eh_bebida_comida_so_bug(texto):
     ))
 
 
+def _eh_climatizador_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return None
+    if _so_bug_contem(t, ("climatizador", "climatizadores")):
+        return "climatizador"
+    if _so_bug_contem(t, ("ar condicionado", "split", "inverter", "btus", "maxcomfort")):
+        return "ar_condicionado"
+    if _so_bug_contem(t, ("ventilador", "ventiladores", "circulador de ar", "circulador")):
+        return "ventilador"
+    if _so_bug_contem(t, ("frigobar", "frigobares", "minibar", "mini bar")):
+        return "frigobar"
+    return None
+
+
+def _eh_desodorante_so_bug(texto):
+    return _so_bug_contem(
+        _normalizar_para_termos_so_bug(texto),
+        ("desodorante", "desodorantes", "antitranspirante", "antitranspirantes", "antiperspirante", "antiperspirantes"),
+    )
+
+
+def _eh_barbeador_lamina_so_bug(texto):
+    return _so_bug_contem(
+        _normalizar_para_termos_so_bug(texto),
+        ("barbeador", "barbeadores", "aparelho de barbear", "lamina", "laminas", "navalha", "navalhas", "gilete"),
+    )
+
+
+def _eh_porta_joias_vidro_cristal_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    return _so_bug_contem(t, ("porta joias", "porta joia", "vidro", "vidros", "cristal", "cristais"))
+
+
+def _eh_airsoft_armas_replicas_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    return _so_bug_contem(
+        t,
+        ("airsoft", "airsofts", "arma", "armas", "arma de fogo", "rifle", "rifles", "fuzil", "fuzis",
+         "pistola", "pistolas", "revolver", "revolveres", "espingarda", "espingardas",
+         "carabina", "carabinas", "municao", "municoes", "replica", "replicas"),
+    )
+
+
 def _categoria_so_bug_ampliada(texto):
     if _eh_cafe_consumivel_so_bug(texto):
         return "cafe_consumivel"
@@ -1327,6 +1371,17 @@ def _categoria_so_bug_ampliada(texto):
         return "dispositivo_optica"
     if _eh_bebida_comida_so_bug(texto):
         return "bebida_comida"
+    climatico = _eh_climatizador_so_bug(texto)
+    if climatico:
+        return climatico
+    if _eh_desodorante_so_bug(texto):
+        return "desodorante"
+    if _eh_barbeador_lamina_so_bug(texto):
+        return "barbeador_lamina"
+    if _eh_porta_joias_vidro_cristal_so_bug(texto):
+        return "porta_joias_vidro_cristal"
+    if _eh_airsoft_armas_replicas_so_bug(texto):
+        return "airsoft_armas_replicas"
     return None
 
 
@@ -1425,22 +1480,30 @@ def validar_travas_e_bloqueios(
         texto_limpo, preco_para_travas, preco_original
     )
 
-    # 2) Excecao Notebooks e Computadores ate R$ 5.000 (acima bloqueia sempre)
+    # 2) Tetos universais (valem tambem quando ha bug real)
     eh_notebook = _eh_notebook_ou_computador(texto_limpo)
-    if eh_notebook and preco_para_travas is not None:
-        if preco_para_travas > _limite_preco_notebook() + 1e-9:
-            return True, "notebook_computador_acima_5000"
-
-    # 3) Bug real comprovado >= 60% OFF: rota expressa, so anti-loop e teto notebook acima
-    if bug60:
-        return False, None
-
-    # 4) Teto geral de produtos normais (<= R$ 2.000)
-    if not eh_notebook and preco_para_travas is not None:
-        if preco_para_travas > _limite_preco_normal() + 1e-9:
+    if preco_para_travas is not None:
+        if eh_notebook:
+            if preco_para_travas > _limite_preco_notebook() + 1e-9:
+                return True, "notebook_computador_acima_5000"
+        elif preco_para_travas > _limite_preco_normal() + 1e-9:
             return True, "teto_geral_2000"
+        if _eh_tv_categoria(texto_limpo) and preco_para_travas > 1000.0 + 1e-9:
+            return True, "teto_tv_1000"
+        if _eh_perfume_categoria(texto_limpo) and preco_para_travas > 100.0 + 1e-9:
+            return True, "teto_perfume_100"
+        _clim_cat = _eh_climatizador_so_bug(texto_limpo)
+        if _clim_cat in ("climatizador", "ar_condicionado") and preco_para_travas > PRECO_MAX_AR_CONDICIONADO + 1e-9:
+            return True, "bloqueado_trava_so_bug_ar_condicionado"
 
-    # Override explicito do usuario no painel (nao fura anti-loop/teto/notebook/bug)
+    # 3) MODO ESTRITO SO BUG: sem desconto real comprovado >= 60% (original e atual numericos validos) nao envia
+    if not bug60:
+        _cat_sb = _eh_so_bug_consolidado(texto_limpo)
+        if _cat_sb:
+            return True, f"so_bug_sem_bug_{_cat_sb}"
+        return True, "so_bug_sem_bug_60"
+
+    # Override explicito do usuario no painel (nao fura anti-loop/tetos/bug)
     try:
         if _filtro_em_override(texto):
             return False, None
@@ -1484,8 +1547,10 @@ def validar_travas_e_bloqueios(
             return True, "bloqueado_trava_so_bug_placa_mae"
         if "ar condicionado" in termo_trava and preco_para_travas > PRECO_MAX_AR_CONDICIONADO:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
-        desconto = _desconto_comprovado_oferta(texto_limpo, preco_para_travas, preco_original)
-        if desconto + 1e-9 < LIMIAR_DESCONTO_SO_BUG:
+        bloq_trava_bug, _motivo_trava_bug, _po, _pa = _desconto_bug_comprovado(
+            texto_limpo, preco_para_travas, preco_original
+        )
+        if not bloq_trava_bug:
             return True, "bloqueado_trava_so_bug"
 
     # 4c) MAX_PRECO: categoria (TV 1000 / perfume 100), filtros dinamicos, travas numericas e sistema
@@ -1534,16 +1599,7 @@ def validar_travas_e_bloqueios(
     if _eh_roupa_time_torcedor(texto_limpo) and not bug60:
         return True, "camisa_time_sem_bug_60"
 
-    # 6) SO_BUG consolidado: so passa com bug real comprovado >= 60%
-    so_bug_cat = _eh_so_bug_consolidado(texto_limpo)
-    if so_bug_cat:
-        if preco_para_travas is None:
-            # Nao mata sem preco: o enriquecimento curto tenta obter o preco antes do envio.
-            return False, None
-        if not bug60:
-            return True, f"so_bug_sem_bug_{so_bug_cat}"
-
-    # Produtos LIVRES: limiares v9.2 (0 / 0 / 10) - passam normalmente.
+    # 6) SO_BUG consolidado: exigencia de bug >= 60% ja aplicada no topo (modo estrito)
     return False, None
 
 
@@ -2070,8 +2126,8 @@ def _validar_trava_so_bug_termo(texto, termo, preco, preco_original=None):
             return True, "bloqueado_trava_so_bug"
     except (TypeError, ValueError):
         return True, "bloqueado_trava_so_bug"
-    desconto = _desconto_comprovado_oferta(texto, preco, preco_original)
-    if desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
+    ok60, _pct, _orig, _atual = _desconto_bug_comprovado(texto, preco, preco_original)
+    if ok60:
         return False, None
     return True, "bloqueado_trava_so_bug"
 
@@ -4271,8 +4327,8 @@ def limpar_nome_produto(texto):
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
         r"\(\s*\+?\s*por\s*-?\s*\)",
-        r"-?\s*(?:an)?[uú?�]ncio\b",
-        r"\ban[uú?�]ncio\b",
+        r"-?\s*(?:an)?[uú]ncio\b",
+        r"\ban[uú]ncio\b",
         r"\bagora\b",
         r"\bpromo\b$",
     ]
@@ -6436,6 +6492,14 @@ async def worker_fila_envio(intervalo=1.2):
     """Worker unico da fila de envio: prioridade (bug=0) + 1.2s + RetryAfter."""
     _FILA_ENVIO_WORKER_LOOP[0] = asyncio.get_running_loop()
     _WORKER_FILA_ENVIO_ATIVO[0] = True
+
+    def _resolver_futuro(fut, valor):
+        try:
+            if fut is not None and not fut.done():
+                fut.get_loop().call_soon_threadsafe(fut.set_result, valor)
+        except Exception:
+            pass
+
     try:
         while True:
             _prioridade, _seq, job = await FILA_ENVIO.get()
@@ -6447,16 +6511,13 @@ async def worker_fila_envio(intervalo=1.2):
                     resultado = await asyncio.to_thread(
                         fn, *job.get("args", ()), **job.get("kwargs", {})
                     )
-                if fut is not None and not fut.done():
-                    fut.set_result(resultado)
+                _resolver_futuro(fut, resultado)
             except asyncio.CancelledError:
-                if fut is not None and not fut.done():
-                    fut.set_result(False)
+                _resolver_futuro(fut, False)
                 raise
             except Exception as e:
                 log.error("worker_fila_envio erro: %s", e)
-                if fut is not None and not fut.done():
-                    fut.set_result(False)
+                _resolver_futuro(fut, False)
             finally:
                 try:
                     FILA_ENVIO.task_done()
@@ -6478,16 +6539,21 @@ def motor_worker_fila_envio():
 
 
 async def _enviar_pela_fila(prioridade=5, fn=None, *args, **kwargs):
-    loop = asyncio.get_running_loop()
+    loop_atual = asyncio.get_running_loop()
     alvo = fn or enviar_oferta_blindada
-    if _FILA_ENVIO_WORKER_LOOP[0] is not loop or not _WORKER_FILA_ENVIO_ATIVO[0]:
+    loop_worker = _FILA_ENVIO_WORKER_LOOP[0]
+    if loop_worker is None or loop_worker.is_closed() or not _WORKER_FILA_ENVIO_ATIVO[0]:
         return await asyncio.to_thread(alvo, *args, **kwargs)
-    fut = loop.create_future()
+    fut = loop_atual.create_future()
     _FILA_ENVIO_SEQ[0] += 1
-    FILA_ENVIO.put_nowait((
-        int(prioridade), _FILA_ENVIO_SEQ[0],
-        {"fn": alvo, "args": args, "kwargs": kwargs, "future": fut},
-    ))
+    job = {"fn": alvo, "args": args, "kwargs": kwargs, "future": fut}
+    try:
+        loop_worker.call_soon_threadsafe(
+            FILA_ENVIO.put_nowait,
+            (int(prioridade), _FILA_ENVIO_SEQ[0], job),
+        )
+    except Exception:
+        return await asyncio.to_thread(alvo, *args, **kwargs)
     try:
         return await asyncio.wait_for(fut, timeout=60)
     except Exception:
@@ -6510,12 +6576,41 @@ def _obter_tg_dedup_async_lock():
     return _obter_tg_send_async_lock()
 
 
+def _prioridade_envio_kwargs(kwargs):
+    tipo = str((kwargs or {}).get("tipo") or "").strip().lower()
+    if tipo == "bug":
+        return 0
+    origem = str((kwargs or {}).get("origem") or "").strip().lower()
+    canal = str((kwargs or {}).get("canal") or "").strip()
+    if origem.startswith("telegram") or canal.startswith("@"):
+        return 1
+    return 2
+
+
 def enviar_telegram(*args, **kwargs):
+    prioridade = _prioridade_envio_kwargs(kwargs)
+    loop_worker = _FILA_ENVIO_WORKER_LOOP[0]
+    if loop_worker is not None and loop_worker.is_running() and _WORKER_FILA_ENVIO_ATIVO[0]:
+        try:
+            fut_c = asyncio.run_coroutine_threadsafe(
+                _enviar_pela_fila(prioridade, enviar_oferta_blindada, *args, **kwargs),
+                loop_worker,
+            )
+        except Exception:
+            fut_c = None
+        if fut_c is not None:
+            try:
+                return fut_c.result(timeout=70)
+            except Exception:
+                return False
     return enviar_oferta_blindada(*args, **kwargs)
 
 
 async def enviar_telegram_async(*args, **kwargs):
-    return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
+    prioridade = kwargs.pop("prioridade", None)
+    if prioridade is None:
+        prioridade = _prioridade_envio_kwargs(kwargs)
+    return await _enviar_pela_fila(prioridade, enviar_oferta_blindada, *args, **kwargs)
 
 
 def enviar_oferta_blindada(
@@ -6706,7 +6801,9 @@ def enviar_oferta_blindada(
                 _preco_orig_trava = _po_trava
         except Exception:
             _preco_orig_trava = None
-        bloqueado, motivo = validar_travas_e_bloqueios(titulo_eff, preco_num, _preco_orig_trava)
+        bloqueado, motivo = validar_travas_e_bloqueios(
+            titulo_eff, preco_num, _preco_orig_trava
+        )
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
             return _fluxo_barrar("trava:" + str(motivo or "bloqueado"))
@@ -13012,20 +13109,22 @@ def _backup_filtros_fixado():
         if len(texto) > 4096:
             log.warning("Backup de filtros excede 4096 caracteres (%d); envio ignorado.", len(texto))
             return False
-        msg_id = _BACKUP_MSG_ID if str(_BACKUP_MSG_CHAT_ID or "") == str(chat_id) else None
-        if not msg_id:
-            try:
-                info = _bot_api("getChat", {"chat_id": str(chat_id)}, timeout=10)
-                pinned = info.get("pinned_message") if isinstance(info, dict) else None
-                if isinstance(pinned, dict):
-                    texto_pin = str(pinned.get("text") or pinned.get("caption") or "")
-                    if "BACKUP_FILTROS_DINAMICOS" in texto_pin:
-                        msg_id = int(pinned.get("message_id") or 0) or None
-                        if msg_id:
-                            _BACKUP_MSG_ID = msg_id
-                            _BACKUP_MSG_CHAT_ID = str(chat_id)
-            except Exception:
-                msg_id = None
+        # Resiliente a nova mensagem fixada: sempre confere o pinned atual antes de editar.
+        msg_id = None
+        try:
+            info = _bot_api("getChat", {"chat_id": str(chat_id)}, timeout=10)
+            pinned = info.get("pinned_message") if isinstance(info, dict) else None
+            if isinstance(pinned, dict):
+                pin_id = int(pinned.get("message_id") or 0) or None
+                texto_pin = str(pinned.get("text") or pinned.get("caption") or "")
+                if pin_id and "BACKUP_FILTROS_DINAMICOS" in texto_pin:
+                    msg_id = pin_id
+                    _BACKUP_MSG_ID = pin_id
+                    _BACKUP_MSG_CHAT_ID = str(chat_id)
+        except Exception:
+            msg_id = None
+        if not msg_id and str(_BACKUP_MSG_CHAT_ID or "") == str(chat_id) and _BACKUP_MSG_ID:
+            msg_id = int(_BACKUP_MSG_ID)
         res = None
         if msg_id:
             res = _bot_api(
@@ -13039,6 +13138,8 @@ def _backup_filtros_fixado():
                 timeout=15,
             )
             if res:
+                _BACKUP_MSG_ID = int(msg_id)
+                _BACKUP_MSG_CHAT_ID = str(chat_id)
                 return True
         if not pode_criar:
             log.info(
@@ -13276,7 +13377,10 @@ def _restaurar_filtros_do_backup():
     pinned = res.get("pinned_message")
     if not isinstance(pinned, dict):
         return False
-    dados = _extrair_json_do_backup(pinned.get("text") or pinned.get("caption") or "")
+    texto_pin = str(pinned.get("text") or pinned.get("caption") or "")
+    if "BACKUP_FILTROS_DINAMICOS" not in texto_pin:
+        return False
+    dados = _extrair_json_do_backup(texto_pin)
     chaves_validas = {
         "bloqueados_total", "bloqueados_ate", "bloqueados_acima",
         "desativados_temporarios", "liberados_override", "alertas_monitorados",

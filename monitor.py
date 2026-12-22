@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v10.4"
+BOT_VERSION = "v10.5"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1010,6 +1010,10 @@ def aceitar_oferta(item, desconto=None):
     if preco is None or preco <= 0:
         return None
 
+    _bloq_strict, _motivo_strict = validar_travas_e_bloqueios(titulo, preco, original)
+    if _bloq_strict:
+        return None
+
     calculado = calcular_desconto(item)
     if calculado is not None:
         desconto = calculado
@@ -1063,8 +1067,8 @@ def aceitar_oferta(item, desconto=None):
         "ascensao do ronin", "ascensão do ronin", "rise of the ronin",
     ]
     tem_jogo = any(termo in normal_lower for termo in termos_bloqueio_jogo)
-    if tem_jogo and not prioridade and limite is None:
-        # Jogo em preço normal sem prioridade/limite -> bloqueia imediatamente
+    if tem_jogo and not prioridade and limite is None and not bug60:
+        # Jogo em preco normal sem prioridade/limite e sem bug >= 60% -> bloqueia imediatamente
         return None
     
     promocao_geral_livre = not (prioridade or limite is not None or trava_sistema)
@@ -1075,10 +1079,10 @@ def aceitar_oferta(item, desconto=None):
         if DESCONTO_GERAL_MINIMO > 0 and (desconto is None or desconto + 1e-9 < DESCONTO_GERAL_MINIMO):
             return None
     else:
-        # Travas e regras especificas mantem o patamar antigo de 65%.
+        # Travas e regras especificas: modo estrito SO BUG exige >= 60%.
         if original is None or original <= 0:
             return None
-        if desconto is not None and desconto < 65.0:
+        if desconto is not None and desconto < LIMIAR_DESCONTO_SO_BUG_MONITOR:
             return None
 
     if prioridade:
@@ -5163,6 +5167,51 @@ def _eh_roupa_time_mon(texto):
     return False
 
 
+def _eh_climatizador_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return None
+    if _so_bug_contem_mon(tn, ("climatizador", "climatizadores")):
+        return "climatizador"
+    if _so_bug_contem_mon(tn, ("ar condicionado", "split", "inverter", "btus", "maxcomfort")):
+        return "ar_condicionado"
+    if _so_bug_contem_mon(tn, ("ventilador", "ventiladores", "circulador de ar", "circulador")):
+        return "ventilador"
+    if _so_bug_contem_mon(tn, ("frigobar", "frigobares", "minibar", "mini bar")):
+        return "frigobar"
+    return None
+
+
+def _eh_desodorante_mon(texto):
+    return _so_bug_contem_mon(
+        _norm_so_bug_mon(texto),
+        ("desodorante", "desodorantes", "antitranspirante", "antitranspirantes", "antiperspirante", "antiperspirantes"),
+    )
+
+
+def _eh_barbeador_lamina_mon(texto):
+    return _so_bug_contem_mon(
+        _norm_so_bug_mon(texto),
+        ("barbeador", "barbeadores", "aparelho de barbear", "lamina", "laminas", "navalha", "navalhas", "gilete"),
+    )
+
+
+def _eh_porta_joias_vidro_cristal_mon(texto):
+    return _so_bug_contem_mon(
+        _norm_so_bug_mon(texto),
+        ("porta joias", "porta joia", "vidro", "vidros", "cristal", "cristais"),
+    )
+
+
+def _eh_airsoft_armas_replicas_mon(texto):
+    return _so_bug_contem_mon(
+        _norm_so_bug_mon(texto),
+        ("airsoft", "airsofts", "arma", "armas", "arma de fogo", "rifle", "rifles", "fuzil", "fuzis",
+         "pistola", "pistolas", "revolver", "revolveres", "espingarda", "espingardas",
+         "carabina", "carabinas", "municao", "municoes", "replica", "replicas"),
+    )
+
+
 def _categoria_so_bug_ampliada_mon(texto):
     if _eh_cafe_consumivel_mon(texto):
         return "cafe_consumivel"
@@ -5172,6 +5221,17 @@ def _categoria_so_bug_ampliada_mon(texto):
         return "dispositivo_optica"
     if _eh_bebida_comida_mon(texto):
         return "bebida_comida"
+    climatico = _eh_climatizador_mon(texto)
+    if climatico:
+        return climatico
+    if _eh_desodorante_mon(texto):
+        return "desodorante"
+    if _eh_barbeador_lamina_mon(texto):
+        return "barbeador_lamina"
+    if _eh_porta_joias_vidro_cristal_mon(texto):
+        return "porta_joias_vidro_cristal"
+    if _eh_airsoft_armas_replicas_mon(texto):
+        return "airsoft_armas_replicas"
     return None
 
 
@@ -5360,15 +5420,25 @@ def validar_travas_e_bloqueios(
 
     p = para_numero(preco)
     eh_notebook = _eh_notebook_ou_computador_mon(texto_full)
-    if eh_notebook and p is not None and p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
-        return True, "notebook_computador_acima_5000"
+    if p is not None:
+        if eh_notebook:
+            if p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
+                return True, "notebook_computador_acima_5000"
+        elif p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
+            return True, "teto_geral_2000"
+        if _eh_tv_categoria_mon(texto_full) and p > 1000.0 + 1e-9:
+            return True, "teto_tv_1000"
+        if _titulo_eh_perfume(texto_full) and p > 100.0 + 1e-9:
+            return True, "teto_perfume_100"
+        _clim_cat = _eh_climatizador_mon(texto_full)
+        if _clim_cat in ("climatizador", "ar_condicionado") and p > 650.0 + 1e-9:
+            return True, "bloqueado_trava_so_bug_ar_condicionado"
 
-    # Rota expressa: bug real comprovado >= 60% OFF (preco original e atual numericos validos)
-    if _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
-        return False, None
-
-    if not eh_notebook and p is not None and p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
-        return True, "teto_geral_2000"
+    # MODO ESTRITO SO BUG: sem desconto real comprovado >= 60% nao envia
+    ok60 = _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
+    if not ok60:
+        _cat_sb = _categoria_so_bug_ampliada_mon(texto_full)
+        return True, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
 
     bloq_num, motivo_num = _travas_teto_por_numero_mon(texto_full, p)
     if bloq_num:
@@ -5389,16 +5459,22 @@ def _kabum_passa_travas(item):
     if titulo_ignorado(titulo) or titulo_generico(titulo):
         return False, "titulo_ignorado"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
-    # Rota expressa: bug real comprovado >= 60% OFF passa antes das travas
-    if _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
-        return True, None
-
+    bug60 = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
     eh_notebook = _eh_notebook_ou_computador_mon(titulo)
     if eh_notebook:
         if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return False, "notebook_computador_acima_5000"
     elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9:
         return False, "teto_geral_2000"
+    if _eh_tv_categoria_mon(titulo) and preco > 1000.0 + 1e-9:
+        return False, "teto_tv_1000"
+    if _titulo_eh_perfume(titulo) and preco > 100.0 + 1e-9:
+        return False, "teto_perfume_100"
+    if _eh_climatizador_mon(titulo) in ("climatizador", "ar_condicionado") and preco > 650.0 + 1e-9:
+        return False, "bloqueado_trava_so_bug_ar_condicionado"
+    if not bug60:
+        _cat_sb = _categoria_so_bug_ampliada_mon(titulo)
+        return False, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
 
     filtros = _kabum_listas_filtros_dinamicos()
 
@@ -5423,11 +5499,11 @@ def _kabum_passa_travas(item):
             return False, "bloqueado_trava_so_bug"
 
     cat_so_bug = _categoria_so_bug_ampliada_mon(titulo)
-    if cat_so_bug:
+    if cat_so_bug and not bug60:
         return False, f"so_bug_sem_bug_{cat_so_bug}"
-    if _eh_roupa_time_mon(titulo):
+    if _eh_roupa_time_mon(titulo) and not bug60:
         return False, "camisa_time_sem_bug_60"
-    if _kabum_termo_combina("brinquedo", texto_norm):
+    if _kabum_termo_combina("brinquedo", texto_norm) and not bug60:
         original_brinq = para_numero(item.get("original_price"))
         desconto_brinq = para_numero(item.get("discount"))
         if desconto_brinq is None and original_brinq is not None and original_brinq > preco > 0:
