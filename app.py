@@ -1496,12 +1496,14 @@ def validar_travas_e_bloqueios(
         if _clim_cat in ("climatizador", "ar_condicionado") and preco_para_travas > PRECO_MAX_AR_CONDICIONADO + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
 
-    # 3) MODO ESTRITO SO BUG: sem desconto real comprovado >= 60% (original e atual numericos validos) nao envia
-    if not bug60:
-        _cat_sb = _eh_so_bug_consolidado(texto_limpo)
-        if _cat_sb:
-            return True, f"so_bug_sem_bug_{_cat_sb}"
-        return True, "so_bug_sem_bug_60"
+    # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 60%
+    # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
+    _cat_sb = _eh_so_bug_consolidado(texto_limpo)
+    if _cat_sb and not bug60:
+        # Apenas categorias restritas (so_bug) sem bug >= 60% sao bloqueadas
+        return True, f"so_bug_sem_bug_{_cat_sb}"
+    # Produtos normais sem bug60: continuam para verificacoes abaixo
+    # (já passaram dos tetos universais: teto_geral_4000, TV, perfume, A/C)
 
     # Override explicito do usuario no painel (nao fura anti-loop/tetos/bug)
     try:

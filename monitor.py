@@ -3973,8 +3973,12 @@ def enviar_oferta_blindada(
     texto_puro = limpar_html(texto)
     links = re.findall(r"https?://[^\s<>\"']+", texto_puro)
     if not links:
-        print("[BLOQUEADO] monitor.py: oferta sem link de loja direto.", file=sys.stderr)
-        return 0
+        # Fallback: tentar extrair link do texto original antes do limpar_html
+        links_orig = re.findall(r"https?://[^\s<>\"']+", str(texto or ""))
+        if not links_orig:
+            print("[BLOQUEADO] monitor.py: oferta sem link de loja direto.", file=sys.stderr)
+            return 0
+        links = links_orig
     link_bruto = html.unescape(links[0]).rstrip(".,;)")
 
     titulo_val = _limpar_titulo_monitor(titulo_da_mensagem(texto_puro, 200))
@@ -4094,8 +4098,9 @@ def enviar_oferta_blindada(
     if not imagem:
         imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=3.5)
     if not imagem:
-        print(f"[DESCARTADO] monitor.py: oferta sem foto valida (Lei Petrea 4): {titulo_val[:80]}", file=sys.stderr)
-        return 0
+        print(f"[INFO] monitor.py: oferta sem imagem propria; fallback para send_message: {titulo_val[:80]}", file=sys.stderr)
+        # Fallback: tentar envio via sendMessage (texto) em _enviar_telegram_impl
+        # O semaforo e locks ja estao dispostos para este cenario
 
     # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
     with _ENVIO_LOCK:
@@ -4210,11 +4215,7 @@ def enviar_oferta_blindada(
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
-    if not imagem:
-        print("[DESCARTADO] monitor.py: envio sem foto bloqueado (Lei Petrea 4).", file=sys.stderr)
-        return None
-
-    def _enviar_simples():
+    def _enviar_com_foto():
         """v10.4: envia foto; se falhar, tenta upload e por fim fallback sendMessage HTML."""
         mid = enviar_telegram_api(
             token,
@@ -4246,6 +4247,39 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
                 "disable_web_page_preview": True,
             },
         )
+
+    def _enviar_somente_texto():
+        """Envia apenas texto via sendMessage (fallback quando nao ha imagem)."""
+        return enviar_telegram_api(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": texto,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
+
+    if imagem:
+        mid = _enviar_com_foto()
+        if mid:
+            return mid
+        # Se chegou aqui, o envio com foto falhou completamente; tentar sendMessage apenas
+        mid = _enviar_somente_texto()
+        if mid:
+            print("[INFO] monitor.py: foto falhou, enviado via sendMessage (fallback).", file=sys.stderr)
+            return mid
+        print("[INFO] monitor.py: foto e sendMessage falharam.", file=sys.stderr)
+        return None
+    else:
+        # Sem imagem: tentar sendMessage direto (fallback rapido)
+        mid = _enviar_somente_texto()
+        if mid:
+            print("[INFO] monitor.py: enviando sem foto (sendMessage fallback).", file=sys.stderr)
+            return mid
+        print("[INFO] monitor.py: sendMessage também falhou sem foto.", file=sys.stderr)
+        return None
 
     # Retry real para HTTP 429 / retry_after do Telegram
     for tentativa in range(3):
