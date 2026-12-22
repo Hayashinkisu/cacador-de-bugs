@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.1"
+BOT_VERSION = "v10.2"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -442,7 +442,8 @@ def _nome_eh_destino_bot(*valores):
 
 _MARCADORES_MENSAGEM_PROPRIA = (
     "oferta encontrada", "preco no link", "fonte:", "(canal:",
-    "backup_filtros_dinamicos", "alerta prioritario",
+    "backup_filtros_dinamicos", "backup filtros dinamicos", "alerta prioritario",
+    "alerta de bug encontrado", "cupons ativos encontrados", "cupom ativo encontrado",
 )
 
 
@@ -1008,13 +1009,25 @@ def _travas_teto_por_numero(texto, preco):
         termos.extend(str(t) for t in (escopo.get("travas_so_bug") or []) if t)
     except Exception:
         pass
+    try:
+        backup = _carregar_backup_travas_arquivo()
+        termos.extend(str(t) for t in (backup.get("bloqueados_total") or []) if t)
+        for chave in ("bloqueados_ate", "bloqueados_acima"):
+            for entrada in backup.get(chave) or []:
+                if isinstance(entrada, dict) and entrada.get("ativo") is not False and entrada.get("termo"):
+                    termos.append(str(entrada.get("termo")))
+        for t in backup.get("travas_so_bug") or []:
+            termos.append(str(t.get("termo") if isinstance(t, dict) else t))
+    except Exception:
+        pass
     for padrao in _TRAVAS_SISTEMA_PADRAO:
         if padrao.get("termo"):
             termos.append(str(padrao.get("termo")))
     for termo in termos:
+        termo_limpo = _limpar_sufixo_regra_trava(str(termo or "").strip())
         m = re.match(
             r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
-            str(termo or "").strip(),
+            termo_limpo,
         )
         if not m:
             continue
@@ -1059,6 +1072,12 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
     try:
         unificado = _listas_travas_unificadas()
         for termo in unificado.get("total") or []:
+            termo_limpo = _limpar_sufixo_regra_trava(str(termo or ""))
+            if re.match(
+                r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
+                termo_limpo,
+            ):
+                continue
             if _contem_termo(texto, [termo]):
                 return True, "bloqueado_total"
         for entrada in list(unificado.get("ate") or []) + list(unificado.get("acima") or []):
@@ -1348,6 +1367,11 @@ def health_check():
     )
     telethon_conectado = bool(telethon_configurado and telethon_status == "conectado")
     motores_ok = len(threads_vivas) > 0
+    try:
+        _travas_unif = _listas_travas_unificadas()
+        travas_ativas_total = sum(len(_travas_unif.get(k) or []) for k in ("total", "ate", "acima", "so_bug"))
+    except Exception:
+        travas_ativas_total = len(_TRAVAS_SISTEMA_PADRAO)
     return {
         "ok": motores_ok,
         "status": "live" if motores_ok else "degradado",
@@ -1364,7 +1388,8 @@ def health_check():
         "reinicios_watchdog": metricas.get("watchdog_reinicios", 0),
         "flood_telethon_count": metricas.get("flood_telethon", 0),
         "retry_after_count": metricas.get("retry_after", 0),
-        "travas_ativas_total": len(_TRAVAS_SISTEMA_PADRAO),
+        "travas_ativas_total": travas_ativas_total,
+        "travas_padrao_total": len(_TRAVAS_SISTEMA_PADRAO),
         "auditoria_live": {
             "perfumes_vazados": _perfumes_vazados_live,
             "brinquedos_vazados": _brinquedos_vazados_live,
@@ -1552,6 +1577,7 @@ def _limpar_sufixo_regra_trava(termo):
     t = str(termo or "").strip()
     t = re.sub(r"\s*\(\s*s[oó]\s*bug\s*\)\s*$", "", t, flags=re.IGNORECASE)
     t = re.sub(r"\s*\(\s*bloqueado[^)]*\)\s*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*(?:bloq\.?\s*total|bloqueio\s+total|bloqueado\s+total)\s*$", "", t, flags=re.IGNORECASE)
     return t.strip()
 
 
@@ -1736,17 +1762,15 @@ def _listas_travas_unificadas(chat_id=None):
         else:
             termo = _norm(entrada)
         tn = termo
+        if tag == "bloqueados_ate":
+            tag = "ate"
+        elif tag == "bloqueados_acima":
+            tag = "acima"
         key = (tag, tn) if tn else None
         if not tn or key in vistos:
             return
         vistos.add(key)
-        if tag == "ate":
-            try:
-                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
-            except (TypeError, ValueError):
-                valor = None
-            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
-        elif tag == "acima":
+        if tag in ("ate", "acima"):
             try:
                 valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
             except (TypeError, ValueError):
@@ -2657,22 +2681,55 @@ def _atualizar_alerta_monitorado(alerta_id, chat_id=None, **campos):
 def _remover_ruido_preco(texto):
     """Remove valores de parcelas e frete para nao confundir com preco final do produto."""
     t = str(texto or "")
+    t = re.sub(r"(?i)&nbsp;|&#160;|&amp;", " ", t)
     num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:[.,][0-9]{1,2})?"
+    # v10.2: unidade/cada e parenteses unitarios ANTES de "por" (Amazon: "unidade por R$ 5,75 (R$5,75/unidade)")
+    t = re.sub(
+        rf"(?i)\([^)]*(?:unidade|cada|/\s*un(?:idade)?)[^)]*\)",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\b(?:unidade|cada)\s+por\s+r\$\s*(?:{num})",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\bpor\s+r\$\s*(?:{num})\s*\([^)]*(?:unidade|cada|/\s*un(?:idade)?)[^)]*\)",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)(?<![a-z])r\$\s*(?:{num})\s*(?:/\s*un(?:idade)?|por\s+un(?:idade)?)\b",
+        " ",
+        t,
+    )
+    # v10.2: "R$ X a mais no cartao" e "total parcelado R$ X" sao ruido, nao preco final
+    t = re.sub(
+        rf"(?i)r\$\s*(?:{num})\s*(?:a\s+mais\s+)?no\s+cart[aã]o\b",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)\btotal\s+parcelado\s*:?\s*r\$\s*(?:{num})",
+        " ",
+        t,
+    )
     # parcelas: "12x de R$ 99,90", "em ate 10x sem juros de R$ 9,90", "12x R$ 9,90"
     t = re.sub(
         rf"(?i)\b(?:em\s+)?(?:at[eé]\s+)?\d{{1,2}}\s*x(?:\s+(?:sem\s+juros|s/\s*juros|de|por|apenas|no\s+cart[aã]o|no\s+pix)){{0,4}}\s*:?\s*(?:apenas\s+)?r\$\s*(?:{num})",
         " ",
         t,
     )
-    # "frete R$ 9,90", "frete de R$ 9,90", "entrega: R$ 9,90"
+    # v10.2: "R$ 9,90 de frete" PRIMEIRO; antes "frete R$ 69,00" consumia o preco seguinte
     t = re.sub(
-        rf"(?i)\b(?:frete|entrega)\b(?:\s+(?:gr[aá]tis))?(?:\s*(?:de|por|a partir de|:))?\s*r\$\s*(?:{num})",
+        rf"(?i)r\$\s*(?:{num})\s*(?:de\s+)?(?:frete|entrega)\b",
         " ",
         t,
     )
-    # "R$ 9,90 de frete" / "R$ 9,90 frete"
+    # "frete R$ 9,90", "frete de R$ 9,90", "entrega: R$ 9,90"
     t = re.sub(
-        rf"(?i)r\$\s*(?:{num})\s*(?:de\s+)?(?:frete|entrega)\b",
+        rf"(?i)\b(?:frete|entrega)\b(?:\s+(?:gr[aá]tis))?(?:\s*(?:de|por|a partir de|:))?\s*r\$\s*(?:{num})",
         " ",
         t,
     )
@@ -2824,9 +2881,11 @@ def extrair_preco(texto):
         re.IGNORECASE,
     )
     if m_por:
-        val = _parse_brl(m_por.group(1))
-        if val is not None:
-            return val
+        antes_por = t[max(0, m_por.start() - 24):m_por.start()].lower()
+        if not re.search(r"(?:unidade|cada|frete|entrega|parcela[s]?|\d{1,2}\s*x)\s*$", antes_por):
+            val = _parse_brl(m_por.group(1))
+            if val is not None:
+                return val
     precos = _extrair_todos_precos(t)
     vals = [v for _, v in precos]
     if not vals:
@@ -5566,9 +5625,9 @@ def _consultar_dedup_persistente_tg(chat_id, canonical_id, preco_num, aliases=No
         queda_real = (
             preco_atual > 0
             and preco_anterior > 0
-            and preco_atual <= preco_anterior * 0.95
+            and preco_atual <= preco_anterior * (1.0 - QUEDA_MINIMA_PRODUTO / 100.0) + 1e-9
         )
-        if not queda_real or queda_pct <= QUEDA_MINIMA_PRODUTO + 1e-9:
+        if not queda_real or queda_pct + 1e-9 < QUEDA_MINIMA_PRODUTO:
             log.info(
                 "TRAVA DEDUP TG: bloqueado_repetido_hoje '%s' ja enviado hoje por R$ %.2f (atual R$ %.2f, queda %.2f%%) -> bloqueado",
                 canonical_id, preco_anterior, preco_atual, queda_pct,
@@ -9555,25 +9614,122 @@ def _extrair_itens_gatry(html_texto, base_url="https://www.gatry.com", max_items
     return _completar_itens_portal_json(itens, html_texto, "Gatry", base_url, max_items)
 
 
+def _extrair_itens_gatry_api(dados, max_items=40):
+    """v10.2: API oficial do Gatry traz foto (image_keys) e link direto da loja."""
+    itens = []
+    vistos = set()
+    promos = dados.get("promotions") if isinstance(dados, dict) else None
+    if not isinstance(promos, list):
+        return itens
+    base_img = "https://d3h0muvr7057ky.cloudfront.net/"
+    for promo in promos:
+        if not isinstance(promo, dict):
+            continue
+        promo_id = str(promo.get("id") or "").strip()
+        titulo = _limpar_titulo_card(str(promo.get("title") or "").strip())
+        if not promo_id or not titulo or len(titulo) < 6:
+            continue
+        chave = promo_id
+        if chave in vistos:
+            continue
+        try:
+            preco = round(float(promo.get("price_cents")) / 100.0, 2)
+            antigo_bruto = promo.get("old_price_cents")
+            antigo = round(float(antigo_bruto) / 100.0, 2) if antigo_bruto is not None else None
+        except (TypeError, ValueError):
+            continue
+        if preco is None or preco <= 0:
+            continue
+        if antigo is not None and antigo <= preco:
+            antigo = None
+        loja_txt = str(promo.get("store_name") or promo.get("store_domain") or "").strip()
+        loja = _detectar_loja_oferta(f"{loja_txt} {titulo}")
+        valores = [antigo, preco] if antigo is not None else [preco]
+        texto = _montar_texto_card(titulo, valores, "", loja)
+        link = str(promo.get("url") or "").strip()
+        if not link.startswith(("http://", "https://")) or _eh_url_gatry(link):
+            slug = str(promo.get("slug") or "").strip()
+            link = f"https://www.gatry.com/promocoes/{promo_id}" + (f"/{slug}" if slug else "")
+        foto = None
+        for chave_img in (promo.get("image_keys") or []):
+            if isinstance(chave_img, str) and chave_img.strip():
+                foto = base_img + chave_img.strip().lstrip("/")
+                break
+        cupom = str(promo.get("code") or "").strip()
+        vistos.add(chave)
+        itens.append({
+            "texto": texto,
+            "titulo": titulo,
+            "preco": preco,
+            "link": link,
+            "link_cupom": link if cupom else "",
+            "cupom": cupom,
+            "foto": foto,
+            "origem": "Gatry",
+            "canal": "Fonte: Gatry",
+            "loja": loja,
+            "ts": time.time(),
+        })
+        if len(itens) >= max_items:
+            break
+    return itens
+
+
 def buscar_gatry(max_items=40):
     itens = []
-    for url_gatry in ("https://www.gatry.com/promocoes", "https://www.gatry.com/"):
-        try:
-            r = requests.get(
-                url_gatry,
+    vistos_info = set()
+    paginas_vazias = 0
+    try:
+        max_paginas = min(6, max(1, (int(max_items) + 9) // 10))
+        for pagina in range(max_paginas):
+            r_api = requests.get(
+                f"https://www.gatry.com/v1/promotions?offset={pagina * 10}",
                 headers=_headers_portal_chrome("https://www.gatry.com/promocoes"),
                 timeout=8,
             )
-            if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
-                itens = _extrair_itens_gatry(
-                    _texto_html_resposta_v6(r), "https://www.gatry.com", max_items=max_items
-                )
+            if getattr(r_api, "status_code", 0) != 200 or not getattr(r_api, "content", None):
+                log.warning("Gatry API HTTP %s", getattr(r_api, "status_code", "?"))
+                break
+            lote = _extrair_itens_gatry_api(r_api.json(), max_items=max_items - len(itens))
+            novos = 0
+            for item in lote:
+                chave_item = url_limpa_dedup(item.get("link") or "") or item.get("link") or item.get("titulo")
+                if not chave_item or chave_item in vistos_info:
+                    continue
+                vistos_info.add(chave_item)
+                itens.append(item)
+                novos += 1
+                if len(itens) >= max_items:
+                    break
+            if len(itens) >= max_items:
+                break
+            if novos == 0:
+                paginas_vazias += 1
+                if paginas_vazias >= 2:
+                    break
             else:
-                log.warning("Gatry HTTP %s (%s)", getattr(r, "status_code", "?"), url_gatry)
-        except Exception as e:
-            log.warning("Falha Gatry: %s", e)
-        if itens:
-            break
+                paginas_vazias = 0
+    except Exception as e:
+        log.warning("Falha Gatry API: %s", e)
+        itens = []
+    if not itens:
+        for url_gatry in ("https://www.gatry.com/promocoes", "https://www.gatry.com/"):
+            try:
+                r = requests.get(
+                    url_gatry,
+                    headers=_headers_portal_chrome("https://www.gatry.com/promocoes"),
+                    timeout=8,
+                )
+                if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
+                    itens = _extrair_itens_gatry(
+                        _texto_html_resposta_v6(r), "https://www.gatry.com", max_items=max_items
+                    )
+                else:
+                    log.warning("Gatry HTTP %s (%s)", getattr(r, "status_code", "?"), url_gatry)
+            except Exception as e:
+                log.warning("Falha Gatry: %s", e)
+            if itens:
+                break
     log.info("Gatry: %d item(ns) extraido(s)", len(itens))
     return itens
 
