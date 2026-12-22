@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.5"
+BOT_VERSION = "v9.6"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -800,6 +800,47 @@ def _desconto_comprovado_oferta(titulo, preco, preco_original=None):
     return ((ref - p) / ref) * 100.0 if ref > 0 else 0.0
 
 
+def _travas_teto_por_numero(texto, preco):
+    """v9.6: trava com nome terminando em preco (ex: 'Smart TV 1000') vira termo base com teto."""
+    if not texto or preco is None:
+        return False, None
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return False, None
+    termos = []
+    try:
+        escopo = _ler_escopo_filtros(None)
+        termos.extend(str(t) for t in (escopo.get("bloqueados_total") or []) if t)
+        for chave in ("bloqueados_ate", "bloqueados_acima"):
+            for entrada in escopo.get(chave) or []:
+                if isinstance(entrada, dict) and entrada.get("ativo") is not False and entrada.get("termo"):
+                    termos.append(str(entrada.get("termo")))
+        termos.extend(str(t) for t in (escopo.get("travas_so_bug") or []) if t)
+    except Exception:
+        pass
+    for padrao in _TRAVAS_SISTEMA_PADRAO:
+        if padrao.get("termo"):
+            termos.append(str(padrao.get("termo")))
+    for termo in termos:
+        m = re.match(
+            r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
+            str(termo or "").strip(),
+        )
+        if not m:
+            continue
+        base = m.group(1).strip()
+        teto = _parse_brl(m.group(2))
+        if teto is None or teto < 100:
+            continue
+        candidatos = [base]
+        if _normalizar_para_termos(base) in ("smart tv", "smarttv", "tv smart"):
+            candidatos.extend(["TV", "televisao", "televisor"])
+        if _contem_termo(texto, candidatos) and p > teto + 1e-9:
+            return True, "bloqueado_ate_atingir_valor"
+    return False, None
+
+
 def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
     """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
 
@@ -817,6 +858,12 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
         bloq, motivo = aplicar_filtros_dinamicos(texto, preco, preco_original)
         if bloq:
             return True, motivo or "bloqueado_dinamico"
+    except Exception:
+        pass
+    try:
+        bloq_num, motivo_num = _travas_teto_por_numero(texto, preco)
+        if bloq_num:
+            return True, motivo_num or "bloqueado_ate_atingir_valor"
     except Exception:
         pass
 
@@ -2229,6 +2276,18 @@ def _remover_ruido_preco(texto):
         " ",
         t,
     )
+    # v9.6: ignora preco unitario entre parenteses: "(7,12 cada)", "(R$ 7,12/un)"
+    t = re.sub(
+        rf"(?i)\(\s*(?:r\$\s*)?(?:{num})\s*(?:cada|por\s+un(?:idade)?|/\s*un(?:idade)?|a\s+un(?:idade)?|un(?:idade)?)\s*\)",
+        " ",
+        t,
+    )
+    # v9.6: ignora preco unitario fora de parenteses: "R$ 7,12 cada" / "R$ 7,12/un"
+    t = re.sub(
+        rf"(?i)(?:r\$\s*)?(?:{num})\s*(?:cada|/\s*un(?:idade)?)\b",
+        " ",
+        t,
+    )
     return t
 
 
@@ -3101,6 +3160,9 @@ PADROES_CORTE_TITULO = [
     r"\bcanal\s+exclusivo\b",
     r"\blink\s+do\s+produto\b",
     r"\bpre[cç]o\s+(?:at[eé]|ate)\b",
+    r"\bprograme\s+e\s+poupe\b",
+    r"\bcancele\s+quando\s+quiser\b",
+    r"\bno\s+pix\b",
     r"\b(?:algodao|algodão|doce)\b",
     r"\bfermento\b",
     r"\b(coca-cola|coca cola|refrigerante)\b",
@@ -5485,9 +5547,9 @@ def enviar_oferta_blindada(
             foto_bytes = _baixar_foto_fresca(og_img)
             if foto_bytes:
                 log.info("Foto recuperada via og:image/API (%s): %s", origem, og_img[:120])
+    # v9.6: sem foto valida nao descarta mais; segue para envio via sendMessage.
     if not foto_bytes:
-        log.info("TRAVA FOTO OBRIGATORIA: oferta descartada sem imagem valida (%s)", origem)
-        return False
+        log.info("Sem foto valida (%s); oferta seguira por sendMessage.", origem)
 
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
@@ -5581,8 +5643,29 @@ def enviar_oferta_blindada(
                 return True
             log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
-    # Sem fallback texto: Lei Petrea 4 exige send_photo com imagem valida.
-    log.info("TRAVA FOTO OBRIGATORIA: oferta descartada (send_photo indisponivel) (%s)", origem)
+    # v9.6: fallback obrigatorio por texto - nunca descartar oferta valida por falha de foto/og:image.
+    try:
+        payload_texto = {
+            "chat_id": chat_id,
+            "text": conteudo_msg[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        with _ENVIO_SEMAFORO:
+            _aplicar_rate_limit_envio_global()
+            res_msg = _bot_api("sendMessage", payload_texto, timeout=15)
+        if isinstance(res_msg, dict) and res_msg.get("message_id"):
+            new_mid = res_msg.get("message_id")
+            envio_confirmado = True
+            log.info("Alerta enviado via texto fallback (%s) msg_id=%s", origem, new_mid)
+            _confirmar_dedup_envio(new_mid)
+            _registrar_oferta_postada_telemetria(conteudo_msg)
+            return True
+        log.warning("sendMessage fallback falhou (%s)", origem)
+    except Exception as e:
+        if envio_confirmado:
+            return True
+        log.warning("Erro sendMessage fallback (%s): %s", origem, e)
     _cancelar_dedup_envio()
     return False
 
@@ -7841,7 +7924,7 @@ def _limpar_link_para_envio(url, origem=""):
         return ""
     if not u.lower().startswith(("http://", "https://")):
         u = "https://" + u.lstrip("/")
-    direto = _resolver_link_direto_global(u, origem=origem)
+    direto = _resolver_link_direto_global(u, origem=origem, timeout=5.0)
     if direto:
         direto = normalizar_link_produto(direto)
         if direto and _eh_link_produto_direto(direto):
@@ -9639,7 +9722,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 if not assinatura_prod and ja_enviado(_namespace_produto_chat(chave, escopo)):
                     continue
                 if resolvido is nao_resolvido:
-                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem)
+                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
                 link_destino, cupom_pagina = resolvido
                 link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                 if not link_destino or not _eh_link_produto_direto(link_destino):
@@ -10204,7 +10287,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                     bloqueada_historico = True
                     continue
                 if resolvido is nao_resolvido:
-                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem)
+                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
                 link_destino, cupom_pagina = resolvido
                 link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                 if not link_destino or not _eh_link_produto_direto(link_destino):

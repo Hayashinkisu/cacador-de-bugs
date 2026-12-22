@@ -20,7 +20,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.5"
+BOT_VERSION = "v9.6"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1578,8 +1578,25 @@ def _contexto_e_medida_ou_capacidade(contexto_texto):
     return False
 
 
+def _remover_preco_unitario(texto):
+    """v9.6: remove preco unitario tipo '(7,12 cada)' / 'R$ 7,12/un' antes de extrair o preco principal."""
+    t = str(texto or "")
+    num_u = r"[0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{1,2})?|[0-9]+(?:,[0-9]{1,2})?"
+    t = re.sub(
+        rf"(?i)\(\s*(?:r\$\s*)?(?:{num_u})\s*(?:cada|por\s+un(?:idade)?|/\s*un(?:idade)?|a\s+un(?:idade)?|un(?:idade)?)\s*\)",
+        " ",
+        t,
+    )
+    t = re.sub(
+        rf"(?i)(?:r\$\s*)?(?:{num_u})\s*(?:cada|/\s*un(?:idade)?)\b",
+        " ",
+        t,
+    )
+    return t
+
+
 def precos_texto(texto):
-    normal = normalizar(texto)
+    normal = _remover_preco_unitario(normalizar(texto))
     achados = re.findall(
         r"r\$\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{1,2})?|[0-9]+(?:,[0-9]{1,2})?)",
         normal,
@@ -1626,7 +1643,7 @@ def precos_texto(texto):
 
 
 def preco_e_original(texto):
-    normal = normalizar(texto)
+    normal = _remover_preco_unitario(normalizar(texto))
     encontrado = re.search(
         r"de\s*:?\s*r?\$?\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*r?\$?\s*([0-9.,]+)",
         normal,
@@ -1709,6 +1726,7 @@ def sanitizar_titulo(texto):
         t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
         t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
         t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]|ou\s+em|em\s+at[eé])\b\s*$", "", t).strip()
+        t = re.sub(r"(?i)\b(?:programe\s+e\s+poupe|cancele\s+quando\s+quiser|no\s+pix)\b.*$", "", t).strip()
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
 
@@ -3363,6 +3381,9 @@ def _limpar_titulo_monitor(titulo):
         r"(?i)\bcopie\s+o\b[^\n|]*",
         r"(?i)\baba\s+anonima\b[^\n|]*",
         r"(?i)\b9\s*conto\b[^\n|]*",
+        r"(?i)\bprograme\s+e\s+poupe\b.*$",
+        r"(?i)\bcancele\s+quando\s+quiser\b.*$",
+        r"(?i)\bno\s+pix\b.*$",
     ]
     for rg in lixo:
         t = re.sub(rg, " ", t)
@@ -3662,7 +3683,7 @@ def enviar_oferta_blindada(
         return 0
 
     # --- FASE 2: link, titulo e imagem (HTTP fora do lock) ---
-    link_direto = resolver_url_loja(link_bruto)
+    link_direto = resolver_url_loja(link_bruto, timeout=5.0)
     if not link_direto:
         direto_simples = url_loja_direta(limpar_url(link_bruto))
         if direto_simples:
@@ -3853,7 +3874,7 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
     import telegram.error as tg_error
 
     def _enviar_simples():
-        """Tenta enviar uma única vez."""
+        """Tenta enviar uma única vez (foto e, se falhar, texto)."""
         if imagem:
             mid = enviar_telegram_api(
                 token,
@@ -3874,18 +3895,19 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
                 mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
                 if mid:
                     return mid
-        else:
-            mid = enviar_telegram_api(
-                token,
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": texto,
-                    "parse_mode": "HTML",
-                },
-            )
-            if mid:
-                return mid
+        # v9.6: fallback por texto - nunca descartar oferta valida por erro de foto/og:image
+        mid = enviar_telegram_api(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": texto,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
+        if mid:
+            return mid
         return None
 
     # Retry com tratamento de FloodWait/RetryAfter do Telegram
@@ -3950,8 +3972,7 @@ def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
-            continue
+            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
 
         mensagem = montar_mensagem_promobit(item, categoria, desconto)
         if not mensagem:
@@ -4009,8 +4030,7 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
-            continue
+            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
 
         mensagem = montar_mensagem_generica(item, desconto, "Pelando")
         if not mensagem:
@@ -4067,8 +4087,7 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
-            continue
+            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
 
         mensagem = montar_mensagem_generica(item, desconto, "Canal do Telegram")
         if not mensagem:
@@ -4174,8 +4193,7 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
-            continue
+            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
 
         mensagem = montar_mensagem(item, categoria, desconto)
         if not mensagem:
@@ -4527,10 +4545,51 @@ def _kabum_termo_combina(termo, texto_norm):
 LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
 
 
+def _travas_teto_por_numero_mon(titulo, preco):
+    """v9.6: trava com nome terminando em preco (ex: 'Smart TV 1000') vira termo base com teto."""
+    if not titulo or preco is None:
+        return False, None
+    p = para_numero(preco)
+    if p is None or p <= 0:
+        return False, None
+    texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
+    filtros = _kabum_listas_filtros_dinamicos()
+    termos = list(filtros.get("total") or [])
+    for entrada in list(filtros.get("ate") or []) + list(filtros.get("acima") or []):
+        if isinstance(entrada, dict) and entrada.get("ativo") is not False and entrada.get("termo"):
+            termos.append(entrada.get("termo"))
+    termos.extend(filtros.get("bug") or [])
+    for padrao in TRAVAS_SISTEMA_PADRAO:
+        if padrao.get("termo"):
+            termos.append(padrao.get("termo"))
+    for entrada in termos:
+        termo = str(entrada or "").strip()
+        m = re.match(
+            r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
+            termo,
+        )
+        if not m:
+            continue
+        base = m.group(1).strip()
+        teto = converter_preco_br(m.group(2))
+        if teto is None or teto < 100:
+            continue
+        base_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(base)).strip()
+        candidatos = [base]
+        if base_norm in ("smart tv", "smarttv", "tv smart"):
+            candidatos.extend(["TV", "televisao", "televisor"])
+        if any(_kabum_termo_combina(c, texto_norm) for c in candidatos) and p > teto + 1e-9:
+            return True, "bloqueado_ate_atingir_valor"
+    return False, None
+
+
 def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
     texto = str(titulo or "").strip()
     if not texto:
         return True, "sem_titulo"
+    bloq_num, motivo_num = _travas_teto_por_numero_mon(texto, preco)
+    if bloq_num:
+        return True, motivo_num or "bloqueado_ate_atingir_valor"
     passa, motivo = _kabum_passa_travas({"title": texto, "price": preco, "original_price": preco_original})
     if not passa:
         return True, motivo or "bloqueado_trava_so_bug"

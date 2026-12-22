@@ -1,4 +1,4 @@
-# [v9.5] Regras Invioláveis do Projeto
+# [v9.6] Regras Invioláveis do Projeto
 
 ## 0. LEIS PÉTREAS IMUTÁVEIS DO PROJETO (NUNCA ALTERAR OU SOBRESCREVER)
 - **LEI PÉTREA 1 (TRAVAS & BLOQUEIOS SÃO SOBERANOS DO USUÁRIO):** Todas as travas e bloqueios são gerenciados exclusivamente pelo usuário no menu `🔒 Travas & Bloqueios` dentro do `/comandos`. Não existe trava hardcoded no código-fonte; todo e qualquer bloqueio/trava do bot DEVE existir exclusivamente na lista dinâmica sincronizada com a mensagem fixada `BACKUP_FILTROS_DINAMICOS` no Telegram. Se o usuário apagar uma trava pelo botão `🔒 Travas & Bloqueios` no Telegram, o código JAMAIS deve recriar ou re-injectar aquela trava no próximo reinício ou deploy! Apenas se `BACKUP_FILTROS_DINAMICOS` ainda não existir pela primeira vez, inicializa a base sem `Comida/Limpeza` e `Kit Limpeza`.
@@ -22,6 +22,14 @@
 - O arquivo `Projeto Jarvis\BACKUP_ESTAVEL_INTOCAVEL.zip` contém a versão estável com o painel e o `BACKUP_FILTROS_DINAMICOS` funcionando e **NUNCA** deve ser sobrescrito, apagado ou modificado automaticamente; alterações nele só com pedido explícito do usuário.
 - Zips intermediários antigos (`Backup_Completo_Bot_Telegram_Jarvis_v9.*.zip`) devem ser removidos da pasta `Projeto Jarvis`, mantendo o backup estável intacto.
 - Após validar uma correção em produção (`status: live`), salvar a versão validada em `Projeto Jarvis\BACKUP_PRODUCAO_ATUAL.zip` sem tocar no `BACKUP_ESTAVEL_INTOCAVEL.zip`.
+
+## [v9.6] FALLBACK DE TEXTO, TIMEOUT 5s, TETO SMART TV 1000, PREÇO UNITÁRIO E TÍTULO LIMPO
+
+- **Fallback de envio:** se a loja bloquear `og:image` ou o `sendPhoto` falhar, a oferta é enviada imediatamente via `sendMessage` com a mesma legenda limpa, em `app.py` e `monitor.py`; nenhuma oferta válida é descartada por foto.
+- **Timeout do link aprovado:** o desencurtamento final do link aprovado usa `timeout=5.0s`, mantendo o filtro rápido em 0ms (travas e repetição do dia) antes de qualquer HTTP.
+- **Trava numérica automática:** trava com nome terminando em preço (ex.: `Smart TV 1000`) vira automaticamente o termo `Smart TV` com teto `Máx. R$ 1.000,00`, bloqueando qualquer Smart TV / TV acima de R$ 1.000,00.
+- **Preço unitário e título:** valores entre parênteses seguidos de `cada` / `un` / `unidade` (ex.: `(7,12 cada)`) são ignorados, priorizando o preço principal; o título corta sobras `programe e poupe`, `cancele quando quiser` e `no pix`.
+- **Versão:** `BOT_VERSION = "v9.6"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`; `"bot_version": "v9.6"` em `config.json`. A regra de versionamento é subir +0.1 a cada atualização.
 
 ## [v9.5] PESQUISA CONTÍNUA 24H, BOTÕES E FALLBACK DE FOTO
 
