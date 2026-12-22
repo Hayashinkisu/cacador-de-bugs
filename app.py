@@ -9500,6 +9500,24 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 escopo = resultado.get("escopo")
                 preco = resultado.get("preco")
                 tipo = resultado.get("tipo")
+                _preco_trava_portal = preco if preco is not None else preco_atual_q
+                _bloq_portal, _motivo_portal = validar_travas_e_bloqueios(
+                    texto, _preco_trava_portal, preco_antigo_q
+                )
+                if _bloq_portal:
+                    log.info(
+                        "TRAVA v9.4 (Portal rapido): bloqueado (%s) origem=%s",
+                        _motivo_portal, origem,
+                    )
+                    continue
+                _canonical_portal = _gerar_canonical_product_id(texto, link_prod or "")
+                _chaves_portal = _chaves_dedup_hoje(texto, link_prod or "", _canonical_portal)
+                if _chaves_portal:
+                    _permitido_portal, _, _ = _enviados_hoje_consultar(
+                        _chaves_portal, _preco_trava_portal
+                    )
+                    if not _permitido_portal:
+                        continue
                 deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
                     texto, preco, link_prod or "", chat_id=escopo
                 )
