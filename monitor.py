@@ -4656,6 +4656,8 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
             itens = await coletar_ofertas_kabum_async(timeout=timeout)
             _registrar_busca_internet_mon("KaBuM", len(itens or []))
             _log_busca_internet_mon()
+            # FASE 1: LOCK apenas para leitura/escrita rapida do catalogo (sem HTTP).
+            trabalhos = []
             async with LOCK:
                 catalogo = _kabum_catalogo_carregar()
                 for item in itens or []:
@@ -4678,18 +4680,48 @@ async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS,
                         catalogo, chat_id, canonical_id, preco, aliases
                     )
                     _kabum_catalogo_salvar(catalogo)
-                    for old_id in old_ids:
-                        await asyncio.to_thread(_kabum_apagar_mensagem, token, chat_id, old_id)
-                    texto = _kabum_montar_mensagem(item)
-                    novo_id = await asyncio.to_thread(
-                        _kabum_enviar_mensagem, token, chat_id, texto, item.get("image")
+                    trabalhos.append({
+                        "item": item,
+                        "canonical_id": canonical_id,
+                        "preco": preco,
+                        "aliases": aliases,
+                        "old_ids": old_ids,
+                        "chaves_antigas": chaves_antigas,
+                        "reserva": reserva_kabum,
+                    })
+            # FASE 2: HTTP (apagar/enviar) FORA do LOCK, com limite de 15s por oferta.
+            for trabalho in trabalhos:
+                novo_id = None
+                try:
+                    for old_id in trabalho["old_ids"]:
+                        await asyncio.wait_for(
+                            asyncio.to_thread(_kabum_apagar_mensagem, token, chat_id, old_id),
+                            timeout=15.0,
+                        )
+                    texto = _kabum_montar_mensagem(trabalho["item"])
+                    novo_id = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _kabum_enviar_mensagem, token, chat_id, texto,
+                            trabalho["item"].get("image"),
+                        ),
+                        timeout=15.0,
                     )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as erro_oferta:
+                    print(f"[AVISO] KaBuM oferta (timeout/falha): {erro_oferta}", file=sys.stderr)
+                    novo_id = None
+                # FASE 3: LOCK curto para finalizar o catalogo.
+                async with LOCK:
+                    catalogo = _kabum_catalogo_carregar()
                     if novo_id:
                         _kabum_registrar_envio(
-                            catalogo, chat_id, canonical_id, preco, novo_id, aliases, chaves_antigas
+                            catalogo, chat_id, trabalho["canonical_id"],
+                            trabalho["preco"], novo_id, trabalho["aliases"],
+                            trabalho["chaves_antigas"],
                         )
                     else:
-                        _kabum_cancelar_reserva(catalogo, reserva_kabum)
+                        _kabum_cancelar_reserva(catalogo, trabalho["reserva"])
                     _kabum_catalogo_salvar(catalogo)
         except asyncio.CancelledError:
             raise

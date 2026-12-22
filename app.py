@@ -5435,7 +5435,10 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
         ("Magalu", buscar_magalu_ofertas),
     ]
     itens = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ciclo-ofertas") as executor:
+    # Nao usar "with ThreadPoolExecutor" (o __exit__ aguarda threads presas).
+    # Aqui o ciclo segue mesmo se uma fonte HTTP travar alem do limite.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ciclo-ofertas")
+    try:
         futuros = {executor.submit(fn, max_items): nome for nome, fn in fontes}
         try:
             for fut in concurrent.futures.as_completed(futuros, timeout=15):
@@ -5446,6 +5449,8 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
                     log.warning("Falha fonte %s no ciclo rapido: %s", nome, e)
         except concurrent.futures.TimeoutError:
             log.warning("Ciclo rapido: tempo limite aguardando fontes.")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     return itens
 
 
@@ -6520,6 +6525,44 @@ def _iniciar_varredura_multifonte(chat_id, manual=True, callback_data="painel_va
     t = threading.Thread(target=_trabalho, name="varredura-multifonte", daemon=True)
     t.start()
     return t
+
+
+# --------------------- HEADERS DE PORTAIS (v9.6) ---------------------
+# Definidos aqui para uso de TODOS os coletores (Pelando, Promobit, Shopee,
+# Amazon, Magalu, Gatry, Hardmob). Antes ficavam indefinidos (NameError) e
+# derrubavam o ciclo rapido inteiro a cada 8 segundos.
+PORTAL_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Cache-Control": "max-age=0",
+    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+}
+
+
+def _headers_portal_chrome(referer="https://www.google.com/", accept=None):
+    """Cabecalhos estilo Chrome com Referer/Accept opcionais (sem rede)."""
+    headers = dict(PORTAL_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+    if accept:
+        headers["Accept"] = accept
+    return headers
 
 
 # --------------------- (LEGADO) MERCADO LIVRE (HTML) ---------------------
@@ -9723,6 +9766,7 @@ def motor_comandos_telegram():
 
 def iniciar_motores():
     global _KEEPALIVE_THREAD_INICIADA
+    log.info("[BOOT] iniciar_motores %s: subindo ciclo 8s, canais Telegram, portais e keepalive.", BOT_VERSION)
     # Carrega/sincroniza travas ANTES de ligar listener/varredura (nunca processar oferta sem travas)
     try:
         _sincronizar_filtros_ao_iniciar()
@@ -9784,20 +9828,44 @@ def iniciar_motores():
     # Ciclo continuo v7.1-TURBO: roda em thread propria, independente do Telethon.
     _iniciar_thread_supervisionada("motor-ciclo-v6", motor_pelando_promobit)
 
-    # fallback web publico so quando Telethon nao estiver ativo
-    if not telethon_ativo:
-        _iniciar_thread_supervisionada("motor-tg-web", motor_telegram_web)
-        log.info("Motor Telegram Web habilitado (fallback, sem Telethon ativo).")
+    # Monitoramento publico t.me/s: mantido SEMPRE ativo para garantir que os
+    # canais continuem sendo varridos mesmo sem cliente Telethon implementado.
+    _iniciar_thread_supervisionada("motor-tg-web", motor_telegram_web)
+    if telethon_ativo:
+        log.info("Telethon configurado: fallback web t.me/s mantido ativo para nao congelar o monitoramento.")
     else:
-        log.info("Telethon ativo: fallback web t.me/s desativado (modo tempo real).")
+        log.info("Motor Telegram Web habilitado (fallback, sem Telethon ativo).")
+
+    async def _ciclo_reconexao_telethon():
+        # Garante que o cliente Telethon (quando existir) reconecte sozinho,
+        # sem nunca travar a thread: cada tentativa tem limite de 15s.
+        with _TELETHON_RUNTIME_LOCK:
+            client = _TELETHON_RUNTIME.get("client")
+        if client is None:
+            return
+        try:
+            conectado = False
+            try:
+                conectado = bool(client.is_connected())
+            except Exception:
+                conectado = False
+            if not conectado:
+                await asyncio.wait_for(client.connect(), timeout=15.0)
+                _definir_status_telethon("conectado")
+                log.info("[TELETHON] Cliente reconectado automaticamente.")
+        except Exception as e:
+            _definir_status_telethon("reconectando")
+            log.warning("[TELETHON] Falha ao reconectar (nova tentativa em 20s): %s", e)
 
     def run_tg():
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(motor_telegram())
-        except Exception as e:
-            log.error("Thread Telegram MTProto morreu: %s", e)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        while True:
+            try:
+                loop.run_until_complete(_ciclo_reconexao_telethon())
+            except Exception as e:
+                log.error("Thread Telegram MTProto: %s (retomando em 20s)", e)
+            time.sleep(20)
 
     _iniciar_thread_supervisionada("motor-telegram", run_tg)
     if os.getenv("TELEGRAM_TOKEN", "").strip():
