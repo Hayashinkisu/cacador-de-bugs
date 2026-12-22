@@ -100,15 +100,18 @@ TELEGRAM_CANAIS_PADRAO = [
 ]
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
 
-TIMEOUT = 6.0
-PAGINA_TIMEOUT = 10.0
+TIMEOUT = 3.5
+PAGINA_TIMEOUT = 3.5
 
 LOCK = asyncio.Lock()
 _ENVIO_LOCK = threading.RLock()
+_ENVIADOS_HOJE_FILE_LOCK = threading.Lock()
+_ENVIO_RATE_LOCK = threading.Lock()
+_ENVIO_SEMAFORO = threading.Semaphore(4)
 _ULTIMO_ENVIO_TG_TS = [0.0]
 _semaphore_envio = asyncio.Semaphore(4)  # Até 4 ofertas em paralelo
 _fila_envio = asyncio.Queue()  # Fila desacoplada de envio (1.2s entre envios)
-_RATE_LIMITE_ENVIO_SEGUNDOS = 3.0
+_RATE_LIMITE_ENVIO_SEGUNDOS = 0.8
 
 CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
 
@@ -120,9 +123,9 @@ PRECO_ORIGINAL_MINIMO = 0.0
 DESCONTO_PRIORIDADE_NOTEBOOK = 50.0
 ECONOMIA_PRIORIDADE_NOTEBOOK = 1500.0
 
-TIMEOUT = 45
+TIMEOUT = 3.5
 PAUSA_TELEGRAM = 0.3
-PAGINA_TIMEOUT = 6
+PAGINA_TIMEOUT = 3.5
 PROMOBIT_LINK_TIMEOUT = 4
 
 PADROES_CONFIG = {
@@ -641,6 +644,75 @@ def _ja_enviado_hoje_canonico_rapido(chaves, itens_hoje):
         dados_hoje = _carregar_enviados_hoje_mon()
         itens_hoje_atual = dados_hoje.get("itens") or {}
         return any(c in itens_hoje_atual for c in chaves)
+
+
+def _checar_repetido_hoje_mon(chaves, preco_val, chat_id=""):
+    """Checa repeticao diaria em memoria/disco (<1ms), sem HTTP.
+    Retorna (bloqueado, dados_hoje, itens_hoje, msgs_antigas).
+    """
+    chaves = [str(c) for c in (chaves or []) if c]
+    with _ENVIO_LOCK:
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje = dados_hoje.get("itens") or {}
+        chaves_antigas = [c for c in chaves if c in itens_hoje]
+    if not chaves_antigas:
+        return False, dados_hoje, itens_hoje, []
+    registro_antigo = itens_hoje.get(chaves_antigas[0]) or {}
+    preco_antigo = registro_antigo.get("preco")
+    try:
+        preco_antigo_num = float(preco_antigo) if preco_antigo is not None else None
+    except (TypeError, ValueError):
+        preco_antigo_num = None
+    try:
+        preco_atual_num = float(preco_val) if preco_val is not None else None
+    except (TypeError, ValueError):
+        preco_atual_num = None
+    preco_val_limpo = preco_atual_num if preco_atual_num is None or preco_atual_num >= 50 else None
+    preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
+    pode_reenviar = (
+        preco_val_limpo is not None and preco_val_limpo > 0
+        and preco_antigo_limpo is not None and preco_antigo_limpo > 0
+        and preco_val_limpo <= preco_antigo_limpo * 0.95
+    )
+    if not pode_reenviar:
+        return True, dados_hoje, itens_hoje, []
+    msgs_antigas = []
+    vistos = set()
+    for chave_ant in chaves_antigas:
+        reg_ant = itens_hoje.get(chave_ant) or {}
+        par = (str(reg_ant.get("chat_id") or chat_id), reg_ant.get("message_id"))
+        if par[1] and par not in vistos:
+            vistos.add(par)
+            msgs_antigas.append(par)
+    return False, dados_hoje, itens_hoje, msgs_antigas
+
+
+def _aplicar_rate_limit_envio_mon():
+    with _ENVIO_RATE_LOCK:
+        espera = _RATE_LIMITE_ENVIO_SEGUNDOS - (
+            time.monotonic() - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0)
+        )
+        if espera > 0:
+            time.sleep(min(espera, _RATE_LIMITE_ENVIO_SEGUNDOS))
+        _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
+
+
+def _filtro_rapido_item_mon(item, chat_id=""):
+    """Filtro de travas + repeticao do dia em 0ms, antes de qualquer HTTP."""
+    if not isinstance(item, dict):
+        return False, ""
+    titulo = str(item.get("title") or item.get("titulo") or "").strip()
+    preco = item.get("price")
+    preco_original = item.get("original_price")
+    bloq, motivo = validar_travas_e_bloqueios(titulo, preco, preco_original)
+    if bloq:
+        return True, f"trava:{motivo}"
+    link = str(item.get("permalink") or item.get("link") or "").strip()
+    chaves = _chaves_envio_monitor(titulo, link)
+    bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves, preco, chat_id)
+    if bloq_hoje:
+        return True, "repetido_hoje"
+    return False, ""
 
 
 def _salvar_enviados_hoje_mon(dados):
@@ -3538,148 +3610,145 @@ def enviar_oferta_blindada(
     permitir_texto=False,
 ):
     """v9.4: PORTao OBRIGATORIO DE ENVIO de toda promocao no monitor.py."""
-    # --- FASE 1: Checks PREVIOS ao lock (sem rede, apenas memória) ---
-    # Essas verificações são rápidas (< 1ms) e NÃO devem bloquear a fila de envios
+    # --- FASE 1: filtros rapidos em 0ms (SEM lock e SEM HTTP) ---
     texto_norm = normalizar(limpar_html(texto))
     if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
         print("[TRAWA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
         return 0
 
-    # Compute canonical keys before lock for dedup check
-    # The full key computation uses the real title inside the lock;
-    # this preliminary step avoids duplicate work when the function is
-    # called with placeholder values before the real title is available.
-    chaves_mon = []
+    def _banido_mon(*valores):
+        for v in valores:
+            if not v:
+                continue
+            s = normalizar(str(v))
+            if "economister" in s:
+                return True
+        return False
 
-    # Quick dedup check: if already sent today, block immediately (sem lock pesado)
-    # The full dedup with title and link will be re-checked inside the lock
-    # using the real title and link after they are available.
+    if _banido_mon(origem, texto, chat_id):
+        print("[TRAWA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
+        return 0
+    if _nome_eh_destino_bot_mon(origem):
+        print("[TRAWA AUTO-LEITURA] monitor.py: origem de grupo de destino ignorada.", file=sys.stderr)
+        return 0
 
-    # --- FASE 2: Lock rápido apenas para operações de dicionário ---
-    with _ENVIO_LOCK:
-        def _banido_mon(*valores):
-            for v in valores:
-                if not v:
-                    continue
-                s = normalizar(str(v))
-                if "economister" in s:
-                    return True
-            return False
+    texto_puro = limpar_html(texto)
+    links = re.findall(r"https?://[^\s<>\"']+", texto_puro)
+    if not links:
+        print("[BLOQUEADO] monitor.py: oferta sem link de loja direto.", file=sys.stderr)
+        return 0
+    link_bruto = html.unescape(links[0]).rstrip(".,;)")
 
-        if _banido_mon(origem, texto, chat_id):
-            print("[TRAWA] monitor.py: origem/canal banido (@EconoMister) descartado.", file=sys.stderr)
-            return 0
-        if _nome_eh_destino_bot_mon(origem):
-            print("[TRAWA AUTO-LEITURA] monitor.py: origem de grupo de destino ignorada.", file=sys.stderr)
-            return 0
+    titulo_val = _limpar_titulo_monitor(titulo_da_mensagem(texto_puro, 200))
+    preco_val, preco_orig_val = preco_e_original(texto_puro)
+    if preco_val is None:
+        valores_preco = precos_texto(texto_puro)
+        preco_val = min(valores_preco) if valores_preco else None
 
-        texto_norm = normalizar(limpar_html(texto))
-        if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
-            print("[TRAWA AUTO-LEITURA] monitor.py: mensagem de destino ignorada.", file=sys.stderr)
-            return 0
+    # v9.6: travas e repeticao do dia ANTES de resolver link, buscar titulo ou imagem
+    bloq_trava, motivo_trava = validar_travas_e_bloqueios(
+        titulo_val, preco_val, preco_orig_val
+    )
+    if bloq_trava:
+        print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+        return 0
+    chaves_mon = _chaves_envio_monitor(titulo_val, link_bruto)
+    bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
+    if bloq_hoje:
+        print(
+            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+            file=sys.stderr,
+        )
+        return 0
 
-        texto_puro = limpar_html(texto)
-        links = re.findall(r"https?://[^\s<>\"']+", texto_puro)
-        if not links:
-            print("[BLOQUEADO] monitor.py: oferta sem link de loja direto.", file=sys.stderr)
-            return 0
-        link_bruto = html.unescape(links[0]).rstrip(".,;)")
-        link_direto = resolver_url_loja(link_bruto)
-        if not link_direto:
-            direto_simples = url_loja_direta(limpar_url(link_bruto))
-            if direto_simples:
-                link_direto = _limpar_params_rastreio(direto_simples)
-        # Se ainda nao consegui resolver, usa o link bruto do canal
-        # (nao descarta a oferta - usa preco/imagem do canal)
-        if not link_direto or not eh_link_loja(link_direto):
-            link_direto = link_bruto  # usa link original do canal
-        if link_direto != link_bruto:
-            escapado = escapar_html(link_direto)
-            texto = str(texto).replace(links[0], escapado)
-            texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
+    # --- FASE 2: link, titulo e imagem (HTTP fora do lock) ---
+    link_direto = resolver_url_loja(link_bruto)
+    if not link_direto:
+        direto_simples = url_loja_direta(limpar_url(link_bruto))
+        if direto_simples:
+            link_direto = _limpar_params_rastreio(direto_simples)
+    if not link_direto or not eh_link_loja(link_direto):
+        link_direto = link_bruto
+    if link_direto != link_bruto:
+        escapado = escapar_html(link_direto)
+        texto = str(texto).replace(links[0], escapado)
+        texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
 
-        try:
-            titulo_val = _limpar_titulo_monitor(titulo_da_mensagem(texto_puro, 200))
-            # se titulo veio picotado, tenta pegar titulo oficial da loja
-            try:
-                partes_t = titulo_val.split()
-                curtos = sum(1 for p in partes_t[:10] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
-                if curtos >= 3 and link_direto:
-                    r_t = PAGE_SESSION.get(link_direto, timeout=2.5, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
-                    if getattr(r_t, "status_code", 0) == 200:
-                        html_t = r_t.text or ""
-                        m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_t, re.IGNORECASE)
-                        if not m_og:
-                            m_og = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html_t, re.IGNORECASE)
-                        m_tt = re.search(r'<title[^>]*>([^<]+)</title>', html_t, re.IGNORECASE)
-                        cand_t = html.unescape((m_og.group(1) if m_og else (m_tt.group(1) if m_tt else ""))).strip()
-                        cand_t = _limpar_titulo_monitor(cand_t)
-                        if len(cand_t) >= 10:
-                            titulo_val = cand_t
-            except Exception:
-                pass
-            preco_val, preco_orig_val = preco_e_original(texto_puro)
-            if preco_val is None:
-                valores_preco = precos_texto(texto_puro)
-                preco_val = min(valores_preco) if valores_preco else None
-            bloqueado_link, motivo_link = _link_quebrado_monitor(link_direto)
-            if bloqueado_link:
-                print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
-                return 0
-            bloq_trava, motivo_trava = validar_travas_e_bloqueios(
-                titulo_val, preco_val, preco_orig_val
-            )
-            if bloq_trava:
-                print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
-                return 0
-            
-            # Cabeçalho destacado para bug real >= 60% OFF
-            if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
-                desconto_pct = ((preco_orig_val - preco_val) / preco_orig_val) * 100
-                if desconto_pct >= 60:
-                    print(
-                        f"🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
-                        f"{titulo_val}\n\n"
-                        f"De: R$ {formatar_moeda(preco_orig_val)}\n"
-                        f"Por: R$ {formatar_moeda(preco_val)} ({desconto_pct:.0f}% OFF)\n\n"
-                        f"(Canal: @{chat_id or 'desconhecido'})\n",
-                        file=sys.stderr,
-                    )
-        except Exception as erro_trava:
-            print(f"[AVISO] monitor.py: falha validando travas: {erro_trava}", file=sys.stderr)
+    try:
+        partes_t = titulo_val.split()
+        curtos = sum(1 for p in partes_t[:10] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
+        if curtos >= 3 and link_direto:
+            r_t = PAGE_SESSION.get(link_direto, timeout=2.5, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+            if getattr(r_t, "status_code", 0) == 200:
+                html_t = r_t.text or ""
+                m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_t, re.IGNORECASE)
+                if not m_og:
+                    m_og = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html_t, re.IGNORECASE)
+                m_tt = re.search(r'<title[^>]*>([^<]+)</title>', html_t, re.IGNORECASE)
+                cand_t = html.unescape((m_og.group(1) if m_og else (m_tt.group(1) if m_tt else ""))).strip()
+                cand_t = _limpar_titulo_monitor(cand_t)
+                if len(cand_t) >= 10:
+                    titulo_val = cand_t
+    except Exception:
+        pass
 
-        if not imagem:
-            # Tenta extrair imagem da pagina do link direto
-            try:
-                imagem = extrair_imagem_pagina(link_direto, timeout=3.0)
-            except Exception as erro_img:
-                print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
-                # Se falhou com link resolvido, tenta com link original do canal
-                if link_direto != link_bruto:
-                    try:
-                        imagem = extrair_imagem_pagina(link_bruto, timeout=3.0)
-                    except Exception as erro_img2:
-                        print(f"[AVISO] monitor.py: falha og:image link original: {erro_img2}", file=sys.stderr)
-                imagem = None
+    preco_val, preco_orig_val = preco_e_original(texto_puro)
+    if preco_val is None:
+        valores_preco = precos_texto(texto_puro)
+        preco_val = min(valores_preco) if valores_preco else None
 
-        # Dedup real usando título e link reais (dentro do lock, mas operação rápida)
-        titulo_val = titulo_da_mensagem(texto_puro, 200)
-        preco_val, preco_orig_val = preco_e_original(texto_puro)
-        chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
-        dados_hoje = _carregar_enviados_hoje_mon()
-        itens_hoje = dados_hoje.get("itens") or {}
-        
-        # Check rápido: se já enviado hoje, bloqueia sem processamento adicional
-        ja_enviado = _ja_enviado_hoje_canonico_rapido(chaves_mon, itens_hoje)
-        if ja_enviado:
+    # Segunda validacao rapida (sem HTTP extra) com titulo/link final canonico
+    bloq_trava, motivo_trava = validar_travas_e_bloqueios(
+        titulo_val, preco_val, preco_orig_val
+    )
+    if bloq_trava:
+        print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+        return 0
+    chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
+    bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
+    if bloq_hoje:
+        print(
+            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+            file=sys.stderr,
+        )
+        return 0
+
+    bloqueado_link, motivo_link = _link_quebrado_monitor(link_direto)
+    if bloqueado_link:
+        print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
+        return 0
+
+    # Cabecalho destacado para bug real >= 60% OFF
+    if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
+        desconto_pct = ((preco_orig_val - preco_val) / preco_orig_val) * 100
+        if desconto_pct >= 60:
             print(
-                f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                f"🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
+                f"{titulo_val}\n\n"
+                f"De: R$ {formatar_moeda(preco_orig_val)}\n"
+                f"Por: R$ {formatar_moeda(preco_val)} ({desconto_pct:.0f}% OFF)\n\n"
+                f"(Canal: @{chat_id or 'desconhecido'})\n",
                 file=sys.stderr,
             )
-            return 0
-        
+
+    if not imagem:
+        try:
+            imagem = extrair_imagem_pagina(link_direto, timeout=3.0)
+        except Exception as erro_img:
+            print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
+            if link_direto != link_bruto:
+                try:
+                    imagem = extrair_imagem_pagina(link_bruto, timeout=3.0)
+                except Exception as erro_img2:
+                    print(f"[AVISO] monitor.py: falha og:image link original: {erro_img2}", file=sys.stderr)
+            imagem = None
+
+    # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
+    with _ENVIO_LOCK:
+        dados_hoje = _carregar_enviados_hoje_mon()
+        itens_hoje = dados_hoje.get("itens") or {}
         chaves_antigas_mon = [c for c in chaves_mon if c in itens_hoje]
-        msg_antigas_mon = []
+        pode_reenviar = True
         if chaves_antigas_mon:
             registro_antigo = itens_hoje.get(chaves_antigas_mon[0]) or {}
             preco_antigo = registro_antigo.get("preco")
@@ -3687,30 +3756,31 @@ def enviar_oferta_blindada(
                 preco_antigo_num = float(preco_antigo) if preco_antigo is not None else None
             except (TypeError, ValueError):
                 preco_antigo_num = None
-            # NÃO considerar preço bugado < R$ 50 em eletrônico como queda de preço
-        preco_val_limpo = preco_val if preco_val is None or preco_val >= 50 else None
-        preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
-        
-        pode_reenviar = (
-            preco_val_limpo is not None and preco_val_limpo > 0
-            and preco_antigo_limpo is not None and preco_antigo_limpo > 0
-            and preco_val_limpo <= preco_antigo_limpo * 0.95
-        )
-        if not pode_reenviar:
+            try:
+                preco_atual_num = float(preco_val) if preco_val is not None else None
+            except (TypeError, ValueError):
+                preco_atual_num = None
+            preco_val_limpo = preco_atual_num if preco_atual_num is None or preco_atual_num >= 50 else None
+            preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
+            pode_reenviar = (
+                preco_val_limpo is not None and preco_val_limpo > 0
+                and preco_antigo_limpo is not None and preco_antigo_limpo > 0
+                and preco_val_limpo <= preco_antigo_limpo * 0.95
+            )
+        if chaves_antigas_mon and not pode_reenviar:
             print(
                 f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
                 file=sys.stderr,
             )
             return 0
+        msg_antigas_mon = []
         vistos_del = set()
         for chave_ant in chaves_antigas_mon:
-                reg_ant = itens_hoje.get(chave_ant) or {}
-                par = (str(reg_ant.get("chat_id") or chat_id), reg_ant.get("message_id"))
-                if par[1] and par not in vistos_del:
-                    vistos_del.add(par)
-                    _apagar_mensagem_monitor(token, par[0], par[1])
-                msg_antigas_mon.append(par[1])
-
+            reg_ant = itens_hoje.get(chave_ant) or {}
+            par = (str(reg_ant.get("chat_id") or chat_id), reg_ant.get("message_id"))
+            if par[1] and par not in vistos_del:
+                vistos_del.add(par)
+                msg_antigas_mon.append(par)
         chaves_tocadas = list(dict.fromkeys(
             list(chaves_mon) + [k for k, v in itens_hoje.items() if v in [itens_hoje.get(c) for c in chaves_antigas_mon]]
         ))
@@ -3721,33 +3791,39 @@ def enviar_oferta_blindada(
         dados_hoje["itens"] = itens_hoje
         _salvar_enviados_hoje_mon(dados_hoje)
 
-        snapshot = None
-        if alertados is not None and item is not None:
-            if ja_alertado(item, alertados):
+    # --- FASE 4: rede (apagar antigas, alertados, rate limit e envio) fora do lock ---
+    for cid_msg, mid_msg in msg_antigas_mon:
+        _apagar_mensagem_monitor(token, cid_msg, mid_msg)
+
+    snapshot = None
+    if alertados is not None and item is not None:
+        if ja_alertado(item, alertados):
+            with _ENVIO_LOCK:
                 for chave_res in chaves_tocadas:
                     if snapshot_hoje.get(chave_res) is None:
                         itens_hoje.pop(chave_res, None)
                     else:
                         itens_hoje[chave_res] = snapshot_hoje[chave_res]
+                dados_hoje["itens"] = itens_hoje
                 _salvar_enviados_hoje_mon(dados_hoje)
-                return 0
-            snapshot = set(alertados)
-            registrar_alertado(item, alertados)
-            try:
-                salvar_alertados(alertados)
-            except OSError as erro:
-                print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+            return 0
+        snapshot = set(alertados)
+        registrar_alertado(item, alertados)
+        try:
+            salvar_alertados(alertados)
+        except OSError as erro:
+            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
-        espera = _RATE_LIMITE_ENVIO_SEGUNDOS - (time.monotonic() - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
-        if espera > 0:
-            time.sleep(min(espera, _RATE_LIMITE_ENVIO_SEGUNDOS))
-        _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
-
+    with _ENVIO_SEMAFORO:
+        _aplicar_rate_limit_envio_mon()
         mid = _enviar_telegram_impl(token, chat_id, texto, imagem, permitir_texto=permitir_texto)
+
+    with _ENVIO_LOCK:
         if mid:
             registro_final = {"chat_id": str(chat_id), "preco": preco_val, "message_id": int(mid)}
             for chave_res in chaves_tocadas:
                 itens_hoje[chave_res] = dict(registro_final)
+            dados_hoje["itens"] = itens_hoje
             _salvar_enviados_hoje_mon(dados_hoje)
         else:
             for chave_res in chaves_tocadas:
@@ -3755,20 +3831,22 @@ def enviar_oferta_blindada(
                     itens_hoje.pop(chave_res, None)
                 else:
                     itens_hoje[chave_res] = snapshot_hoje[chave_res]
+            dados_hoje["itens"] = itens_hoje
             _salvar_enviados_hoje_mon(dados_hoje)
-            if snapshot is not None:
-                alertados.clear()
-                alertados.update(snapshot)
-                try:
-                    salvar_alertados(alertados)
-                except OSError as erro:
-                    print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
-        # Log de fluxo: oferta enviada com sucesso
-        print(
-            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=ENVIADO message_id={mid}",
-            file=sys.stderr,
-        )
-        return int(mid or 0)
+
+    if not mid and snapshot is not None:
+        alertados.clear()
+        alertados.update(snapshot)
+        try:
+            salvar_alertados(alertados)
+        except OSError as erro:
+            print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
+
+    print(
+        f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=ENVIADO message_id={mid}",
+        file=sys.stderr,
+    )
+    return int(mid or 0)
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
@@ -3862,6 +3940,14 @@ def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
         if ja_alertado(item, alertados):
             continue
 
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            print(
+                f"[INFO] Descartado antes de HTTP ({motivo_rapido}): {item.get('title')}",
+                file=sys.stderr,
+            )
+            continue
+
         imagem = resolver_imagem(item)
         if not imagem:
             print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
@@ -3913,6 +3999,14 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
         if ja_alertado(item, alertados):
             continue
 
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            print(
+                f"[INFO] Descartado antes de HTTP ({motivo_rapido}): {item.get('title')}",
+                file=sys.stderr,
+            )
+            continue
+
         imagem = resolver_imagem(item)
         if not imagem:
             print(f"[INFO] Descartado sem imagem: {item.get('title')}", file=sys.stderr)
@@ -3961,6 +4055,14 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
         if total_alertas >= limite_alertas:
             break
         if ja_alertado(item, alertados):
+            continue
+
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            print(
+                f"[INFO] Descartado antes de HTTP ({motivo_rapido}): {item.get('title')}",
+                file=sys.stderr,
+            )
             continue
 
         imagem = resolver_imagem(item)
@@ -4060,6 +4162,14 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
 
         item, categoria, desconto = avaliado
         if ja_alertado(item, alertados):
+            continue
+
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            print(
+                f"[INFO] Descartado antes de HTTP ({motivo_rapido}): {item.get('title')}",
+                file=sys.stderr,
+            )
             continue
 
         imagem = resolver_imagem(item)

@@ -62,14 +62,17 @@ HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
 _ENVIADOS_HOJE = {}
 _ENVIADOS_HOJE_LOCK = threading.RLock()
+_ENVIADOS_HOJE_FILE_LOCK = threading.Lock()
 _ULTIMO_ENVIO_TG_TS = [0.0]
-_RATE_LIMIT_ENVIO_SEGUNDOS = 3.0
+_RATE_LIMIT_ENVIO_SEGUNDOS = 0.8
+_ENVIO_RATE_LOCK = threading.Lock()
+_ENVIO_SEMAFORO = threading.Semaphore(4)
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
 _J_HISTORICO_LOCK = _HISTORICO_LOCK
 BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do servidor
-MAX_IDADE_MENSAGEM_SEGUNDOS = 60 * 60  # Descarta mensagens com mais de 60 minutos
+MAX_IDADE_MENSAGEM_SEGUNDOS = 10 * 60  # Descarta mensagens com mais de 10 minutos
 TERMOS_CANAIS_BANIDOS = ("economister",)
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 _ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")
@@ -5003,11 +5006,17 @@ def _chaves_dedup_hoje(titulo, link="", canonical_id=""):
     return chaves
 
 
-def _salvar_enviados_hoje_locked():
+def _salvar_enviados_hoje_snapshot():
     try:
-        ENVIADOS_HOJE_PATH.write_text(
-            json.dumps(_ENVIADOS_HOJE, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        with _ENVIADOS_HOJE_LOCK:
+            snapshot = {
+                str(k): (dict(v) if isinstance(v, dict) else v)
+                for k, v in _ENVIADOS_HOJE.items()
+            }
+        with _ENVIADOS_HOJE_FILE_LOCK:
+            ENVIADOS_HOJE_PATH.write_text(
+                json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
     except Exception as e:
         log.debug("Falha salvando enviados_hoje.json: %s", e)
 
@@ -5097,7 +5106,7 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
             "aliases": aliases,
             "status": "em_envio",
         }
-        _salvar_enviados_hoje_locked()
+    _salvar_enviados_hoje_snapshot()
     return reserva
 
 
@@ -5107,6 +5116,7 @@ def _enviados_hoje_cancelar(reserva):
     chave = str(reserva.get("chave") or "")
     if not chave:
         return
+    alterou = False
     with _ENVIADOS_HOJE_LOCK:
         atual = _ENVIADOS_HOJE.get(chave)
         if not isinstance(atual, dict) or atual.get("status") != "em_envio":
@@ -5121,7 +5131,9 @@ def _enviados_hoje_cancelar(reserva):
             _ENVIADOS_HOJE[chave] = anterior
         else:
             _ENVIADOS_HOJE.pop(chave, None)
-        _salvar_enviados_hoje_locked()
+        alterou = True
+    if alterou:
+        _salvar_enviados_hoje_snapshot()
 
 
 def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_chaves=None):
@@ -5147,11 +5159,11 @@ def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_cha
             "aliases": aliases,
             "status": "enviado",
         }
-        _salvar_enviados_hoje_locked()
+    _salvar_enviados_hoje_snapshot()
 
 
 def _aplicar_rate_limit_envio_global():
-    with _ENVIADOS_HOJE_LOCK:
+    with _ENVIO_RATE_LOCK:
         agora = time.monotonic()
         espera = _RATE_LIMIT_ENVIO_SEGUNDOS - (agora - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
         if espera > 0:
@@ -5176,14 +5188,11 @@ def _obter_tg_dedup_async_lock():
 
 
 def enviar_telegram(*args, **kwargs):
-    with _TG_SEND_DECISION_LOCK:
-        return enviar_oferta_blindada(*args, **kwargs)
+    return enviar_oferta_blindada(*args, **kwargs)
 
 
 async def enviar_telegram_async(*args, **kwargs):
-    lock = _obter_tg_send_async_lock()
-    async with lock:
-        return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
+    return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
 
 
 def enviar_oferta_blindada(
@@ -5248,6 +5257,52 @@ def enviar_oferta_blindada(
         log.info("TRAVA PRECO OBRIGATORIO: oferta sem preco valido descartada (%s)", origem)
         return False
     link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
+
+    # v9.6: filtro rapido em 0ms ANTES de qualquer HTTP (travas + dedup diario)
+    if not eh_teste_manual:
+        _preco_orig_early = None
+        try:
+            _pc_early, _po_early = extrair_preco_atual_e_antigo(conteudo_msg or titulo_eff)
+            if _po_early is not None and (_pc_early is None or _po_early > _pc_early):
+                _preco_orig_early = _po_early
+        except Exception:
+            _preco_orig_early = None
+        _bloq_early, _motivo_early = validar_travas_e_bloqueios(
+            titulo_eff, preco_num, _preco_orig_early
+        )
+        if _bloq_early:
+            log.info(
+                "TRAVA v9.4 bloqueada (rapido): %s - %s",
+                _motivo_early, titulo_eff[:80] if titulo_eff else "",
+            )
+            return False
+        _txt_saida_early = f"{titulo_eff} {conteudo_msg}".strip()
+        if (
+            item_de_jogo_bloqueado(_txt_saida_early)
+            and not _filtro_em_override("jogos / midia fisica", chat_id=None)
+            and not _jogo_pode_passar(_txt_saida_early, preco_num)
+        ):
+            log.info(
+                "TRAVA JOGOS (saida rapida): bloqueado '%s' preco=%s origem=%s",
+                titulo_eff, preco_num, origem,
+            )
+            return False
+        _bloq_saida_early, _motivo_saida_early = aplicar_filtros_dinamicos(
+            _txt_saida_early, preco_num, None, chat_id=None
+        )
+        if _bloq_saida_early:
+            log.info(
+                "TRAVA DINAMICA (saida rapida): bloqueado '%s' (%s) origem=%s",
+                titulo_eff, _motivo_saida_early, origem,
+            )
+            return False
+        if titulo_eff or link_eff:
+            _canonical_early = _gerar_canonical_product_id(titulo_eff, link_eff)
+            _chaves_early = _chaves_dedup_hoje(titulo_eff, link_eff, _canonical_early)
+            if _chaves_early:
+                _permitido_early, _, _ = _enviados_hoje_consultar(_chaves_early, preco_num)
+                if not _permitido_early:
+                    return False
 
     # v8.9: trava global de link - somente URL direta de produto em loja oficial
     titulo_antes_link = titulo_eff
@@ -5404,8 +5459,6 @@ def enviar_oferta_blindada(
     if chaves_hoje:
         reserva_hoje = _enviados_hoje_reservar(chaves_hoje, preco_num, chat_id)
 
-    _aplicar_rate_limit_envio_global()
-
     def _confirmar_dedup_envio(mid):
         if canonical_id:
             _registrar_envio_persistente_tg(
@@ -5432,7 +5485,9 @@ def enviar_oferta_blindada(
                 "caption": conteudo_msg[:1024],
                 "parse_mode": "HTML",
             }
-            r = requests.post(url, data=data, files=files, timeout=25)
+            with _ENVIO_SEMAFORO:
+                _aplicar_rate_limit_envio_global()
+                r = requests.post(url, data=data, files=files, timeout=4.0)
             resp_json = r.json() if r.status_code == 200 else {}
             if r.status_code == 200 and resp_json.get("ok"):
                 envio_confirmado = True
@@ -5938,6 +5993,40 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 candidatos_url.append(u)
         if link_cupom and link_cupom in candidatos_url:
             candidatos_url = [u for u in candidatos_url if u != link_cupom] + [link_cupom]
+
+        def _preco_invalido(valor):
+            try:
+                return valor is None or not (float(valor) > 0)
+            except (TypeError, ValueError):
+                return True
+
+        # v9.6: travas e dedup diario em 0ms ANTES de qualquer HTTP
+        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+        ok, preco, motivo, tipo = mensagem_elegivel(texto)
+        _preco_rapido = preco if not _preco_invalido(preco) else preco_atual_q
+        if not _preco_invalido(_preco_rapido):
+            _bloq_early, _motivo_early = validar_travas_e_bloqueios(
+                texto, _preco_rapido, preco_antigo_q
+            )
+            if _bloq_early:
+                log.info(
+                    "[CANAL] %s -> BARRADO: trava %s (rapido)",
+                    titulo_hist or username_hist or "canal", _motivo_early,
+                )
+                return False
+        _link_early = candidatos_url[0] if candidatos_url else ""
+        if texto or _link_early:
+            _canonical_early = _gerar_canonical_product_id(texto, _link_early)
+            _chaves_early = _chaves_dedup_hoje(texto, _link_early, _canonical_early)
+            if _chaves_early:
+                _permitido_early, _, _ = _enviados_hoje_consultar(_chaves_early, _preco_rapido)
+                if not _permitido_early:
+                    log.info(
+                        "[CANAL] %s -> BARRADO: repetido_hoje (rapido)",
+                        titulo_hist or username_hist or "canal",
+                    )
+                    return False
+
         link_prod = ""
         link_envio = ""
         for cand in candidatos_url:
@@ -5968,15 +6057,6 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             )
             return False
 
-        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
-        ok, preco, motivo, tipo = mensagem_elegivel(texto)
-
-        def _preco_invalido(valor):
-            try:
-                return valor is None or not (float(valor) > 0)
-            except (TypeError, ValueError):
-                return True
-
         if _preco_invalido(preco):
             preco_pagina = await asyncio.to_thread(_extrair_preco_pagina, link_envio, timeout=4)
             if preco_pagina is not None and not _preco_invalido(preco_pagina):
@@ -5999,6 +6079,13 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             log.info("[CANAL] %s -> BARRADO: trava %s", titulo_hist or username_hist or "canal", _motivo_travas)
             log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
             return False
+        _canonical_final = _gerar_canonical_product_id(texto, link_prod or link_envio)
+        _chaves_final = _chaves_dedup_hoje(texto, link_prod or link_envio, _canonical_final)
+        if _chaves_final:
+            _permitido_final, _, _ = _enviados_hoje_consultar(_chaves_final, preco)
+            if not _permitido_final:
+                log.info("[CANAL] %s -> BARRADO: repetido_hoje", titulo_hist or username_hist or "canal")
+                return False
         async with _get_produtos_async_lock():
             deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
                 texto, preco, link_prod or link_envio
