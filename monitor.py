@@ -3640,8 +3640,8 @@ def enviar_oferta_blindada(
                     print(
                         f"🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
                         f"{titulo_val}\n\n"
-                        f"De: R\$ {formatar_moeda(preco_orig_val)}\n"
-                        f"Por: R\$ {formatar_moeda(preco_val)} ({desconto_pct:.0f}% OFF)\n\n"
+                        f"De: R$ {formatar_moeda(preco_orig_val)}\n"
+                        f"Por: R$ {formatar_moeda(preco_val)} ({desconto_pct:.0f}% OFF)\n\n"
                         f"(Canal: @{chat_id or 'desconhecido'})\n",
                         file=sys.stderr,
                     )

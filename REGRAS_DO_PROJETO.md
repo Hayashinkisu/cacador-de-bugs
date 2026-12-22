@@ -196,3 +196,10 @@ Não existe mais travas hardcoded no sistema (como bloqueios fixos para `Comida/
 3. Monitorar até confirmar `status: live` no Render (`srv-dchkk16q1p3s73cssi00`)
 4. Conferir logs reais na dashboard do Render
 5. Salvar backup em `Projeto Jarvis\Backup_Completo_Bot_Telegram_Jarvis_v9.0.zip`
+
+## LEI PETREA ANTI-DEPLOY QUEBRADO (v9.6)
+- JAMAIS truncar arquivos grandes: app.py >= 12.000 linhas e monitor.py >= 3.500 linhas.
+- JAMAIS fazer deploy sem validacao previa de sintaxe Python (py_compile/ast.parse) e de integridade dos arquivos.
+- SEMPRE corrigir antes de subir para nunca gerar falha de deploy no Render.
+- Barreira obrigatoria ja embutida no subir.ps1 (roda antes do commit/push).
+
