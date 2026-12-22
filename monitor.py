@@ -969,7 +969,7 @@ def _titulo_casa_trava_sistema(titulo, normal=None):
             return True
     return False
 
-PRECO_MAXIMO_NORMAL_MON = 2000.0
+PRECO_MAXIMO_NORMAL_MON = 4000.0
 PRECO_MAXIMO_NOTEBOOK_MON = 5000.0
 _TERMOS_NOTEBOOK_COMPUTADOR_MON = (
     "notebook", "notebooks", "laptop", "laptops", "macbook", "chromebook",
@@ -5425,7 +5425,7 @@ def validar_travas_e_bloqueios(
             if p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
                 return True, "notebook_computador_acima_5000"
         elif p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
-            return True, "teto_geral_2000"
+            return True, "teto_geral_4000"
         if _eh_tv_categoria_mon(texto_full) and p > 1000.0 + 1e-9:
             return True, "teto_tv_1000"
         if _titulo_eh_perfume(texto_full) and p > 100.0 + 1e-9:
@@ -5465,7 +5465,7 @@ def _kabum_passa_travas(item):
         if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return False, "notebook_computador_acima_5000"
     elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9:
-        return False, "teto_geral_2000"
+        return False, "teto_geral_4000"
     if _eh_tv_categoria_mon(titulo) and preco > 1000.0 + 1e-9:
         return False, "teto_tv_1000"
     if _titulo_eh_perfume(titulo) and preco > 100.0 + 1e-9:

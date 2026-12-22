@@ -1421,10 +1421,10 @@ def _eh_bug_ou_desconto_60(texto, preco, preco_original=None):
 
 def _limite_preco_normal():
     try:
-        valor = float(CONFIG.get("preco_maximo", 2000) or 2000)
-        return valor if valor > 0 else 2000.0
+        valor = float(CONFIG.get("preco_maximo", 4000) or 4000)
+        return valor if valor > 0 else 4000.0
     except (TypeError, ValueError):
-        return 2000.0
+        return 4000.0
 
 
 def _limite_preco_notebook():
@@ -1487,7 +1487,7 @@ def validar_travas_e_bloqueios(
             if preco_para_travas > _limite_preco_notebook() + 1e-9:
                 return True, "notebook_computador_acima_5000"
         elif preco_para_travas > _limite_preco_normal() + 1e-9:
-            return True, "teto_geral_2000"
+            return True, "teto_geral_4000"
         if _eh_tv_categoria(texto_limpo) and preco_para_travas > 1000.0 + 1e-9:
             return True, "teto_tv_1000"
         if _eh_perfume_categoria(texto_limpo) and preco_para_travas > 100.0 + 1e-9:
@@ -1931,7 +1931,7 @@ def teste():
 
 def carregar_config():
     padrao = {
-        "preco_maximo": 2000,
+        "preco_maximo": 4000,
         "preco_minimo": 1,
         "desconto_minimo_percentual": 0,
         "preco_original_minimo": 0,
@@ -4618,7 +4618,7 @@ def _resultado_promocao_geral_livre(nome_limpo, texto, preco, preco_antigo, chat
         except Exception:
             eh_bug60 = False
         if not eh_bug60:
-            return False, preco, "teto_geral_2000", None
+            return False, preco, "teto_geral_4000", None
     ok_geral, motivo_geral = _promocao_geral_livre_ok(preco, preco_antigo)
     if ok_geral:
         return True, preco, "promocao_geral", None
@@ -11134,7 +11134,7 @@ def _coletar_ml_varredura_manual(max_items=30):
                 if len(itens) >= max_items:
                     return itens
     except concurrent.futures.TimeoutError:
-        log.warning("Varredura ML manual: timeout interno de 9s.")
+        log.warning("Varredura ML manual: timeout interno de 3s.")
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
     return itens
