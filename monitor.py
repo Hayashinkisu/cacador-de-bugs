@@ -25,7 +25,9 @@ BOT_VERSION = "v10.5"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
-_cache_titulos_canais = {}  # chat_id -> {"titulo": str, "@username": str}
+# Tamanho limitado para evitar crescimento infinito de RAM
+_cache_titulos_canais = {}
+_cache_titulos_max = 100  # máximo de entradas no cache
 
 
 def _obter_titulo_canal(chat_id, titulo="", username=""):
@@ -39,6 +41,10 @@ def _obter_titulo_canal(chat_id, titulo="", username=""):
 
 def _atualizar_cache_titulo(chat_id, titulo, username):
     """Atualiza cache após recebimento de mensagem."""
+    if len(_cache_titulos_canais) >= _cache_titulos_max:
+        # Remove primeira entrada (FIFO) para manter tamanho limitado
+        primeiro_key = next(iter(_cache_titulos_canais))
+        del _cache_titulos_canais[primeiro_key]
     _cache_titulos_canais[chat_id] = {"titulo": titulo, "@username": username}
 
 
