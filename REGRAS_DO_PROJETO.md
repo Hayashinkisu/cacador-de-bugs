@@ -28,7 +28,7 @@
 - **Sites 100% em paralelo:** o ciclo dos sites da internet executa Gatry, Pelando, Promobit, Hardmob, Adrenaline For Sale, Pechinchou, KaBuM!, Mercado Livre, Amazon, Magalu e Shopee simultaneamente com `asyncio.gather(..., return_exceptions=True)`, reduzindo o ciclo de ~30s para ~3-4s. O ciclo de pesquisa 24h do `monitor.py` também roda suas fontes em paralelo com o mesmo `asyncio.gather(..., return_exceptions=True)`.
 - **Foto externa com limite rígido de 1.5s:** a captura de `og:image` (e download da imagem) é abortada ao passar de 1.5s e a oferta é enviada imediatamente via `sendMessage` com a mesma legenda limpa.
 - **Escuta ao vivo prioritária:** `events.NewMessage` dispara imediatamente sem fila, em `asyncio.create_task`, e o reforço de histórico dos canais foi ajustado para 60 segundos com 4 mensagens por canal, sem competir por CPU com a escuta ao vivo no Render gratuito.
-- **Versão:** `BOT_VERSION = "v9.7"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`; `"bot_version": "v9.7"` em `config.json`.
+- **Versão:** `BOT_VERSION = "v9.9"` em `app.py`, `monitor.py`, `subir.ps1` e `REGRAS_DO_PROJETO.md`; `"bot_version": "v9.9"` em `config.json`.
 
 ## [v9.6] FALLBACK DE TEXTO, TIMEOUT 5s, TETO SMART TV 1000, PREÇO UNITÁRIO E TÍTULO LIMPO
 
@@ -217,4 +217,5 @@ Não existe mais travas hardcoded no sistema (como bloqueios fixos para `Comida/
 - JAMAIS fazer deploy sem validacao previa de sintaxe Python (py_compile/ast.parse) e de integridade dos arquivos.
 - SEMPRE corrigir antes de subir para nunca gerar falha de deploy no Render.
 - Barreira obrigatoria ja embutida no subir.ps1 (roda antes do commit/push).
+
 

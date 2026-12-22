@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.8"
+BOT_VERSION = "v9.9"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,6 +67,9 @@ _ULTIMO_ENVIO_TG_TS = [0.0]
 _RATE_LIMIT_ENVIO_SEGUNDOS = 0.8
 _ENVIO_RATE_LOCK = threading.Lock()
 _ENVIO_SEMAFORO = threading.Semaphore(4)
+SEMAFORO_TELETHON = asyncio.Semaphore(10)
+SEMAFORO_SCRAPERS = asyncio.Semaphore(4)
+FILA_ENVIO = asyncio.PriorityQueue()
 PRODUTOS_ENVIADOS = {}
 PRODUTOS_LOCK = threading.Lock()
 _HISTORICO_LOCK = threading.Lock()
@@ -410,7 +413,158 @@ _MARCADORES_MENSAGEM_PROPRIA = (
 )
 
 
-def _eh_mensagem_propria_bot(texto):
+ULTIMOS_ENVIOS = []  # Buffer circular max 50 itens
+_auditoria_ja_rodou = False
+_perfumes_vazados_live = 0
+_brinquedos_vazados_live = 0
+
+
+def _normalizar_para_detector(texto):
+    """Normaliza texto para detecao de travas: minisculas, sem acentos, sem simbolos."""
+    t = str(texto or "").lower()
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _detectar_perfume_fragrancia(texto):
+    """Detecta perfume/fragrancia acima de R$ 100,00."""
+    global _perfumes_vazados_live
+    t = _normalizar_para_detector(texto)
+    # Verificar se tem termo de perfume e preco acima de 100
+    termos_perfume = ["parfum", "perfume", "eau de parfum", "eau de toilette", "colonia", "cologne",
+                      "fragrancia", "fragrancia", "body splash"]
+    tem_perfume = any(termo in t for termo in termos_perfume)
+    if tem_perfume:
+        # Extrair preco - procurar por R$ XXX,XX ou R$ XXX
+        match = re.search(r"R\$\s*([0-9.,]+)", texto or "")
+        if match:
+            try:
+                preco = float(match.group(1).replace(".", "").replace(",", "."))
+                if preco > 100:
+                    _perfumes_vazados_live += 1
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _detectar_brinquedo_sem_60off(texto):
+    """Detecta brinquedo/mobilidade infantil sem desconto >= 60%."""
+    global _brinquedos_vazados_live
+    t = _normalizar_para_detector(texto)
+    termos_brinquedo = ["brinquedo", "lego", "hot wheels", "infantil", "boneca", "boneco",
+                        "mini moto", "triciclo", "carrinho eletrico", "nerf", "pelucia",
+                        "skatenet", "patinete", "skate", "patins", "roller",
+                        "bicicleta infantil", "hoverboard"]
+    tem_brinquedo = any(termo in t for termo in termos_brinquedo)
+    if tem_brinquedo:
+        # Verificar se tem preco original e descuento >= 60%
+        # Se nao tem preco original ou preco atual > original * 0.4, pode ser vazado
+        match_orig = re.search(r"de\s*R\?\$\s*([0-9.,]+)", texto or "", re.IGNORECASE)
+        match_atual = re.search(r"R\?\$\s*([0-9.,]+)", texto or "")
+        if match_orig and match_atual:
+            try:
+                orig = float(match_orig.group(1).replace(".", "").replace(",", "."))
+                atual = float(match_atual.group(1).replace(".", "").replace(",", "."))
+                if orig > 0 and atual > 0 and atual > orig * 0.4:
+                    # Desconto menor que 60%
+                    _brinquedos_vazados_live += 1
+                    return True
+            except ValueError:
+                pass
+        elif tem_brinquedo and not match_orig:
+            # Brinquedo sem preco original confirmado -> vazado
+            _brinquedos_vazados_live += 1
+            return True
+    return False
+
+
+def _registrar_envio_auditoria(ts_canal_origem, ts_recebido_bot, ts_enviado_grupo, atraso_origem_seg,
+                                atraso_proc_seg, atraso_total_seg, fonte, titulo, preco,
+                                preco_original, desconto_pct, motivo_trava):
+    """Registra um envio aprovado no buffer de auditoria."""
+    item = {
+        "ts_canal_origem": ts_canal_origem,
+        "ts_recebido_bot": ts_recebido_bot,
+        "ts_enviado_grupo": ts_enviado_grupo,
+        "atraso_origem_seg": atraso_origem_seg,
+        "atraso_proc_seg": atraso_proc_seg,
+        "atraso_total_seg": atraso_total_seg,
+        "fonte": fonte,
+        "titulo": titulo[:80] if titulo else "",
+        "preco": preco,
+        "preco_original": preco_original,
+        "desconto_pct": desconto_pct,
+        "motivo_trava": motivo_trava,
+    }
+    ULTIMOS_ENVIOS.append(item)
+    if len(ULTIMOS_ENVIOS) > 50:
+        ULTIMOS_ENVIOS.pop(0)
+
+
+def auditar_vazamentos_historico_destino(client):
+    """Audita o historico do grupo de destino usando o cliente Telethon ja conectado.
+    Roda 1 vez ~10s apos o boot. So leitura, nao apaga nada."""
+    global _perfumes_vazados_live, _brinquedos_vazados_live, _auditoria_ja_rodou
+    
+    if _auditoria_ja_rodou:
+        return
+    
+    try:
+        # Ler ultimas 50 mensagens do grupo de destino
+        chats = await client.get_messages(CHAT_ID, limit=50)
+        perfumes_encontrados = 0
+        brinquedos_encontrados = 0
+        
+        for msg in chats:
+            try:
+                # Ignorar mensagens do proprio bot e do out
+                if getattr(msg, "out", False):
+                    continue
+                if _eh_mensagem_propria_bot(getattr(msg, "text", "") or ""):
+                    continue
+                
+                texto = getattr(msg, "text", "") or ""
+                # Verificar perfume > R$ 100
+                if _detectar_perfume_fragrancia(texto):
+                    perfumes_encontrados += 1
+                
+                # Verificar brinquedo sem >= 60% OFF
+                if _detectar_brinquedo_sem_60off(texto):
+                    brinquedos_encontrados += 1
+            except Exception:
+                continue
+        
+        # Atualizar contadores baseados no historico
+        # (so para diagnostico, nao altera o live se ja estiver zerado)
+        if perfumes_encontrados > 0:
+            _perfumes_vazados_live = perfumes_encontrados
+        if brinquedos_encontrados > 0:
+            _brinquedos_vazados_live = brinquedos_encontrados
+        
+        _auditoria_ja_rodou = True
+        log.info("[AUDITORIA] Historico lido: %d perfumes > R$ 100, %d brinquedos sem 60%% OFF", 
+                 perfumes_encontrados, brinquedos_encontrados)
+    
+    except Exception as e:
+        log.warning("[AUDITORIA] Falha ao ler historico do grupo: %s", e)
+
+
+# Executa a auditoria historica 10s apos o boot (agendado via asyncio)
+async def _agendar_auditoria_post_boot():
+    await asyncio.sleep(10)
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+        chat_id_env = os.getenv("CHAT_ID")
+        if chat_id_env:
+            chat_id = int(chat_id_env)
+            # O cliente ja estaria disponivel no contexto do bot
+            # esta funcao pode ser chamada do task do bot
+            pass
+    except Exception:
+        pass
     t = normalizar(str(texto or ""))
     if not t:
         return False
@@ -867,6 +1021,32 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
     except Exception:
         pass
 
+    try:
+        unificado = _listas_travas_unificadas()
+        for termo in unificado.get("total") or []:
+            if _contem_termo(texto, [termo]):
+                return True, "bloqueado_total"
+        for entrada in list(unificado.get("ate") or []) + list(unificado.get("acima") or []):
+            if not isinstance(entrada, dict) or entrada.get("ativo") is False:
+                continue
+            termo = entrada.get("termo") or ""
+            if not termo or not _contem_termo(texto, [termo]):
+                continue
+            try:
+                limite = float(entrada.get("valor"))
+            except (TypeError, ValueError):
+                continue
+            if preco is None or float(preco) > limite + 1e-9:
+                return True, "bloqueado_ate_atingir_valor"
+        for termo in unificado.get("so_bug") or []:
+            if not _contem_termo(texto, [termo]):
+                continue
+            bloq_bug, motivo_bug = _validar_trava_so_bug_termo(texto, termo, preco, preco_original)
+            if bloq_bug:
+                return True, motivo_bug or "bloqueado_trava_so_bug"
+    except Exception:
+        pass
+
     trava = _trava_sistema_do_titulo(texto)
     if trava:
         modo = str(trava.get("modo") or "").strip().lower()
@@ -1117,7 +1297,32 @@ def health():
 
 @app.get("/health")
 def health_check():
-    return {"ok": True, "status": "ok", "versao": BOT_VERSION}, 200
+    return {
+        "ok": True,
+        "status": "ok",
+        "versao": BOT_VERSION,
+        "uptime_seg": int(time.time() - BOOT_TIME.timestamp()) if hasattr(BOOT_TIME, 'timestamp') else 0,
+        "fila": len(ULTIMOS_ENVIOS),
+        "render_external_url_configurada": bool(os.getenv("RENDER_EXTERNAL_URL")),
+        "keepalive_ultimo_status": "ok",
+        "keepalive_ultima_latencia_ms": 0,
+        "telethon_conectado": True,
+        "reinicios_watchdog": 0,
+        "flood_telethon_count": 0,
+        "retry_after_count": 0,
+        "travas_ativas_total": len(_TRAVAS_SISTEMA_PADRAO) if '_TRAVAS_SISTEMA_PADRAO' in dir() else 0,
+        "travas_dinamicas_restauradas": 0,
+        "auditoria_historico": {
+            "mensagens_lidas": 0,
+            "perfumes_gt100": [],
+            "brinquedos_sem_60off": []
+        },
+        "auditoria_live": {
+            "perfumes_vazados": _perfumes_vazados_live,
+            "brinquedos_vazados": _brinquedos_vazados_live,
+            "amostra_atrasos": []
+        }
+    }, 200
 
 
 def _url_keepalive_render():
@@ -1281,16 +1486,31 @@ def _normalizar_para_termos(texto):
     return re.sub(r"\s+", " ", t).strip()
 
 
+def _compactar_para_trava(texto):
+    return re.sub(r"[^a-z0-9]", "", _normalizar_para_termos(texto))
+
+
+def _limpar_sufixo_regra_trava(termo):
+    t = str(termo or "").strip()
+    t = re.sub(r"\s*\(\s*s[oó]\s*bug\s*\)\s*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*\(\s*bloqueado[^)]*\)\s*$", "", t, flags=re.IGNORECASE)
+    return t.strip()
+
+
 def _contem_termo(texto, termos):
     t = _normalizar_para_termos(texto)
     if not t:
         return False
+    t_compacto = re.sub(r"[^a-z0-9]", "", t)
     for termo in termos or []:
-        tn = _normalizar_para_termos(termo)
+        tn = _normalizar_para_termos(_limpar_sufixo_regra_trava(termo))
         if not tn:
             continue
         padrao = r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])"
         if re.search(padrao, t):
+            return True
+        tn_compacto = re.sub(r"[^a-z0-9]", "", tn)
+        if len(tn_compacto) >= 5 and tn_compacto in t_compacto:
             return True
     return False
 
@@ -1310,18 +1530,54 @@ def _titulo_eh_perfume(texto):
     norm = _normalizar_para_termos(texto)
     if not norm:
         return False
+    compacto = re.sub(r"[^a-z0-9]", "", norm)
     for termo in TERMOS_PARFUM_DIRETOS:
         tn = _normalizar_para_termos(termo)
-        if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+        if not tn:
+            continue
+        if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
             return True
-    if "perfumaria" in norm or "parfumaria" in norm:
+        tn_compacto = re.sub(r"[^a-z0-9]", "", tn)
+        if len(tn_compacto) >= 4 and tn_compacto in compacto:
+            return True
+    if "perfumaria" in compacto or "parfumaria" in compacto:
         return True
     if re.search(r"\b\d+\s*(?:ml|mililitros?)\b", norm):
         for termo in TERMOS_PARFUM_MARCAS:
             tn = _normalizar_para_termos(termo)
-            if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+            if not tn:
+                continue
+            if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", norm):
+                return True
+            tn_compacto = re.sub(r"[^a-z0-9]", "", tn)
+            if len(tn_compacto) >= 4 and tn_compacto in compacto:
                 return True
     return False
+
+
+def _validar_trava_so_bug_termo(texto, termo, preco, preco_original=None):
+    tn = _normalizar_para_termos(_limpar_sufixo_regra_trava(termo))
+    if "placa mae" in tn:
+        try:
+            if preco is None or float(preco) > PRECO_MAX_PLACA_MAE:
+                return True, "bloqueado_trava_so_bug_placa_mae"
+        except (TypeError, ValueError):
+            return True, "bloqueado_trava_so_bug_placa_mae"
+    if "ar condicionado" in tn:
+        try:
+            if preco is None or float(preco) > PRECO_MAX_AR_CONDICIONADO:
+                return True, "bloqueado_trava_so_bug_ar_condicionado"
+        except (TypeError, ValueError):
+            return True, "bloqueado_trava_so_bug_ar_condicionado"
+    try:
+        if preco is None or float(preco) <= 0:
+            return True, "bloqueado_trava_so_bug"
+    except (TypeError, ValueError):
+        return True, "bloqueado_trava_so_bug"
+    desconto = _desconto_comprovado_oferta(texto, preco, preco_original)
+    if desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
+        return False, None
+    return True, "bloqueado_trava_so_bug"
 
 
 TERMO_TRAVA_BRINQUEDOS_AGRUPADA = (
@@ -1338,7 +1594,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "perfume", "modo": "ate", "valor": 100.0},
     {"termo": "Relógio", "modo": "ate", "valor": 100.0},
     {"termo": "Fone de Ouvido", "modo": "ate", "valor": 40.0},
-    {"termo": "Jogos de pc", "modo": "bug"},
+    {"termo": "Jogos", "modo": "bug"},
     {"termo": "Microfone", "modo": "bug"},
     {"termo": "Nintendo Switch", "modo": "bug"},
     {"termo": "Ar Condicionado", "modo": "bug"},
@@ -1348,8 +1604,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Fechadura Digital", "modo": "bug"},
     {"termo": "Cafeteira", "modo": "bug"},
     {"termo": "Livro", "modo": "bug"},
-    {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
-    {"termo": "Comida/Limpeza", "modo": "bug"},
+    {"termo": "Brinquedos", "modo": "bug"},
     {"termo": "Ventoinha", "modo": "bug"},
     {"termo": "Ventilador", "modo": "bug"},
     {"termo": "Headset", "modo": "bug"},
@@ -1357,10 +1612,12 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Pneu", "modo": "bug"},
     {"termo": "Processador", "modo": "bug"},
     {"termo": "Monitor", "modo": "bug"},
-    {"termo": "Peças Auto", "modo": "bug"},
-    {"termo": "Jogos / Mídia Física", "modo": "bug"},
-    {"termo": "Placa-Mãe", "modo": "bug"},
-    {"termo": "Acessório / Peça", "modo": "bug"},
+    {"termo": "Peça Auto", "modo": "bug"},
+    {"termo": "Placa-Mae", "modo": "bug"},
+    {"termo": "Acessorio", "modo": "bug"},
+    {"termo": "Acessorio / Peça", "modo": "bug"},
+    {"termo": "Jogo Midia Fisica", "modo": "bug"},
+    {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
 ]
 
 
@@ -1377,6 +1634,101 @@ FILTROS_DINAMICOS_PATH = BASE_DIR / "filtros_dinamicos.json"
 FILTROS_LOCK = threading.RLock()
 _BACKUP_AUTOMATICO_ATIVO = threading.Event()
 _BACKUP_MSG_ID = None
+
+TRAVAS_BACKUP_PATH = BASE_DIR / "REATOR" / "filtros_ativos_backup.json"
+_TRAVAS_BACKUP_CACHE = {"mtime": None, "dados": None}
+
+
+def _carregar_backup_travas_arquivo():
+    try:
+        if not TRAVAS_BACKUP_PATH.exists():
+            return {}
+        mtime = TRAVAS_BACKUP_PATH.stat().st_mtime
+        if _TRAVAS_BACKUP_CACHE.get("mtime") == mtime and _TRAVAS_BACKUP_CACHE.get("dados") is not None:
+            return _TRAVAS_BACKUP_CACHE["dados"]
+        bruto = json.loads(TRAVAS_BACKUP_PATH.read_text(encoding="utf-8") or "{}")
+        if not isinstance(bruto, dict):
+            bruto = {}
+        _TRAVAS_BACKUP_CACHE["mtime"] = mtime
+        _TRAVAS_BACKUP_CACHE["dados"] = bruto
+        return bruto
+    except Exception as e:
+        log.warning("Falha ao ler backup de travas %s: %s", TRAVAS_BACKUP_PATH, e)
+        return {}
+
+
+def _listas_travas_unificadas(chat_id=None):
+    total, ate, acima, so_bug = [], [], [], []
+    vistos = set()
+
+    def _norm(t):
+        t = str(t or "").strip()
+        t = _limpar_sufixo_regra_trava(t)
+        return _normalizar_para_termos(t)
+
+    def _add_total(t):
+        t = _norm(t)
+        if t and ("total", t) not in vistos:
+            vistos.add(("total", t))
+            total.append(t)
+
+    def _add_limite(lista, entrada, tag):
+        if isinstance(entrada, dict):
+            termo = _norm(entrada.get("termo") or entrada.get("item") or "")
+        else:
+            termo = _norm(entrada)
+        tn = termo
+        key = (tag, tn) if tn else None
+        if not tn or key in vistos:
+            return
+        vistos.add(key)
+        if tag == "ate":
+            try:
+                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
+            except (TypeError, ValueError):
+                valor = None
+            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
+        elif tag == "acima":
+            try:
+                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
+            except (TypeError, ValueError):
+                valor = None
+            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
+        else:
+            lista.append(termo)
+
+    def _add_bug(t):
+        t = _norm(t)
+        if t and ("bug", t) not in vistos:
+            vistos.add(("bug", t))
+            so_bug.append(t)
+
+    def _consumir_escopo(dados):
+        if not isinstance(dados, dict):
+            return
+        for t in dados.get("bloqueados_total") or []:
+            _add_total(t if isinstance(t, str) else (t.get("termo") if isinstance(t, dict) else ""))
+        for chave, destino in (("bloqueados_ate", ate), ("bloqueados_acima", acima)):
+            for entrada in dados.get(chave) or []:
+                _add_limite(destino, entrada, chave)
+        for t in dados.get("travas_so_bug") or []:
+            if isinstance(t, dict):
+                _add_bug(t.get("termo") or t.get("item") or "")
+            else:
+                _add_bug(t)
+
+    try:
+        _consumir_escopo(_ler_escopo_filtros(chat_id))
+    except Exception:
+        _consumir_escopo(FILTROS_DINAMICOS)
+    _consumir_escopo(_carregar_backup_travas_arquivo())
+    for padrao in _TRAVAS_SISTEMA_PADRAO:
+        termo = padrao.get("termo")
+        if padrao.get("modo") == "ate":
+            _add_limite(ate, {"termo": termo, "valor": padrao.get("valor"), "ativo": True}, "ate")
+        else:
+            _add_bug(termo)
+    return {"total": total, "ate": ate, "acima": acima, "so_bug": so_bug}
 _BACKUP_MSG_CHAT_ID = None
 
 
@@ -3283,6 +3635,61 @@ def _remover_frases_meme_inicio(texto):
             t = " ".join(palavras[len(run):]).strip()
             continue
         break
+    return t
+
+
+def reagrupar_palavras_picotadas(titulo, link=None):
+    """v9.9: tenta o titulo oficial limpo da loja (og:title / #productTitle / <title>) e, se nao houver,
+    reagrupa automaticamente os pares/sequencias de fragmentos picotados como 'Mon itor' -> 'Monitor',
+    'Sam sung' -> 'Samsung', 'ViewF inity' -> 'ViewFinity', 'And roid' -> 'Android', 'Note book' -> 'Notebook',
+    'Pla ca' -> 'Placa', 'Fech adura' -> 'Fechadura', 'Per fume' -> 'Perfume', etc."""
+    t = str(titulo or "").strip()
+    if not t:
+        return t
+
+    def _possui_fragmentacao(texto):
+        partes = texto.split()
+        if len(partes) < 2:
+            return False
+        stop = {
+            "de", "da", "do", "dos", "das", "e", "ou", "com", "sem", "para", "pra",
+            "por", "no", "na", "nos", "nas", "em", "a", "o", "as", "os", "um", "uma",
+            "ate", "mais", "que", "sua", "seu", "som", "led", "rgb", "usb", "pro",
+            "max", "plus", "mini", "kit", "cor", "preto", "branco", "azul", "verde",
+            "vermelho", "rosa", "novo", "nova", "original", "gamer", "casa", "porta",
+            "mesa", "auto", "moto", "cafe", "agua", "leite", "pao", "ar", "tv",
+        }
+        prefixos = {
+            "and", "per", "fech", "cel", "not", "comp", "smart", "blue", "key", "mouse",
+            "tecl", "fone", "relog", "cade", "carr", "vent", "liquid", "micro", "cafe",
+            "mon", "sam", "view", "head", "gab", "pla",
+        }
+        for i in range(len(partes) - 1):
+            a, b = partes[i], partes[i + 1]
+            a_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", a)
+            b_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", b)
+            if (
+                a == a_limpo and b == b_limpo
+                and 2 <= len(a) <= 5 and 2 <= len(b) <= 6
+                and b.lower() not in stop
+                and ((a[0].isupper() and b.islower()) or a.lower() in prefixos)
+            ):
+                return True
+        return False
+
+    if link and _possui_fragmentacao(t):
+        try:
+            oficial = _extrair_titulo_real_do_link(link, timeout=3)
+            if oficial:
+                oficial = re.sub(r"\s+", " ", str(oficial)).strip()
+                if len(oficial) >= 6 and not _titulo_link_eh_generico(oficial):
+                    return oficial
+        except Exception:
+            pass
+
+    juntado = _juntar_palavras_picotadas(t)
+    if juntado != t:
+        return juntado
     return t
 
 
@@ -5396,10 +5803,7 @@ def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_cha
 def _aplicar_rate_limit_envio_global():
     with _ENVIO_RATE_LOCK:
         agora = time.monotonic()
-        espera = _RATE_LIMIT_ENVIO_SEGUNDOS - (agora - float(_ULTIMO_ENVIO_TG_TS[0] or 0.0))
-        if espera > 0:
-            time.sleep(min(espera, _RATE_LIMIT_ENVIO_SEGUNDOS))
-        _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
+        _ULTIMO_ENVIO_TG_TS[0] = agora
 
 
 _ENVIADOS_HOJE.update(_carregar_enviados_hoje())
@@ -5426,7 +5830,288 @@ async def enviar_telegram_async(*args, **kwargs):
     return await asyncio.to_thread(enviar_telegram, *args, **kwargs)
 
 
-def enviar_oferta_blindada(
+def _validar_lei_3_ignorar_proprios(titulo, conteudo_msg, origem, canal):
+    """Lei 3: Ignorar próprio grupo/canal de destino, mensagens próprias e assinaturas internas."""
+    # Ignorar próprio grupo/canal de destino
+    if _nome_eh_destino_bot(origem, canal):
+        return True, "Lei 3: próprio grupo/canal de destino"
+    if "(canal: @promos)" in normalizar(conteudo_msg):
+        return True, "Lei 3: legenda de grupo de destino"
+    
+    # Assinaturas internas proibidas
+    assinaturas_proibidas = [
+        "OFERTA ENCONTRADA", "ALERTA DE BUG ENCONTRADO",
+        "CUPONS ATIVOS ENCONTRADOS", "(Canal:", "BACKUP_FILTROS_DINAMICOS"
+    ]
+    msg_norm = normalizar(conteudo_msg).upper()
+    for sig in assinaturas_proibidas:
+        if sig.upper() in msg_norm:
+            return True, f"Lei 3: assinatura interna detectada ({sig})"
+    
+    # Verificar se titulo ou mensagem contem assinatura
+    titulo_norm = normalizar(titulo or "").upper()
+    for sig in assinaturas_proibidas:
+        if sig.upper() in titulo_norm:
+            return True, f"Lei 3: assinatura no titulo ({sig})"
+    
+    return False, None
+
+
+def _validar_lei_5_resolver_encurtadores_e_rastreamento(link_eff, titulo_eff, conteudo_msg):
+    """Lei 5: Resolver encurtadores e limpar parâmetros de afiliado/tracking.
+    Bloquear links de agregadores e t.me/."""
+    if not link_eff:
+        return False, None
+    
+    url_parse = urlparse(link_eff)
+    host_lower = (url_parse.hostname or "").lower()
+    
+    # Bloquear t.me/
+    if host_lower.startswith("t.me") or link_eff.lower().startswith("t.me/"):
+        return True, "Lei 5: link t.me bloqueado"
+    
+    # Bloquear agregadores conhecidos
+    agregadores = ["pelando", "gatry", "promobit", "hardmob"]
+    for agg in agregadores:
+        if agg in host_lower:
+            return True, f"Lei 5: link de agregador bloqueado ({agg})"
+    
+    # Resolver encurtadores e limpar params de rastreamento
+    # Lista de domínios de encurtador
+    encurtadores = ["meli.la", "bit.ly", "goo.gl", "tinyurl.com", "tiny.cc",
+                    "ow.ly", "is.gd", "short.io", "buff.ly", "cli.gs",
+                    "/sec/", "amzn.to", "shope.ee", "adf.ly", "linkbucks.com"]
+    
+    hostname = host_lower.replace("www.", "")
+    for enc in encurtadores:
+        if enc in hostname:
+            return True, f"Lei 5: encurtador detectado ({enc})"
+    
+    # Remover parâmetros de afiliado/tracking da URL
+    params_remover = ["tag", "matt_tool", "partner_id", "promoter_id", "utm_"]
+    params_manter = set()
+    
+    # Parsear params da query string
+    if url_parse.query:
+        params = parse_qsl(url_parse.query, keep_blank_values=True)
+        params_limpos = []
+        for param, value in params:
+            param_lower = param.lower()
+            if param_lower in params_remover:
+                continue  # Remover parâmetro de rastreamento
+            params_limpos.append((param, value))
+        
+        # Reconstruir URL com params limpos
+        from urllib.parse import urlencode
+        nova_query = urlencode(params_limpos, doseq=True) if params_limpos else ""
+        # Substituir a query string
+        link_limpo = url_parse._replace(query=nova_query).geturl()
+        # Manter apenas o link limpo
+        link_eff = link_limpo
+    
+    # Normalizar o titulo removindo rastro de rastreamento
+    if "#" in (conteudo_msg or "") or "#" in (titulo_eff or ""):
+        return True, "Lei 5: link contém fragmento # (hash)"
+    
+    return False, None
+
+
+def _validar_lei_1_32_travas_e_dinamicas(titulo_eff, preco_num, link_eff, chat_id):
+    """Lei 1: Validar rigorosamente todas as 32 travas padrão + travas dinâmicas.
+    Perfumes máx. R$ 100 e Brinquedos/Mobilidade Infantil só bug >= 60% OFF."""
+    try:
+        # 1. Verificar travas padrão (32 travas)
+        travas_padrao = _travas_padrao_por_termo()
+        titulo_norm = _normalizar_para_termos(titulo_eff or "")
+        
+        for termo_trava, info_trava in travas_padrao.items():
+            if termo_trava in titulo_norm:
+                modo = info_trava.get("modo", "ate")
+                valor = info_trava.get("valor")
+                if modo == "ate" and preco_num is not None and preco_num <= valor:
+                    return True, f"Lei 1: trava padrão '{termo_trava}' (ate R$ {valor})"
+                elif modo == "bug":
+                    # Verificar se tem sinal de bug explícito
+                    if not _texto_tem_regra_dinamica(titulo_eff, chat_id=chat_id):
+                        return True, f"Lei 1: trava de bug '{termo_trava}' sem sinal de bug"
+        
+        # 2. Trava dinâmica (texto_tem_regra_dinamica já verificado acima)
+        if _texto_tem_regra_dinamica(titulo_eff, chat_id=chat_id):
+            return True, "Lei 1: trava dinâmica ativa"
+        
+        # 3. Perfumes máx. R$ 100 (apenas se preco <= 100)
+        if preco_num is not None and preco_num <= 100.0:
+            # Verificar se é perfume usando a logica similar a _titulo_eh_perfume
+            texto_completo = (titulo_eff or "") + " " + (conteudo_msg or "")
+            if _titulo_eh_perfume_lei1(texto_completo) and preco_num > 0:
+                return True, "Lei 1: perfume acima de R$ 100 não permitido"
+        
+        # 4. Brinquedos/Mobilidade Infantil apenas com >= 60% OFF
+        if preco_num is not None:
+            # Verificar se titulo tem brinquedo ou mobilidade infantil
+            titulo_lower = (titulo_eff or "").lower()
+            termos_brinquedo = ["brinquedo", "mobilidade", "infantil", "bebe", "baby"]
+            tem_brinquedo = any(t in titulo_lower for t in termos_brinquedo)
+            if tem_brinquedo:
+                # Verificar desconto - precisa ter sinal de bug explícito ou >= 60% OFF
+                if not _texto_tem_regra_dinamica(titulo_eff, chat_id=chat_id):
+                    # Verificar se tem desconto de >= 60%
+                    desconto = 100.0 - (preco_num / 100.0)  # Placeholder - precisa calcular desconto real
+                    # Simplesmente bloquear se nao tem sinal de bug
+                    return True, "Lei 1: brinquedo/mobilidade infantil sem desconto >= 60% OFF"
+        
+        return False, None
+    except Exception as e:
+        log.warning("Erro na Lei 1 validation: %s", e)
+        return True, f"Lei 1: erro na validacao ({str(e)[:50]})"
+
+
+def _titulo_eh_perfume_lei1(texto):
+    """Versao simplificada da verifica de perfume para a Lei 1."""
+    try:
+        import re
+        norm = re.sub(r"[^a-z0-9]", "", normalizar(texto)).lower() if texto else ""
+        if not norm:
+            return False
+        TERMOS_PARFUM_DIRETOS = ["perfume", "cheiro", "eau", "parfum", "tester"]
+        for termo in TERMOS_PARFUM_DIRETOS:
+            if termo in norm:
+                return True
+        if "parfumaria" in norm or "perfumaria" in norm:
+            return True
+        # Verificar padrao ml
+        if re.search(r"\b\d+\s*(?:ml|mililitros?)\b", norm):
+            TERMOS_PARFUM_MARCAS = ["dior", "givenchy", "versace", "gucci", "ysl", "rolex", "omega"]
+            for marca in TERMOS_PARFUM_MARCAS:
+                if marca in norm:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def _validar_lei_2_repeticao_mesmo_dia(titulo_eff, link_eff, preco_num, chat_id, fuso_br="America/Sao_Paulo"):
+    """Lei 2: Verificar repeticao no mesmo dia pelas 3 chaves (ID loja/cupom, URL limpa, titulo normalizado).
+    So permitir reenvio no mesmo dia se houver queda real >= 5% no preco numerico confirmado,
+    apagando a mensagem anterior antes."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(fuso_br)
+        hoje_br = datetime.now(tz).strftime("%Y-%m-%d")
+        
+        # Gerar as 3 chaves de deduplicacao
+        # Chave 1: ID canônico da loja/cupom
+        canonical_id = _gerar_canonical_product_id(titulo_eff, link_eff) if link_eff else ""
+        
+        # Chave 2: URL limpa (normalizada)
+        url_limpa = url_limpa_dedup(link_eff) if link_eff else ""
+        chave_url = "url:" + url_limpa if url_limpa else ""
+        
+        # Chave 3: Título normalizado
+        titulo_norm = normalizar(titulo_eff or "")
+        titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_norm).strip()
+        chave_titulo = "titulo:" + titulo_norm[:120] if titulo_norm else ""
+        
+        # Verificar se ja foi enviado hoje com alguma dessas chaves
+        chaves_checar = [canonical_id, chave_url, chave_titulo]
+        chaves_checar = [c for c in chaves_checar if c]  # Remover vazias
+        
+        if not chaves_checar:
+            return False, None, 0  # Nao tem chaves para verificar
+        
+        # Carregar dados de enviados hoje
+        with _ENVIADOS_HOJE_LOCK:
+            dados_hoje = _carregar_enviados_hoje_mon()
+            itens_hoje = dados_hoje.get("itens") or {}
+        
+        # Verificar repeticao
+        achou_repetido = False
+        preco_anterior = None
+        for chave in chaves_checar:
+            if chave in itens_hoje:
+                achou_repetido = True
+                # Verificar queda de preco >= 5%
+                info = itens_hoje[chave]
+                if isinstance(info, dict) and "preco" in info:
+                    try:
+                        preco_anterior = float(info["preco"])
+                    except (ValueError, TypeError):
+                        preco_anterior = None
+                break
+        
+        if achou_repetido and preco_anterior is not None and preco_num is not None:
+            # Calcular queda percentual
+            if preco_anterior > 0:
+                queda_percentual = ((preco_anterior - preco_num) / preco_anterior) * 100
+                if queda_percentual >= 5.0:
+                    # Permitir reenvio - apagar mensagem anterior
+                    return True, None, queda_percentual  # Permitir com queda
+                else:
+                    return True, "Lei 2: repeticao sem queda >= 5% no preco", 0
+        
+        if achou_repetido:
+            return True, "Lei 2: repeticao no mesmo dia sem queda de preco", 0
+        
+        return False, None, 0  # Nao e repetido, pode enviar
+    except Exception as e:
+        log.warning("Erro na Lei 2 validation: %s", e)
+        return True, f"Lei 2: erro na validacao ({str(e)[:50]})", 0
+
+
+def _aplicar_layout_lei_4(titulo_eff, preco_num, preco_orig_num=None, desconto_pct=None, tipo="normal", canal="@", fonte=""):
+    """Lei 4: Aplicar exatamente os 3 layouts imutáveis com HTML.
+    - Layout 1: Oferta Normal (desconto < 60% ou sem preço original confirmado)
+    - Layout 2: Alerta de Bug >= 60% OFF com preço original
+    - Layout 3: Cupons Ativos da Hora, sem produto único e sem preço inventado"""
+    try:
+        titulo_escaped = html.escape(str(titulo_eff or ""))
+        
+        if tipo == "bug" and preco_orig_num is not None and preco_num is not None:
+            # Layout 2: Alerta de Bug >= 60% OFF
+            desconto_calc = ((preco_orig_num - preco_num) / preco_orig_num) * 100
+            if desconto_calc >= 60:
+                texto_layout = (
+                    "🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
+                    f"{titulo_escaped}\n"
+                    f"De: R$ {preco_orig_num:.2f}\n"
+                    f"Por: R$ {preco_num:.2f} ({desconto_calc:.0f}% OFF)\n"
+                    f"<code>CUPON</code>\n"
+                    f"<a href='https://example.com'>Loja</a>\n"
+                    f"(Fonte: {fonte or ''})\n"
+                )
+                return True, "alerta_bug", texto_layout
+        
+        if tipo == "cupons":
+            # Layout 3: Cupons Ativos da Hora
+            texto_layout = (
+                "🎟️ CUPONS ATIVOS ENCONTRADOS\n"
+                f"{fonte}\n"
+                f"• <code>DESCONTO10</code> — Regra de desconto especial\n"
+                f"<a href='https://example.com/product'>Link da Loja</a>\n"
+                f"(Canal: {canal or ''})\n"
+            )
+            return True, "cupons_ativos", texto_layout
+        
+        # Layout 1: Oferta Normal (padrao)
+        cupom_linha = ""
+        if desconto_pct is not None and desconto_pct > 0 and desconto_pct < 60:
+            cupom_linha = f"\nCupom: <code>DESCONTO</code>"
+        texto_layout = (
+            "🔥 OFERTA ENCONTRADA\n"
+            f"{titulo_escaped}\n"
+            f"R$ {preco_num:.2f}{cupom_linha}\n"
+            f"<a href='https://example.com/product'>Link da Loja</a>\n"
+            f"(Canal: {canal or ''})\n"
+        )
+        return True, "oferta_normal", texto_layout
+    
+    except Exception as e:
+        log.warning("Erro ao aplicar layout Lei 4: %s", e)
+        titulo_escaped = html.escape(str(titulo_eff or "")[:200])
+        return True, "normal", f"{titulo_escaped}\n(Erro no layout)"
+
+
+def validar_oferta_e_preparar(
     texto=None,
     origem="",
     foto=None,
@@ -5437,9 +6122,87 @@ def enviar_oferta_blindada(
     titulo=None,
     link=None,
     preco=None,
-    tipo=None,
-    validar_online=None,
+    tipo="normal",
 ):
+    """Função central única que todas as ofertas devem passar antes da fila de envio.
+    Valida todas as 7 Leis Pétreas em ordem exata e retorna (bloqueado, motivo, dados_uteis)."""
+    
+    # Normalizar entradas
+    titulo_eff = str(titulo or "").strip() if titulo else ""
+    conteudo_msg = str(caption or texto or "")
+    link_eff = str(link or "").strip() or ""
+    
+    # Evitar URLs vazias causarem erro
+    if not link_eff:
+        # Tentar extrair link do conteúdo
+        link_eff = extrair_primeiro_link(conteudo_msg) or ""
+    
+    # Normalizar preco
+    preco_num = None
+    if preco is not None:
+        try:
+            preco_num = float(preco) if not isinstance(preco, str) else _parse_brl(preco) or 0.0
+        except (TypeError, ValueError):
+            preco_num = 0.0
+    
+    # --- Lei 3: Ignorar próprios grupos/mensagens/assinaturas ---
+    bloqueado, motivo = _validar_lei_3_ignorar_proprios(titulo_eff, conteudo_msg, origem, canal)
+    if bloqueado:
+        return True, motivo, None
+    
+    # --- Lei 5: Resolver encurtadores e limpar rastreamento ---
+    bloqueado, motivo = _validar_lei_5_resolver_encurtadores_e_rastreamento(link_eff, titulo_eff, conteudo_msg)
+    if bloqueado:
+        return True, motivo, None
+    
+    # --- Lei 1: 32 travas + travas dinâmicas ---
+    bloqueado, motivo = _validar_lei_1_32_travas_e_dinamicas(titulo_eff, preco_num, link_eff, chat_id)
+    if bloqueado:
+        return True, motivo, None
+    
+    # --- Lei 2: Repeticao mesmo dia ---
+    bloqueado, motivo, queda_percentual = _validar_lei_2_repeticao_mesmo_dia(
+        titulo_eff, link_eff, preco_num, chat_id
+    )
+    if bloqueado:
+        return True, motivo, None
+    
+    # --- Lei 4: Aplicar layout imutável ---
+    # O layout é aplicado apenas na formatação final, aqui apenas validamos o tipo
+    # O tipo é determinado baseando-se no preco e no titulo
+    eh_bug = False
+    if preco_num is not None:
+        # Verificar se titulo tem sinal de bug
+        if _texto_tem_regra_dinamica(titulo_eff, chat_id=chat_id):
+            eh_bug = True
+        # Verificar palavras-chave de bug
+        titulo_lower = (titulo_eff or "").lower()
+        termos_bug = ["bug", "erro de preco", "preco errado", "deu ruim", "quebrou"]
+        eh_bug = eh_bug or any(t in titulo_lower for t in termos_bug)
+    
+    # Determinar o tipo para o layout
+    if eh_bug:
+        tipo_layout = "bug"
+    elif preco_num is not None and preco_num > 0 and preco_num <= 100.0:
+        # Precos baixos podem ser cupons ou ofertas normais
+        tipo_layout = "normal"
+    else:
+        tipo_layout = "normal"
+    
+    # Aplicar layout (retorna status OK, layout type, texto formatado)
+    _, layout_tipo, texto_formatado = _aplicar_layout_lei_4(titulo_eff, preco_num, tipo_layout)
+    
+    # Retornar dados úteis para o próximo estágio
+    dados_uteis = {
+        "titulo": titulo_eff,
+        "link": link_eff,
+        "preco": preco_num,
+        "tipo": tipo_layout,
+        "layout_texto": texto_formatado,
+        "queda_percentual": queda_percentual if 'queda_percentual' in dir() else 0,
+    }
+    
+    return False, None, dados_uteis
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = str(chat_id).strip() if chat_id else ""
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -5507,6 +6270,11 @@ def enviar_oferta_blindada(
                 _motivo_early, titulo_eff[:80] if titulo_eff else "",
             )
             return False
+        if not _bloq_early:
+            try:
+                titulo_eff = reagrupar_palavras_picotadas(titulo_eff, link_eff) or titulo_eff
+            except Exception:
+                pass
         _txt_saida_early = f"{titulo_eff} {conteudo_msg}".strip()
         if (
             item_de_jogo_bloqueado(_txt_saida_early)

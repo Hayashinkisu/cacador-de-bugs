@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.8"
+BOT_VERSION = "v9.9"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -269,6 +269,92 @@ _SINONIMOS_JOGOS_CONSOLE = (
     "resident evil", "final fantasy", "gran turismo", "zelda", "mario",
     "pokémon", "pokemon",
 )
+
+TRAVAS_BACKUP_PATH_MON = BASE_DIR / "REATOR" / "filtros_ativos_backup.json"
+_TRAVAS_BACKUP_CACHE_MON = {"mtime": None, "dados": None}
+
+
+def _carregar_backup_travas_mon():
+    try:
+        if not TRAVAS_BACKUP_PATH_MON.exists():
+            return {}
+        mtime = TRAVAS_BACKUP_PATH_MON.stat().st_mtime
+        if _TRAVAS_BACKUP_CACHE_MON.get("mtime") == mtime and _TRAVAS_BACKUP_CACHE_MON.get("dados") is not None:
+            return _TRAVAS_BACKUP_CACHE_MON["dados"]
+        bruto = json.loads(TRAVAS_BACKUP_PATH_MON.read_text(encoding="utf-8") or "{}")
+        if not isinstance(bruto, dict):
+            bruto = {}
+        _TRAVAS_BACKUP_CACHE_MON["mtime"] = mtime
+        _TRAVAS_BACKUP_CACHE_MON["dados"] = bruto
+        return bruto
+    except Exception as e:
+        log.warning("Falha ao ler backup de travas monitor %s: %s", TRAVAS_BACKUP_PATH_MON, e)
+        return {}
+
+
+def _limpar_sufixo_regra_trava_mon(termo):
+    t = str(termo or "").strip()
+    t = re.sub(r"\s*\(\s*s[oó]\s*bug\s*\)\s*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*\(\s*bloqueado[^)]*\)\s*$", "", t, flags=re.IGNORECASE)
+    return t.strip()
+
+
+def _listas_travas_unificadas_mon():
+    total, ate, acima, so_bug = [], [], [], []
+    vistos = set()
+    dados = _carregar_backup_travas_mon()
+
+    def _norm(t):
+        return _normalizar_para_termos(_limpar_sufixo_regra_trava_mon(t))
+
+    def _add_total(t):
+        t = _norm(t)
+        if t and ("total", t) not in vistos:
+            vistos.add(("total", t))
+            total.append(t)
+
+    def _add_limite(lista, termo, tag):
+        tn = termo
+        key = (tag, tn) if tn else None
+        if not tn or key in vistos:
+            return
+        vistos.add(key)
+        lista.append(termo)
+
+    def _add_bug(t):
+        t = _norm(t)
+        if t and ("bug", t) not in vistos:
+            vistos.add(("bug", t))
+            so_bug.append(t)
+
+    # 1) backup
+    if isinstance(dados, dict):
+        for t in dados.get("bloqueados_total") or []:
+            _add_total(t if isinstance(t, str) else (t.get("termo") if isinstance(t, dict) else ""))
+        for chave, destino in (("bloqueados_ate", ate), ("bloqueados_acima", acima)):
+            for entrada in dados.get(chave) or []:
+                if isinstance(entrada, dict):
+                    _add_limite(destino, entrada.get("termo") or "", chave)
+                else:
+                    _add_limite(destino, entrada, chave)
+        for t in dados.get("travas_so_bug") or []:
+            if isinstance(t, dict):
+                _add_bug(t.get("termo") or "")
+            else:
+                _add_bug(t)
+
+    # 2) travas padrao sistema
+    for padrao in TRAVAS_SISTEMA_PADRAO:
+        termo = padrao.get("termo")
+        if padrao.get("modo") == "ate":
+            _add_limite(ate, termo, "ate")
+        else:
+            _add_bug(termo)
+
+    # 3) travas padrao sistema monitor.py ja em TRAVAS_SISTEMA_PADRAO acima; backup pode ter extras
+
+    return {"total": total, "ate": ate, "acima": acima, "so_bug": so_bug}
+
 
 PALAVRAS_VAZIAS = {
     "a",
@@ -3444,6 +3530,93 @@ def _juntar_palavras_picotadas_mon(texto):
     return " ".join(saida)
 
 
+def _extrair_titulo_oficial_loja_mon(link, timeout=3.0):
+    link = str(link or "").strip()
+    if not link.startswith(("http://", "https://")):
+        return ""
+    try:
+        r = PAGE_SESSION.get(link, timeout=timeout, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+        if int(getattr(r, "status_code", 0) or 0) != 200:
+            return ""
+        html_t = getattr(r, "text", "") or ""
+    except Exception:
+        return ""
+    candidatos = []
+    for padrao in (
+        r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\']',
+    ):
+        m = re.search(padrao, html_t, re.IGNORECASE | re.DOTALL)
+        if m:
+            candidatos.append(html.unescape(m.group(1)).strip())
+    m_prod = re.search(r'id=["\']productTitle["\'][^>]*>([^<]+)<', html_t, re.IGNORECASE)
+    if m_prod:
+        candidatos.append(html.unescape(m_prod.group(1)).strip())
+    m_tt = re.search(r"<title[^>]*>([^<]+)</title>", html_t, re.IGNORECASE | re.DOTALL)
+    if m_tt:
+        candidatos.append(html.unescape(m_tt.group(1)).strip())
+    for cand in candidatos:
+        cand = re.sub(r"\s+", " ", cand).strip()
+        if len(cand) >= 6:
+            return cand
+    return ""
+
+
+def reagrupar_palavras_picotadas(titulo, link=None):
+    """v9.9: tenta o titulo oficial limpo da loja (og:title / #productTitle / <title>) e, se nao houver,
+    reagrupa automaticamente os pares/sequencias de fragmentos picotados como 'Mon itor' -> 'Monitor',
+    'Sam sung' -> 'Samsung', 'ViewF inity' -> 'ViewFinity', 'And roid' -> 'Android', 'Note book' -> 'Notebook',
+    'Pla ca' -> 'Placa', 'Fech adura' -> 'Fechadura', 'Per fume' -> 'Perfume', etc."""
+    t = str(titulo or "").strip()
+    if not t:
+        return t
+
+    def _possui_fragmentacao(texto):
+        partes = texto.split()
+        if len(partes) < 2:
+            return False
+        stop = {
+            "de", "da", "do", "dos", "das", "e", "ou", "com", "sem", "para", "pra",
+            "por", "no", "na", "nos", "nas", "em", "a", "o", "as", "os", "um", "uma",
+            "ate", "mais", "que", "sua", "seu", "som", "led", "rgb", "usb", "pro",
+            "max", "plus", "mini", "kit", "cor", "preto", "branco", "azul", "verde",
+            "vermelho", "rosa", "novo", "nova", "original", "gamer", "casa", "porta",
+            "mesa", "auto", "moto", "cafe", "agua", "leite", "pao", "ar", "tv",
+        }
+        prefixos = {
+            "and", "per", "fech", "cel", "not", "comp", "smart", "blue", "key", "mouse",
+            "tecl", "fone", "relog", "cade", "carr", "vent", "liquid", "micro", "cafe",
+            "mon", "sam", "view", "head", "gab",
+        }
+        for i in range(len(partes) - 1):
+            a, b = partes[i], partes[i + 1]
+            a_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", a)
+            b_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", b)
+            if (
+                a == a_limpo and b == b_limpo
+                and 2 <= len(a) <= 5 and 2 <= len(b) <= 6
+                and b.lower() not in stop
+                and ((a[0].isupper() and b.islower()) or a.lower() in prefixos)
+            ):
+                return True
+        return False
+
+    if link and _possui_fragmentacao(t):
+        try:
+            oficial = _extrair_titulo_oficial_loja_mon(link, timeout=3.0)
+            if oficial:
+                oficial = re.sub(r"\s+", " ", oficial).strip()
+                if len(oficial) >= 6:
+                    return oficial
+        except Exception:
+            pass
+
+    juntado = _juntar_palavras_picotadas_mon(t)
+    if juntado != t:
+        return juntado
+    return t
+
+
 def _limpar_titulo_monitor(titulo):
     t = str(titulo or "").strip()
     if not t:
@@ -3775,20 +3948,7 @@ def enviar_oferta_blindada(
         texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
 
     try:
-        partes_t = titulo_val.split()
-        curtos = sum(1 for p in partes_t[:10] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
-        if curtos >= 3 and link_direto:
-            r_t = PAGE_SESSION.get(link_direto, timeout=2.5, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
-            if getattr(r_t, "status_code", 0) == 200:
-                html_t = r_t.text or ""
-                m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_t, re.IGNORECASE)
-                if not m_og:
-                    m_og = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html_t, re.IGNORECASE)
-                m_tt = re.search(r'<title[^>]*>([^<]+)</title>', html_t, re.IGNORECASE)
-                cand_t = html.unescape((m_og.group(1) if m_og else (m_tt.group(1) if m_tt else ""))).strip()
-                cand_t = _limpar_titulo_monitor(cand_t)
-                if len(cand_t) >= 10:
-                    titulo_val = cand_t
+        titulo_val = reagrupar_palavras_picotadas(titulo_val, link_direto or link_bruto)
     except Exception:
         pass
 
@@ -4608,35 +4768,115 @@ async def coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT):
 
 def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
     saida = saida if saida is not None else {"total": [], "ate": [], "acima": [], "bug": []}
-    if objeto is None:
-        try:
-            caminho = BASE_DIR / "filtros_dinamicos.json"
-            if not caminho.exists():
-                for padrao in TRAVAS_SISTEMA_PADRAO:
-                    termo = padrao.get("termo")
-                    if padrao.get("modo") == "ate":
-                        saida["ate"].append({"termo": termo, "valor": padrao.get("valor"), "ativo": True})
-                    else:
-                        saida["bug"].append(termo)
-                return saida
-            objeto = json.loads(caminho.read_text(encoding="utf-8"))
-        except Exception:
-            return saida
-    if isinstance(objeto, dict):
-        for chave, valor in objeto.items():
-            if chave == "bloqueados_total" and isinstance(valor, list):
-                saida["total"].extend(valor)
-            elif chave == "bloqueados_ate" and isinstance(valor, list):
-                saida["ate"].extend(valor)
-            elif chave == "bloqueados_acima" and isinstance(valor, list):
-                saida["acima"].extend(valor)
-            elif chave == "travas_so_bug" and isinstance(valor, list):
-                saida["bug"].extend(valor)
+
+    def _norm(t):
+        return _limpar_sufixo_regra_trava_mon(str(t or "")).strip()
+
+    def _adicionar_unico(lista, termo, tag):
+        tn = _norm(termo)
+        if not tn:
+            return
+        key = (tag, tn) if tn else None
+        if key in vistos:
+            return
+        vistos.add(key)
+        if tag == "ate":
+            try:
+                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
+            except (TypeError, ValueError):
+                valor = None
+            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
+        elif tag == "acima":
+            try:
+                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
+            except (TypeError, ValueError):
+                valor = None
+            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
+        else:
+            lista.append(termo)
+
+    # 1) Carregar base unificada (backup + padrao sistema) independentemente de objeto
+    try:
+        base = _listas_travas_unificadas_mon()
+        for t in base.get("total") or []:
+            if t not in saida["total"]:
+                saida["total"].append(t)
+        for entrada in (base.get("ate") or []) + (base.get("acima") or []):
+            if isinstance(entrada, dict):
+                termo = entrada.get("termo") or entrada.get("item") or ""
+                valor = entrada.get("valor")
+                ativo = entrada.get("ativo", True)
             else:
+                termo = entrada
+                valor = None
+                ativo = True
+            if termo and termo not in saida["ate"] and termo not in saida["acima"]:
+                if tag == "ate":
+                    saida["ate"].append({"termo": termo, "valor": valor, "ativo": ativo})
+                else:
+                    saida["acima"].append({"termo": termo, "valor": valor, "ativo": ativo})
+        for t in base.get("so_bug") or []:
+            if t not in saida["bug"]:
+                saida["bug"].append(t)
+    except Exception:
+        pass
+
+    # 2) Processar objeto adicional se fornecido (compatibilidade)
+    vistos = set()
+    if objeto is not None:
+        if isinstance(objeto, dict):
+            for chave, valor in objeto.items():
+                if chave == "bloqueados_total" and isinstance(valor, list):
+                    for item in valor:
+                        t = _norm(item)
+                        if t and t not in [_norm(x) for x in saida["total"]]:
+                            saida["total"].append(item)
+                elif chave == "bloqueados_ate" and isinstance(valor, list):
+                    for item in valor:
+                        if isinstance(item, dict):
+                            t = _norm(item.get("termo") or item.get("item") or "")
+                            v = item.get("valor")
+                            a = item.get("ativo", True)
+                        else:
+                            t = _norm(item)
+                            v = None
+                            a = True
+                        if t and t not in [_norm(x) for x in saida["ate"]]:
+                            saida["ate"].append({"termo": t, "valor": v, "ativo": a})
+                elif chave == "bloqueados_acima" and isinstance(valor, list):
+                    for item in valor:
+                        if isinstance(item, dict):
+                            t = _norm(item.get("termo") or item.get("item") or "")
+                            v = item.get("valor")
+                            a = item.get("ativo", True)
+                        else:
+                            t = _norm(item)
+                            v = None
+                            a = True
+                        if t and t not in [_norm(x) for x in saida["acima"]]:
+                            saida["acima"].append({"termo": t, "valor": v, "ativo": a})
+                elif chave == "travas_so_bug" and isinstance(valor, list):
+                    for item in valor:
+                        t = _norm(item)
+                        if t and t not in [_norm(x) for x in saida["bug"]]:
+                            saida["bug"].append(item)
+                else:
+                    _kabum_listas_filtros_dinamicos(valor, saida)
+        elif isinstance(objeto, list):
+            for valor in objeto:
                 _kabum_listas_filtros_dinamicos(valor, saida)
-    elif isinstance(objeto, list):
-        for valor in objeto:
-            _kabum_listas_filtros_dinamicos(valor, saida)
+
+    # 3) Adicionar travas padrao sistema se ainda nao adicionadas
+    for padrao in TRAVAS_SISTEMA_PADRAO:
+        termo = padrao.get("termo")
+        tn = _norm(termo)
+        if padrao.get("modo") == "ate":
+            if not any(_norm(x.get("termo")) == tn for x in saida["ate"]):
+                saida["ate"].append({"termo": termo, "valor": padrao.get("valor"), "ativo": True})
+        else:
+            if not any(_norm(x) == tn for x in saida["bug"]):
+                saida["bug"].append(termo)
+
     return saida
 
 
@@ -4693,8 +4933,10 @@ _SINONIMOS_TRAVAS_MONITOR = {
 
 
 def _kabum_termo_combina(termo, texto_norm):
+    termo = _limpar_sufixo_regra_trava_mon(termo)
     texto_compacto = re.sub(r"[^a-z0-9]", "", normalizar(texto_norm))
     for parte in [p.strip() for p in str(termo or "").split(",") if p.strip()]:
+        parte = _limpar_sufixo_regra_trava_mon(parte)
         tn = re.sub(r"[^a-z0-9]+", " ", normalizar(parte)).strip()
         if not tn:
             continue

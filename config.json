@@ -1,5 +1,5 @@
 {
-  "bot_version": "v9.8",
+  "bot_version": "v9.9",
   "preco_maximo": 4000,
   "preco_minimo": 1,
   "desconto_minimo_percentual": 0,
@@ -214,3 +214,4 @@
   "kabum_pagina_max": 6,
   "queda_original_price_ratio_min": 1.15
 }
+
