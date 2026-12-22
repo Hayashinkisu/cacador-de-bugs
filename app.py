@@ -9364,22 +9364,22 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
         ("Amazon", buscar_amazon_ofertas),
         ("Magalu", buscar_magalu_ofertas),
     ]
-        itens = []
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ciclo-ofertas")
+    itens = []
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ciclo-ofertas")
+    try:
+        futuros = {executor.submit(fn, max_items): nome for nome, fn in fontes}
         try:
-            futuros = {executor.submit(fn, max_items): nome for nome, fn in fontes}
-            try:
-                for fut in concurrent.futures.as_completed(futuros, timeout=15):
-                    nome = futuros.get(fut, "fonte")
-                    try:
-                        itens.extend(fut.result() or [])
-                    except Exception as e:
-                        log.warning("Falha fonte %s no ciclo rapido: %s", nome, e)
-            except concurrent.futures.TimeoutError:
-                log.warning("Ciclo rapido: tempo limite aguardando fontes.")
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
-        return itens
+            for fut in concurrent.futures.as_completed(futuros, timeout=15):
+                nome = futuros.get(fut, "fonte")
+                try:
+                    itens.extend(fut.result() or [])
+                except Exception as e:
+                    log.warning("Falha fonte %s no ciclo rapido: %s", nome, e)
+        except concurrent.futures.TimeoutError:
+            log.warning("Ciclo rapido: tempo limite aguardando fontes.")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    return itens
 
 
 def processar_e_enviar_portais(itens, limite_envio=None):
