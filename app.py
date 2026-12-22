@@ -4232,6 +4232,24 @@ def _imagem_bytes_valida(dados, content_type=""):
 
 
 def _extrair_imagem_mercadolivre_api(url, timeout=5):
+    chave = str(url or "").strip()
+    if not chave:
+        return None
+    agora = time.time()
+    with _IMAGEM_ML_CACHE_LOCK:
+        item = _IMAGEM_ML_CACHE.get(chave)
+    if item and agora - item[0] <= _IMAGEM_ML_TTL:
+        return item[1]
+    resultado = _extrair_imagem_mercadolivre_api_impl(chave, timeout)
+    with _IMAGEM_ML_CACHE_LOCK:
+        if len(_IMAGEM_ML_CACHE) > 1500:
+            for k in sorted(_IMAGEM_ML_CACHE, key=lambda x: _IMAGEM_ML_CACHE[x][0])[:300]:
+                _IMAGEM_ML_CACHE.pop(k, None)
+        _IMAGEM_ML_CACHE[chave] = (agora, resultado)
+    return resultado
+
+
+def _extrair_imagem_mercadolivre_api_impl(url, timeout=5):
     m = re.search(r"(MLB-?\d+)", str(url or ""), flags=re.IGNORECASE)
     if not m:
         return None
@@ -4266,6 +4284,25 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5):
 
 
 def _extrair_imagem_og_pagina(url, timeout=6):
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return None
+    chave = u
+    agora = time.time()
+    with _IMAGEM_OG_CACHE_LOCK:
+        item = _IMAGEM_OG_CACHE.get(chave)
+    if item and agora - item[0] <= _IMAGEM_OG_TTL:
+        return item[1]
+    resultado = _extrair_imagem_og_pagina_impl(u, timeout)
+    with _IMAGEM_OG_CACHE_LOCK:
+        if len(_IMAGEM_OG_CACHE) > 1500:
+            for k in sorted(_IMAGEM_OG_CACHE, key=lambda x: _IMAGEM_OG_CACHE[x][0])[:300]:
+                _IMAGEM_OG_CACHE.pop(k, None)
+        _IMAGEM_OG_CACHE[chave] = (agora, resultado)
+    return resultado
+
+
+def _extrair_imagem_og_pagina_impl(url, timeout=6):
     if not url or not str(url).startswith(("http://", "https://")):
         return None
     try:
@@ -4427,14 +4464,33 @@ def _extrair_preco_pagina(url, timeout=4):
 
 
 def _baixar_foto_fresca(url_foto):
-    """Baixa a imagem a cada envio, sem cache, para o Telegram nao reutilizar midia antiga."""
+    """Baixa a imagem a cada envio, sem cache de bytes, para o Telegram nao reutilizar midia antiga."""
+    u = str(url_foto or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return None
+    agora = time.time()
+    with _FOTO_FALHA_CACHE_LOCK:
+        ts_falha = _FOTO_FALHA_CACHE.get(u)
+    if ts_falha and agora - ts_falha <= _FOTO_FALHA_TTL:
+        return None
+    dados = _baixar_foto_fresca_impl(u)
+    if not dados:
+        with _FOTO_FALHA_CACHE_LOCK:
+            if len(_FOTO_FALHA_CACHE) > 1000:
+                for k in sorted(_FOTO_FALHA_CACHE, key=lambda x: _FOTO_FALHA_CACHE[x])[:200]:
+                    _FOTO_FALHA_CACHE.pop(k, None)
+            _FOTO_FALHA_CACHE[u] = agora
+    return dados
+
+
+def _baixar_foto_fresca_impl(url_foto):
     try:
         u = str(url_foto or "").strip()
         if not u.startswith(("http://", "https://")):
             return None
         r = requests.get(
             u,
-            timeout=15,
+            timeout=5.0,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
@@ -4498,6 +4554,28 @@ def _msg_data_valida_para_envio(msg_date):
 
 
 def _validar_url_online_disponivel(url, timeout=6.0):
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False, "url_invalida"
+    host = (urlparse(u).netloc or "").lower()
+    if "t.me" in host or "telegram" in host or "telesco.pe" in host:
+        return True, "url_telegram"
+    chave = u.lower()
+    agora = time.time()
+    with _VALIDACAO_ONLINE_CACHE_LOCK:
+        item = _VALIDACAO_ONLINE_CACHE.get(chave)
+    if item and agora - item[0] <= _VALIDACAO_ONLINE_TTL:
+        return item[1]
+    resultado = _validar_url_online_disponivel_impl(u, timeout)
+    with _VALIDACAO_ONLINE_CACHE_LOCK:
+        if len(_VALIDACAO_ONLINE_CACHE) > 1500:
+            for k in sorted(_VALIDACAO_ONLINE_CACHE, key=lambda x: _VALIDACAO_ONLINE_CACHE[x][0])[:300]:
+                _VALIDACAO_ONLINE_CACHE.pop(k, None)
+        _VALIDACAO_ONLINE_CACHE[chave] = (agora, resultado)
+    return resultado
+
+
+def _validar_url_online_disponivel_impl(url, timeout=6.0):
     """GET na URL da loja (follow_redirects=True, timeout=6s).
     Descarta se retornar erro HTTP ou indicar indisponibilidade/esgotamento."""
     u = str(url or "").strip()
@@ -6702,10 +6780,22 @@ _ML_VALIDACAO_CACHE = {}
 _ML_VALIDACAO_CACHE_LOCK = threading.Lock()
 _ML_VALIDACAO_TTL_SEGUNDOS = 3600
 _RESOLUCAO_LINK_TTL = 600.0
-_RESOLUCAO_LINK_ERRO_TTL = 60.0
+_RESOLUCAO_LINK_ERRO_TTL = 600.0
 _TITULO_LINK_CACHE = {}
 _TITULO_LINK_CACHE_LOCK = threading.Lock()
 _TITULO_LINK_TTL = 600.0
+_VALIDACAO_ONLINE_CACHE = {}
+_VALIDACAO_ONLINE_CACHE_LOCK = threading.Lock()
+_VALIDACAO_ONLINE_TTL = 600.0
+_IMAGEM_OG_CACHE = {}
+_IMAGEM_OG_CACHE_LOCK = threading.Lock()
+_IMAGEM_OG_TTL = 600.0
+_IMAGEM_ML_CACHE = {}
+_IMAGEM_ML_CACHE_LOCK = threading.Lock()
+_IMAGEM_ML_TTL = 600.0
+_FOTO_FALHA_CACHE = {}
+_FOTO_FALHA_CACHE_LOCK = threading.Lock()
+_FOTO_FALHA_TTL = 300.0
 
 
 def _host_em_lista(host, dominios):
