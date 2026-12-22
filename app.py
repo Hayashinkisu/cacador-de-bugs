@@ -6784,6 +6784,9 @@ _RESOLUCAO_LINK_ERRO_TTL = 600.0
 _TITULO_LINK_CACHE = {}
 _TITULO_LINK_CACHE_LOCK = threading.Lock()
 _TITULO_LINK_TTL = 600.0
+_RESOLUCAO_PORTAL_CACHE = {}
+_RESOLUCAO_PORTAL_CACHE_LOCK = threading.Lock()
+_RESOLUCAO_PORTAL_TTL = 600.0
 _VALIDACAO_ONLINE_CACHE = {}
 _VALIDACAO_ONLINE_CACHE_LOCK = threading.Lock()
 _VALIDACAO_ONLINE_TTL = 600.0
@@ -8025,6 +8028,26 @@ def _preferir_ipv4_http():
 
 
 def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=5):
+    chave = str(url_oferta or "").strip()
+    if not chave:
+        return "", ""
+    agora = time.time()
+    with _RESOLUCAO_PORTAL_CACHE_LOCK:
+        item = _RESOLUCAO_PORTAL_CACHE.get(chave)
+    if item and agora - item[0] <= _RESOLUCAO_PORTAL_TTL:
+        return item[1]
+    resultado = _resolver_oferta_portal_impl(
+        chave, origem=origem, session=session, timeout=timeout
+    )
+    with _RESOLUCAO_PORTAL_CACHE_LOCK:
+        if len(_RESOLUCAO_PORTAL_CACHE) > 1500:
+            for k in sorted(_RESOLUCAO_PORTAL_CACHE, key=lambda x: _RESOLUCAO_PORTAL_CACHE[x][0])[:300]:
+                _RESOLUCAO_PORTAL_CACHE.pop(k, None)
+        _RESOLUCAO_PORTAL_CACHE[chave] = (agora, resultado)
+    return resultado
+
+
+def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=5):
     """Abre a oferta no Pelando/Promobit e retorna (link_direto_loja, cupom).
 
     Regra estrita: NUNCA retorna o link do Pelando/Promobit nem link /social/.
