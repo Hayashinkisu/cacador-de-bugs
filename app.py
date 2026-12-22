@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.6"
+BOT_VERSION = "v9.7"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -4525,7 +4525,7 @@ def _extrair_preco_pagina(url, timeout=4):
     return None
 
 
-def _baixar_foto_fresca(url_foto):
+def _baixar_foto_fresca(url_foto, timeout=None):
     """Baixa a imagem a cada envio, sem cache de bytes, para o Telegram nao reutilizar midia antiga."""
     u = str(url_foto or "").strip()
     if not u.startswith(("http://", "https://")):
@@ -4535,7 +4535,7 @@ def _baixar_foto_fresca(url_foto):
         ts_falha = _FOTO_FALHA_CACHE.get(u)
     if ts_falha and agora - ts_falha <= _FOTO_FALHA_TTL:
         return None
-    dados = _baixar_foto_fresca_impl(u)
+    dados = _baixar_foto_fresca_impl(u, timeout=timeout)
     if not dados:
         with _FOTO_FALHA_CACHE_LOCK:
             if len(_FOTO_FALHA_CACHE) > 1000:
@@ -4545,14 +4545,20 @@ def _baixar_foto_fresca(url_foto):
     return dados
 
 
-def _baixar_foto_fresca_impl(url_foto):
+def _baixar_foto_fresca_impl(url_foto, timeout=None):
     try:
         u = str(url_foto or "").strip()
         if not u.startswith(("http://", "https://")):
             return None
+        try:
+            _timeout_req = float(timeout) if timeout is not None else 5.0
+        except (TypeError, ValueError):
+            _timeout_req = 5.0
+        if _timeout_req <= 0:
+            _timeout_req = 0.3
         r = requests.get(
             u,
-            timeout=5.0,
+            timeout=min(_timeout_req, 5.0),
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
@@ -4570,6 +4576,41 @@ def _baixar_foto_fresca_impl(url_foto):
     except Exception as e:
         log.debug("Falha ao baixar foto fresca %s: %s", url_foto, e)
     return None
+
+
+def _capturar_foto_externa_com_limite(link, limite=1.5):
+    """v9.7: og:image + API + download com limite rigido de 1.5s; ao estourar retorna None e envia texto."""
+    if not link or not _eh_link_produto_direto(link):
+        return None
+
+    def _trabalho():
+        img = None
+        try:
+            img = _extrair_imagem_og_pagina(link, timeout=limite)
+        except Exception as e_og:
+            log.debug("Falha og:image (%s): %s", link[:80], e_og)
+            img = None
+        if not img:
+            try:
+                img = _extrair_imagem_mercadolivre_api(link, timeout=limite)
+            except Exception:
+                img = None
+        if not img:
+            return None
+        return _baixar_foto_fresca(img, timeout=limite)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="foto-externa")
+    futuro = executor.submit(_trabalho)
+    try:
+        return futuro.result(timeout=limite)
+    except concurrent.futures.TimeoutError:
+        log.info("Foto externa abortada em %.1fs (%s); enviando por sendMessage.", limite, str(link)[:100])
+        return None
+    except Exception as e_foto:
+        log.debug("Falha na captura de foto externa (%s): %s", str(link)[:80], e_foto)
+        return None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _dia_br_de_ts(ts=None):
@@ -5533,20 +5574,12 @@ def enviar_oferta_blindada(
             foto_bytes = _baixar_foto_fresca(foto)
 
     if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
-        try:
-            og_img = _extrair_imagem_og_pagina(link_eff, timeout=4)
-        except Exception as e_og:
-            log.debug("Falha og:image (%s): %s", origem, e_og)
-            og_img = None
-        if not og_img:
-            try:
-                og_img = _extrair_imagem_mercadolivre_api(link_eff, timeout=4)
-            except Exception:
-                og_img = None
-        if og_img:
-            foto_bytes = _baixar_foto_fresca(og_img)
-            if foto_bytes:
-                log.info("Foto recuperada via og:image/API (%s): %s", origem, og_img[:120])
+        _t0_foto = time.monotonic()
+        foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=1.5)
+        if foto_bytes:
+            log.info("Foto externa recuperada em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
+        else:
+            log.info("Foto externa abortada/ausente em %.2fs (%s); oferta segue por sendMessage.", time.monotonic() - _t0_foto, origem)
     # v9.6: sem foto valida nao descarta mais; segue para envio via sendMessage.
     if not foto_bytes:
         log.info("Sem foto valida (%s); oferta seguira por sendMessage.", origem)
@@ -6478,11 +6511,12 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
     return out
 
 
-async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25):
+async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25, janela_segundos=None, vistas=None):
     enviados = 0
     lidas = 0
     canais_lidos = 0
     destino_ids = ids_chats_destino_telegram()
+    agora_ref = time.time()
     for ent in entidades or []:
         if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
             continue
@@ -6498,6 +6532,16 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
                 texto = _texto_mensagem_telethon(msg)
                 if not texto:
                     continue
+                chave_msg = (getattr(ent, "id", None), getattr(msg, "id", None))
+                if vistas is not None:
+                    if chave_msg in vistas:
+                        continue
+                if janela_segundos is not None:
+                    ts_scan = _normalizar_timestamp_msg(getattr(msg, "date", None))
+                    if ts_scan is not None and (agora_ref - ts_scan) > float(janela_segundos):
+                        continue
+                if vistas is not None:
+                    vistas.add(chave_msg)
                 lidas += 1
                 data_ok_scan, _motivo_scan = _msg_data_valida_para_envio(getattr(msg, "date", None))
                 if not data_ok_scan:
@@ -6508,8 +6552,23 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
             raise
         except Exception as e:
             log.warning("Erro no varredor ativo de canais Telegram: %s", e)
-    log.info("Varredor Telethon 30s: %d canal(is), %d msg lida(s), %d oferta(s) enviada(s).", canais_lidos, lidas, enviados)
+    log.info("Varredor Telethon: %d canal(is), %d msg lida(s), %d oferta(s) enviada(s).", canais_lidos, lidas, enviados)
     return enviados
+
+
+async def _loop_reforco_historico_canais(client, entidades):
+    """v9.7: reforco leve a cada 60s (4 mensagens por canal), sem competir com a escuta ao vivo."""
+    vistas = set()
+    while True:
+        try:
+            await asyncio.sleep(60)
+            await _varrer_canais_recentes_uma_vez(
+                client, entidades, limite_por_canal=4, janela_segundos=60, vistas=vistas
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("Reforco historico canais falhou: %s", e)
 
 
 async def loop_varredor_canais_ativos(client, entidades, limite_por_canal=25):
@@ -6638,8 +6697,8 @@ async def motor_telegram():
             else:
                 log.info("Monitoramento ao vivo ativo em %d canal(is)/grupo(s) descobertos.", len(entidades))
 
-            # v9.6: registra os canais na memoria do Telethon e ja le as ultimas
-            # 8 mensagens de cada canal sem esperar o primeiro ciclo de 30s.
+            # v9.7: registra os canais na memoria do Telethon e le apenas o reforco leve:
+            # ultimas 4 mensagens de cada canal dentro de 60 segundos.
             try:
                 _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             except Exception as e_rt:
@@ -6647,14 +6706,14 @@ async def motor_telegram():
             if entidades:
                 try:
                     _envio_imediato = await _varrer_canais_recentes_uma_vez(
-                        client, entidades, limite_por_canal=8
+                        client, entidades, limite_por_canal=4, janela_segundos=60, vistas=set()
                     )
                     log.info(
-                        "Leitura imediata pos-conexao: ultimas 8 msg de %d canal(is) -> %d oferta(s) enviada(s).",
+                        "Leitura imediata pos-conexao: ultimas 4 msg (janela 60s) de %d canal(is) -> %d oferta(s) enviada(s).",
                         len(entidades), int(_envio_imediato or 0),
                     )
-                except Exception as e_scan8:
-                    log.warning("Falha na leitura imediata das ultimas 8 msg: %s", e_scan8)
+                except Exception as e_scan4:
+                    log.warning("Falha na leitura imediata das ultimas 4 msg: %s", e_scan4)
 
             destino_ids = ids_chats_destino_telegram()
 
@@ -6665,8 +6724,7 @@ async def motor_telegram():
                 except Exception as e:
                     log.debug("Hidratacao inicial dedup falhou (%s): %s", cid_alvo, e)
 
-            @client.on(events.NewMessage(incoming=True))
-            async def handler(event):
+            async def _processar_evento_ao_vivo(event):
                 try:
                     if getattr(event, "out", False):
                         return
@@ -6720,7 +6778,19 @@ async def motor_telegram():
                     else:
                         log.info("[CANAL] %s -> BARRADO", titulo_ev)
                 except Exception as e:
-                    log.error("Erro no handler Telegram: %s", e)
+                    log.error("Erro no processamento de evento Telegram: %s", e)
+
+            _tarefas_eventos_tg = set()
+
+            @client.on(events.NewMessage(incoming=True))
+            async def handler(event):
+                # v9.7: escuta ao vivo dispara imediatamente sem fila, em task propria.
+                try:
+                    _tarefa_evento = asyncio.create_task(_processar_evento_ao_vivo(event))
+                    _tarefas_eventos_tg.add(_tarefa_evento)
+                    _tarefa_evento.add_done_callback(_tarefas_eventos_tg.discard)
+                except Exception as e_task:
+                    log.error("Erro agendando evento Telegram: %s", e_task)
 
             async def _loop_automatico_unificado_30s():
                 while True:
@@ -6734,6 +6804,7 @@ async def motor_telegram():
 
             reiniciadores = {
                 "scanner": lambda: _loop_automatico_unificado_30s(),
+                "reforco": lambda: _loop_reforco_historico_canais(client, entidades),
                 "keepalive": lambda: _loop_keepalive_render(),
                 "kabum": lambda: _loop_coletor_kabum_app(),
                 "mercadolivre": lambda: _loop_mercadolivre_app(),
@@ -6742,6 +6813,10 @@ async def motor_telegram():
             tarefas["scanner"] = asyncio.create_task(
                 _loop_automatico_unificado_30s(),
                 name="ciclo-auto-unificado-30s",
+            )
+            tarefas["reforco"] = asyncio.create_task(
+                _loop_reforco_historico_canais(client, entidades),
+                name="reforco-historico-60s",
             )
             tarefas["keepalive"] = asyncio.create_task(
                 _loop_keepalive_render(),
@@ -6767,7 +6842,7 @@ async def motor_telegram():
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
             log.info(
-                "Motor Telegram MTProto ATIVO + ciclo automatico unificado 30s (todos os canais, janela 20min + Pelando/Promobit/Gatry/Hardmob) + ML + KaBuM + watchdog 30s + keep-alive 240s."
+                "Motor Telegram MTProto ATIVO (escuta ao vivo via create_task) + ciclo automatico 30s (11 sites em paralelo com asyncio.gather 3-4s) + reforco historico 60s/4 msgs + ML + KaBuM + watchdog + keep-alive."
             )
             await client.run_until_disconnected()
         except asyncio.CancelledError:
@@ -9638,31 +9713,132 @@ def _coletar_kabum_varredura_manual(max_items=30):
     return itens
 
 
-def buscar_ofertas_ciclo_rapido(max_items=40):
-    fontes = [
-        ("Pelando", buscar_pelando),
-        ("Promobit", buscar_promobit),
-        ("Shopee", buscar_shopee_ofertas),
-        ("Mercado Livre", buscar_mercado_livre_ofertas),
-        ("Amazon", buscar_amazon_ofertas),
-        ("Magalu", buscar_magalu_ofertas),
-    ]
+def _converter_itens_externos_varredura(brutos, origem, loja, max_items=30):
+    """v9.7: converte itens de coletores externos (RSS/HTML) para o formato da varredura."""
     itens = []
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ciclo-ofertas")
-    try:
-        futuros = {executor.submit(fn, max_items): nome for nome, fn in fontes}
+    vistos = set()
+    for bruto in brutos or []:
+        if not isinstance(bruto, dict):
+            continue
+        titulo = str(bruto.get("title") or bruto.get("titulo") or "").strip()
+        link = str(bruto.get("link") or bruto.get("permalink") or bruto.get("url") or "").strip()
+        if not titulo or not link:
+            continue
+        chave = url_limpa_dedup(link) or link
+        if chave in vistos:
+            continue
+        preco = bruto.get("price")
         try:
-            for fut in concurrent.futures.as_completed(futuros, timeout=15):
-                nome = futuros.get(fut, "fonte")
-                try:
-                    itens.extend(fut.result() or [])
-                except Exception as e:
-                    log.warning("Falha fonte %s no ciclo rapido: %s", nome, e)
-        except concurrent.futures.TimeoutError:
-            log.warning("Ciclo rapido: tempo limite aguardando fontes.")
+            preco = float(preco) if preco is not None else extrair_preco(titulo)
+        except (TypeError, ValueError):
+            preco = extrair_preco(titulo)
+        if preco is None or preco <= 0:
+            continue
+        try:
+            original = float(bruto.get("original_price")) if bruto.get("original_price") is not None else None
+        except (TypeError, ValueError):
+            original = None
+        valores = [v for v in (original, preco) if v is not None]
+        texto = _montar_texto_card(titulo, valores, "", origem)
+        vistos.add(chave)
+        itens.append({
+            "texto": texto,
+            "titulo": titulo,
+            "preco": preco,
+            "link": link,
+            "link_cupom": "",
+            "cupom": "",
+            "foto": bruto.get("image") or bruto.get("foto"),
+            "origem": origem,
+            "canal": f"Fonte: {origem}",
+            "loja": loja,
+            "ts": bruto.get("ts") or time.time(),
+        })
+        if len(itens) >= max_items:
+            break
+    return itens
+
+
+def _coletar_adrenaline_app(max_items=30):
+    try:
+        import monitor as _monitor_adr
+        brutos = _monitor_adr.coletar_ofertas_adrenaline()
+    except Exception as e:
+        log.debug("Adrenaline indisponivel: %s", e)
+        return []
+    return _converter_itens_externos_varredura(brutos, "Adrenaline For Sale", "adrenaline", max_items)
+
+
+def _coletar_pechinchou_app(max_items=30):
+    try:
+        import monitor as _monitor_pec
+        brutos = _monitor_pec.coletar_ofertas_pechinchou()
+    except Exception as e:
+        log.debug("Pechinchou indisponivel: %s", e)
+        return []
+    return _converter_itens_externos_varredura(brutos, "Pechinchou", "pechinchou", max_items)
+
+
+async def _buscar_ofertas_ciclo_rapido_async(fontes, timeouts):
+    """v9.7: todos os sites em paralelo com asyncio.gather(..., return_exceptions=True)."""
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, len(fontes)), thread_name_prefix="ciclo-ofertas"
+    )
+
+    async def _executar(nome, fn, espera):
+        try:
+            retorno = await asyncio.wait_for(loop.run_in_executor(executor, fn), timeout=espera)
+            return nome, retorno or [], None
+        except asyncio.TimeoutError:
+            return nome, [], f"timeout {espera:g}s"
+        except Exception as e:
+            return nome, [], str(e)
+
+    try:
+        resultados = await asyncio.gather(
+            *[_executar(nome, fn, timeouts.get(nome, 4.0)) for nome, fn in fontes],
+            return_exceptions=True,
+        )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
+    itens = []
+    for pos, res in enumerate(resultados):
+        if isinstance(res, BaseException):
+            nome = fontes[pos][0] if pos < len(fontes) else "fonte"
+            log.warning("Ciclo rapido: fonte %s falhou: %s", nome, res)
+            continue
+        nome, brutos, erro = res
+        if erro:
+            log.warning("Ciclo rapido: fonte %s sem retorno (%s)", nome, erro)
+            continue
+        itens.extend(brutos or [])
     return itens
+
+
+def buscar_ofertas_ciclo_rapido(max_items=40):
+    # v9.7: os 11 sites da internet em paralelo (ciclo ~3-4s).
+    fontes = [
+        ("Gatry", lambda: buscar_gatry(max_items=max_items)),
+        ("Pelando", lambda: buscar_pelando(max_items=max_items)),
+        ("Promobit", lambda: buscar_promobit(max_items=max_items)),
+        ("Hardmob", lambda: buscar_hardmob(max_items=max_items)),
+        ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_items)),
+        ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_items)),
+        ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_items)),
+        ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_items)),
+        ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_items)),
+        ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_items)),
+        ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_items)),
+    ]
+    timeouts = {nome: 4.0 for nome, _fn in fontes}
+    timeouts["KaBuM!"] = 5.0
+    timeouts["Mercado Livre"] = 5.0
+    try:
+        return asyncio.run(_buscar_ofertas_ciclo_rapido_async(fontes, timeouts))
+    except Exception as e:
+        log.warning("Ciclo rapido: falha na coleta paralela: %s", e)
+        return []
 
 
 def processar_e_enviar_portais(itens, limite_envio=None):
@@ -9775,7 +9951,7 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
-    log.info("Ciclo continuo %s ATIVO (a cada 8s, paralelo 8 workers, timeout 5s).", BOT_VERSION)
+    log.info("Ciclo continuo %s ATIVO (a cada 8s, 11 sites em paralelo com asyncio.gather, ciclo ~3-4s).", BOT_VERSION)
     while True:
         try:
             novos, total = executar_ciclo_rapido_uma_vez()
@@ -9970,23 +10146,38 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
     if manual:
         fontes = [
             ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=15, janela_segundos=janela_seg)),
-            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
-            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
             ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
             ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
             ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
             ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
+            ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
+            ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
+            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
+            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
+            ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_por_fonte)),
+            ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_por_fonte)),
+            ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_por_fonte)),
         ]
         timeouts = {nome: 12.0 for nome, _fn in fontes}
     else:
+        # v9.7: os 11 sites da internet rodam juntos com asyncio.gather(return_exceptions=True).
+        # Canais Telegram ficam na escuta ao vivo + reforco leve de 60s/4 msgs.
         fontes = [
-            ("Canais Telegram", lambda: buscar_canais_varredura(limite_por_canal=limite_canal, janela_segundos=janela_seg)),
+            ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
             ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
             ("Promobit", lambda: buscar_promobit(max_items=max_por_fonte)),
-            ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
             ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
+            ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
+            ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
+            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
+            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
+            ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_por_fonte)),
+            ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_por_fonte)),
+            ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_por_fonte)),
         ]
-        timeouts = {"Canais Telegram": 75, "Pelando": 18, "Promobit": 18, "Gatry": 18, "Hardmob": 18}
+        timeouts = {nome: 4.0 for nome, _fn in fontes}
+        timeouts["KaBuM!"] = 5.0
+        timeouts["Mercado Livre"] = 5.0
     por_fonte = {
         nome: {
             "coletadas": 0,

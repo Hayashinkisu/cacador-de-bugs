@@ -1,4 +1,5 @@
 ﻿import asyncio
+import concurrent.futures
 import html
 import json
 import os
@@ -20,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.6"
+BOT_VERSION = "v9.7"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1366,7 +1367,7 @@ def extrair_imagem_next_data(texto):
     return None
 
 
-def _extrair_imagem_mercadolivre_api(url, timeout=5.0):
+def _extrair_imagem_mercadolivre_api(url, timeout=1.5):
     m = re.search(r"(MLB-?\d+)", str(url or ""), flags=re.IGNORECASE)
     if not m:
         return None
@@ -1376,12 +1377,22 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5.0):
         "Accept": "application/json,text/plain,*/*",
         "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
     }
+    try:
+        limite = min(float(timeout or 1.5), 1.5)
+    except (TypeError, ValueError):
+        limite = 1.5
+    if limite <= 0:
+        limite = 0.3
+    prazo = time.monotonic() + limite
     for api in (
         f"https://api.mercadolibre.com/items/{mlb}",
         f"https://api.mercadolibre.com/products/{mlb}",
     ):
+        restante = prazo - time.monotonic()
+        if restante <= 0.05:
+            break
         try:
-            r = PAGE_SESSION.get(api, timeout=timeout, headers=headers, allow_redirects=True)
+            r = PAGE_SESSION.get(api, timeout=max(0.2, restante), headers=headers, allow_redirects=True)
             if getattr(r, "status_code", 0) != 200:
                 continue
             data = r.json() if getattr(r, "content", b"") else {}
@@ -1400,14 +1411,20 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5.0):
     return None
 
 
-def extrair_imagem_pagina(link, timeout=3.0):
+def extrair_imagem_pagina(link, timeout=1.5):
     link = str(link or "").strip()
     if not link.startswith(("http://", "https://")):
         return None
-
+    try:
+        limite = min(float(timeout or 1.5), 1.5)
+    except (TypeError, ValueError):
+        limite = 1.5
+    if limite <= 0:
+        limite = 0.3
+    inicio = time.monotonic()
     resposta = None
     try:
-        resposta = PAGE_SESSION.get(link, timeout=min(float(timeout or 3.0), 3.0), allow_redirects=True)
+        resposta = PAGE_SESSION.get(link, timeout=limite, allow_redirects=True)
     except (requests.RequestException, OSError) as erro:
         print(f"[AVISO] Imagem da página {link}: {erro}", file=sys.stderr)
 
@@ -1423,14 +1440,32 @@ def extrair_imagem_pagina(link, timeout=3.0):
     elif resposta is not None:
         print(f"[AVISO] Imagem da página {link}: HTTP {resposta.status_code}", file=sys.stderr)
 
-    return _extrair_imagem_mercadolivre_api(link, timeout=timeout)
+    restante = limite - (time.monotonic() - inicio)
+    if restante <= 0.05:
+        return None
+    return _extrair_imagem_mercadolivre_api(link, timeout=restante)
+
+
+def _capturar_imagem_pagina_com_limite(link, limite=1.5):
+    """v9.7: aborta a captura de og:image ao passar de 1.5s; a oferta segue por sendMessage."""
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="foto-monitor")
+    futuro = executor.submit(extrair_imagem_pagina, link, limite)
+    try:
+        return futuro.result(timeout=limite)
+    except concurrent.futures.TimeoutError:
+        print(f"[AVISO] Imagem externa abortada em {limite:.1f}s: {link}", file=sys.stderr)
+        return None
+    except Exception:
+        return None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def resolver_imagem(item):
     imagem = corrigir_imagem_promobit(normalizar_imagem(item.get("image")))
     if imagem:
         return imagem
-    return extrair_imagem_pagina(item.get("permalink"))
+    return _capturar_imagem_pagina_com_limite(item.get("permalink"), limite=1.5)
 
 
 def extrair_imagem_telegram(bloco):
@@ -3753,16 +3788,9 @@ def enviar_oferta_blindada(
             )
 
     if not imagem:
-        try:
-            imagem = extrair_imagem_pagina(link_direto, timeout=3.0)
-        except Exception as erro_img:
-            print(f"[AVISO] monitor.py: falha og:image: {erro_img}", file=sys.stderr)
-            if link_direto != link_bruto:
-                try:
-                    imagem = extrair_imagem_pagina(link_bruto, timeout=3.0)
-                except Exception as erro_img2:
-                    print(f"[AVISO] monitor.py: falha og:image link original: {erro_img2}", file=sys.stderr)
-            imagem = None
+        imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=1.5)
+        if not imagem:
+            print("[AVISO] monitor.py: foto externa abortada/ausente em 1.5s; oferta seguira por texto.", file=sys.stderr)
 
     # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
     with _ENVIO_LOCK:
@@ -4049,6 +4077,64 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
     return total_alertas
 
 
+def _monitorar_feed_simples(token, chat_id, config, alertados, limite_alertas, itens, fonte, origem_item):
+    """v9.7: pipeline curto para feeds extras (Adrenaline For Sale, Pechinchou)."""
+    total_alertas = 0
+    for bruto in itens or []:
+        if total_alertas >= limite_alertas:
+            break
+        if not isinstance(bruto, dict):
+            continue
+        titulo = str(bruto.get("title") or "").strip()
+        link = str(bruto.get("link") or bruto.get("permalink") or "").strip()
+        preco = preco_flexivel(bruto.get("price"))
+        if not titulo or not link or preco is None or preco <= 0:
+            continue
+        item = {
+            "id": f"{origem_item}:{(chave_link(link) or titulo[:60])}",
+            "title": titulo,
+            "store": fonte,
+            "price": preco,
+            "original_price": preco_flexivel(bruto.get("original_price")),
+            "permalink": link,
+            "image": bruto.get("image"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, _motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), fonte)
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total_alertas += 1
+        print(f"[ALERTA] {item['id']} {item['title']}")
+        time.sleep(PAUSA_TELEGRAM)
+    return total_alertas
+
+
+def monitorar_adrenaline(token, chat_id, config, alertados, limite_alertas):
+    if limite_alertas <= 0:
+        return 0
+    return _monitorar_feed_simples(
+        token, chat_id, config, alertados, limite_alertas,
+        coletar_ofertas_adrenaline(), "Adrenaline For Sale", "adrenaline",
+    )
+
+
+def monitorar_pechinchou(token, chat_id, config, alertados, limite_alertas):
+    if limite_alertas <= 0:
+        return 0
+    return _monitorar_feed_simples(
+        token, chat_id, config, alertados, limite_alertas,
+        coletar_ofertas_pechinchou(), "Pechinchou", "pechinchou",
+    )
+
+
 def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
     if limite_alertas <= 0:
         return 0
@@ -4212,6 +4298,56 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
     return total_alertas
 
 
+async def _executar_fontes_gratis_paralelo(token, chat_id, config, alertados, limite_total, fontes_gratis):
+    """v9.7: executa todas as fontes gratuitas simultaneamente com asyncio.gather(return_exceptions=True)."""
+    tarefas = []
+    total_fontes = len(fontes_gratis or [])
+    restantes = max(0, int(limite_total))
+    for indice, (nome_fonte, funcao) in enumerate(fontes_gratis or []):
+        if restantes <= 0:
+            print(f"[INFO] Limite de alertas atingido; {nome_fonte} nao executado.")
+            continue
+        cota = max(1, restantes // max(1, total_fontes - indice))
+        tarefas.append((nome_fonte, funcao, cota))
+
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, len(tarefas)), thread_name_prefix="fontes-monitor"
+    )
+
+    async def _rodar(nome_fonte, funcao, cota):
+        try:
+            return nome_fonte, await loop.run_in_executor(
+                executor, lambda: funcao(token, chat_id, config, alertados, cota)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as erro_fonte:
+            print(f"[AVISO] Fonte {nome_fonte} isolada falhou: {erro_fonte}", file=sys.stderr)
+            return nome_fonte, 0
+
+    if not tarefas:
+        executor.shutdown(wait=False, cancel_futures=True)
+        return 0
+    try:
+        resultados = await asyncio.gather(
+            *[_rodar(nome, funcao, cota) for nome, funcao, cota in tarefas],
+            return_exceptions=True,
+        )
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    total = 0
+    for res in resultados:
+        if isinstance(res, BaseException):
+            print(f"[AVISO] Fonte paralela falhou: {res}", file=sys.stderr)
+            continue
+        try:
+            total += int(res[1] or 0)
+        except Exception:
+            pass
+    return total
+
+
 def _executar_ciclo_monitor():
     load_dotenv(BASE_DIR / ".env")
 
@@ -4264,28 +4400,20 @@ def _executar_ciclo_monitor():
     fontes_gratis = []
     if "promobit" in config["fontes"]:
         fontes_gratis.append(("Promobit", monitorar_promobit))
+    if "pelando" in config["fontes"]:
+        fontes_gratis.append(("Pelando", monitorar_pelando))
     if "telegram" in config["fontes"]:
         fontes_gratis.append(("Telegram", monitorar_telegram))
+    fontes_gratis.append(("Adrenaline For Sale", monitorar_adrenaline))
+    fontes_gratis.append(("Pechinchou", monitorar_pechinchou))
 
-    for indice, (nome_fonte, funcao) in enumerate(fontes_gratis):
-        restantes = limite_total - total_alertas
-        if restantes <= 0:
-            print(f"[INFO] Limite de alertas atingido; {nome_fonte} não executado.")
-            continue
-
-        fontes_restantes = len(fontes_gratis) - indice
-        cota = max(1, restantes // fontes_restantes)
+    if fontes_gratis:
         executou_fonte = True
-        try:
-            total_alertas += funcao(
-                token,
-                chat_id,
-                config,
-                alertados,
-                cota,
+        total_alertas += asyncio.run(
+            _executar_fontes_gratis_paralelo(
+                token, chat_id, config, alertados, limite_total - total_alertas, fontes_gratis
             )
-        except Exception as erro_fonte:
-            print(f"[AVISO] Fonte {nome_fonte} isolada falhou: {erro_fonte}", file=sys.stderr)
+        )
 
     if not executou_fonte:
         print("[ERRO] Nenhuma fonte de dados foi executada.", file=sys.stderr)
