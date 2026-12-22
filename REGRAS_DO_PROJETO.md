@@ -1,3 +1,13 @@
+# [v10.3] REGRA SO_BUG (>= 60% OFF COMPROVADO) E ENRIQUECIMENTO CURTO
+
+- **SO_BUG ampliado (somente com >= 60% OFF comprovado, preco original e atual numericos validos):** cafe consumivel (capsula, grao, po, soluvel, moido, torrado, coffee alimenticio, cappuccino, espresso/expresso em bebida/sache), pet (coisas de pet, racao seca/umida/sache/pate, medicacao/antipulgas/vermifugo), bebidas e comida (bebidas em geral, alcoolicas: whisky, cachaca, vinho, cerveja, gin, vodka, licor; alimentos/condimentos/adocantes como damasco, ketchup, xylitol) e dispositivos/optica (Alexa, Echo Show, Echo Dot, Fire Stick, Amazfit, Starlink, roteador sem fio / Wi-Fi, camera e lentes de camera/fotografia).
+- **Cafeteira** permanece em SO_BUG e nao e confundida com cafe consumivel.
+- **Cor cafe** nao bloqueia roupa, calcado, bolsa ou movel quando nao ha termo de alimento/bebida.
+- **Sem bypass cego:** palavra "bug" nao libera filtros; a rota expressa e apenas o bug real comprovado (>= 60% com preco original e atual numericos). Camisa de time/torcedor/selecao so passa no bug real; demais roupas seguem o fluxo normal.
+- **Preco ausente / meli.la / /sec/:** nao mata na hora; tenta enriquecimento curto (3.0-3.5s, Semaphore(4); 3.2s no codigo) e so bloqueia por falta de preco onde o teto/bug exigir. ML nao e descartado por 403/timeout.
+- **Logs [FLUXO]** centralizados com Status=ENVIADO ou Status=BARRADO: motivo.
+- **Versao:** `BOT_VERSION = "v10.3"` em `app.py`, `monitor.py`, `subir.ps1`, `REGRAS_DO_PROJETO.md`; `"bot_version": "v10.3"` em `config.json`.
+
 # [v9.7] Regras Invioláveis do Projeto
 
 ## 0. LEIS PÉTREAS IMUTÁVEIS DO PROJETO (NUNCA ALTERAR OU SOBRESCREVER)

@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v10.2"
+BOT_VERSION = "v10.3"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -3943,12 +3943,33 @@ def enviar_oferta_blindada(
         valores_preco = precos_texto(texto_puro)
         preco_val = min(valores_preco) if valores_preco else None
 
+    # Enriquecimento curto (3.0-3.5s, Semaphore(4)): sem preco ou link meli.la / /sec/
+    try:
+        _p_lb = urlparse(link_bruto)
+        _host_lb = (_p_lb.netloc or "").lower()
+        _path_lb = (_p_lb.path or "").lower()
+        _link_ml_curto = _host_lb.endswith("meli.la") or "/sec/" in _path_lb
+    except Exception:
+        _link_ml_curto = False
+    if preco_val is None or _link_ml_curto:
+        _enr = _enriquecer_oferta_mon(link_bruto)
+        if isinstance(_enr, dict) and _enr.get("preco") is not None:
+            try:
+                _p_enr = float(_enr.get("preco"))
+                if _p_enr > 0:
+                    preco_val = _p_enr
+            except (TypeError, ValueError):
+                pass
+
     # v9.6: travas e repeticao do dia ANTES de resolver link, buscar titulo ou imagem
     bloq_trava, motivo_trava = validar_travas_e_bloqueios(
         titulo_val, preco_val, preco_orig_val
     )
     if bloq_trava:
-        print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+        print(
+            f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: trava:{motivo_trava}",
+            file=sys.stderr,
+        )
         return 0
     chaves_mon = _chaves_envio_monitor(titulo_val, link_bruto)
     bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
@@ -3981,13 +4002,25 @@ def enviar_oferta_blindada(
     if preco_val is None:
         valores_preco = precos_texto(texto_puro)
         preco_val = min(valores_preco) if valores_preco else None
+    if preco_val is None:
+        _enr2 = _enriquecer_oferta_mon(link_direto or link_bruto)
+        if isinstance(_enr2, dict) and _enr2.get("preco") is not None:
+            try:
+                _p_enr2 = float(_enr2.get("preco"))
+                if _p_enr2 > 0:
+                    preco_val = _p_enr2
+            except (TypeError, ValueError):
+                pass
 
     # Segunda validacao rapida (sem HTTP extra) com titulo/link final canonico
     bloq_trava, motivo_trava = validar_travas_e_bloqueios(
         titulo_val, preco_val, preco_orig_val
     )
     if bloq_trava:
-        print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
+        print(
+            f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: trava:{motivo_trava}",
+            file=sys.stderr,
+        )
         return 0
     chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
     bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
@@ -4048,7 +4081,7 @@ def enviar_oferta_blindada(
             )
         if chaves_antigas_mon and not pode_reenviar:
             print(
-                f"[BLOQUEADO] monitor.py: bloqueado_repetido_hoje {titulo_val[:80]}",
+                f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: bloqueado_repetido_hoje",
                 file=sys.stderr,
             )
             return 0
@@ -4993,6 +5026,203 @@ def _kabum_termo_combina(termo, texto_norm):
 
 LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
 
+_SO_BUG_MON_CAFE_NAO_CONSUMIVEL = (
+    "cafeteira", "cafeteiras", "coffee maker", "coffee machine",
+    "maquina de cafe", "maquinas de cafe", "maquina de espresso", "maquinas de espresso",
+)
+_SO_BUG_MON_CAFE_FORTES = (
+    "capsula", "capsulas", "grao", "graos", "po", "soluvel", "moido", "moidos",
+    "torrado", "torrados", "cappuccino", "espresso", "expresso", "sache", "saches",
+    "coffee", "bebida", "bebidas", "alimento", "alimentos",
+)
+_SO_BUG_MON_ROUPA_CALCADO_BOLSA_MOVEL = (
+    "camiseta", "camisa", "camisas", "blusa", "vestido", "calca", "calcas",
+    "short", "bermuda", "jaqueta", "moletom", "polo", "moda", "roupa", "roupas",
+    "tenis", "sapato", "sapatos", "sandalia", "sandalias", "bota", "botas",
+    "chinelo", "chinelos", "calcado", "calcados", "bolsa", "bolsas", "mochila",
+    "mochilas", "carteira", "carteiras", "sofa", "sofas", "poltrona", "poltronas",
+    "cadeira", "cadeiras", "mesa", "mesas", "armario", "armarios", "estante",
+    "estantes", "comoda", "comodas", "cama", "camas", "tapete", "tapetes",
+    "almofada", "almofadas", "movel", "moveis", "roupeiro", "guarda roupa",
+)
+
+
+def _norm_so_bug_mon(texto):
+    return re.sub(r"[^a-z0-9]+", " ", normalizar(texto)).strip()
+
+
+def _so_bug_contem_mon(tn, termos):
+    if not tn:
+        return False
+    for termo in termos:
+        t = _norm_so_bug_mon(termo)
+        if not t:
+            continue
+        if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?:s|es)?(?![a-z0-9])", tn):
+            return True
+    return False
+
+
+def _eh_cafe_consumivel_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_CAFE_NAO_CONSUMIVEL):
+        return False
+    tem_medida = re.search(r"(?<![a-z0-9])\d+(?:[,.]\d+)?\s*(?:g|kg|gramas?|ml|litros?)(?![a-z0-9])", tn) is not None
+    tem_forte = _so_bug_contem_mon(tn, _SO_BUG_MON_CAFE_FORTES) or tem_medida
+    if re.search(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])", tn) and not tem_forte:
+        return False
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_ROUPA_CALCADO_BOLSA_MOVEL) and not tem_forte:
+        return False
+    if _so_bug_contem_mon(tn, ("cappuccino",)):
+        return True
+    if _so_bug_contem_mon(tn, ("espresso", "expresso")) and _so_bug_contem_mon(
+        tn, ("cafe", "capsula", "capsulas", "sache", "saches", "grao", "graos", "po", "bebida", "bebidas")
+    ):
+        return True
+    if _so_bug_contem_mon(tn, ("coffee",)) and not _so_bug_contem_mon(tn, ("coffee maker", "coffee machine")):
+        return True
+    if _so_bug_contem_mon(tn, ("capsula", "capsulas", "grao", "graos", "po", "soluvel", "moido", "torrado")) and _so_bug_contem_mon(
+        tn, ("cafe", "cafes", "nespresso", "dolce gusto", "tres coracoes", "coffee")
+    ):
+        return True
+    if _so_bug_contem_mon(tn, ("cafe", "cafes")):
+        return True
+    return False
+
+
+def _eh_pet_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    return _so_bug_contem_mon(tn, (
+        "pet", "pets", "racao", "racoes", "racao seca", "racao umida",
+        "sache de racao", "pate de racao", "antipulgas", "vermifugo", "vermifugos",
+        "medicamento pet", "remedio pet", "petisco", "petiscos", "comedouro",
+        "bebedouro pet", "areia sanitaria", "areia para gato", "coleira antipulgas",
+    ))
+
+
+def _eh_dispositivo_optica_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if _so_bug_contem_mon(tn, (
+        "alexa", "echo show", "echo dot", "echo pop", "echo spot", "echo studio",
+        "fire stick", "fire tv stick", "fire tv", "amazfit", "amazonfit",
+        "starlink", "roteador", "roteadores", "roteador wifi", "roteador wi fi",
+        "modem", "access point", "repetidor wifi", "repetidor de sinal",
+        "extensor wifi", "mesh wifi", "adaptador wifi", "placa de rede wifi",
+        "camera", "cameras", "camera de seguranca", "webcam",
+        "lente", "lentes", "lente de camera", "lentes de camera",
+        "fotografia", "objetiva", "objetivas",
+    )):
+        if _so_bug_contem_mon(tn, ("lente de contato", "lentes de contato")) and not _so_bug_contem_mon(
+            tn, ("camera", "cameras", "fotografia", "objetiva", "objetivas")
+        ):
+            return False
+        return True
+    if _so_bug_contem_mon(tn, ("wifi", "wi fi")) and _so_bug_contem_mon(
+        tn, ("roteador", "repetidor", "modem", "adaptador", "placa", "extensor", "access point", "mesh", "rede", "sinal", "usb")
+    ):
+        return True
+    return False
+
+
+def _eh_bebida_comida_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    return _so_bug_contem_mon(tn, (
+        "bebida", "bebidas", "bebida alcoolica", "bebidas alcoolicas",
+        "whisky", "whiskey", "cachaca", "vinho", "cerveja", "gin", "vodka", "licor",
+        "alimento", "alimentos", "comida", "comidas", "condimento", "condimentos",
+        "adocante", "adocantes", "damasco", "ketchup", "xylitol",
+        "refrigerante", "refrigerantes", "suco", "sucos", "energetico", "isotonico", "cha",
+        "agua mineral", "agua de coco", "agua tonica",
+        "chocolate", "biscoito", "bolacha", "achocolatado", "arroz", "feijao", "leite",
+        "whey", "creatina", "azeite", "acucar", "tempero", "molho", "maionese",
+        "mostarda", "mel", "geleia", "pate",
+    ))
+
+
+def _eh_roupa_time_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if re.search(r"(?<![a-z0-9])camis(?:a|eta)(?![a-z0-9])", tn):
+        if re.search(r"(?<![a-z0-9])(?:time|torcedor|torcedora|selecao|selecoes|clube|futebol|jersey|brasil|argentina)(?![a-z0-9])", tn):
+            return True
+    return False
+
+
+def _categoria_so_bug_ampliada_mon(texto):
+    if _eh_cafe_consumivel_mon(texto):
+        return "cafe_consumivel"
+    if _eh_pet_mon(texto):
+        return "pet"
+    if _eh_dispositivo_optica_mon(texto):
+        return "dispositivo_optica"
+    if _eh_bebida_comida_mon(texto):
+        return "bebida_comida"
+    return None
+
+
+def _desconto_bug_comprovado_mon(titulo, preco, preco_original=None):
+    """Retorna percentual de desconto apenas com preco original e atual numericos validos."""
+    p = para_numero(preco)
+    orig = para_numero(preco_original)
+    if orig is None and titulo:
+        try:
+            _pc, _po = preco_e_original(str(titulo))
+            if _po is not None and para_numero(_po) is not None:
+                orig = float(para_numero(_po))
+            if (p is None or p <= 0) and _pc is not None and para_numero(_pc) is not None:
+                p = float(para_numero(_pc))
+        except Exception:
+            pass
+    if p is None or orig is None or p <= 0 or orig <= 0 or orig <= p:
+        return 0.0
+    return ((orig - p) / orig) * 100.0
+
+
+_ENRIQUECIMENTO_SEMAFORO_MON = threading.Semaphore(4)
+_ENRIQUECIMENTO_TIMEOUT_MON = 3.2
+
+
+def _extrair_preco_html_mon(html_texto):
+    texto = str(html_texto or "")
+    if not texto:
+        return None
+    padroes = (
+        r'property=["\'](?:product:price:amount|og:price:amount)["\'][^>]*content=["\']([0-9.,]+)["\']',
+        r'content=["\']([0-9.,]+)["\'][^>]*property=["\'](?:product:price:amount|og:price:amount)["\']',
+        r'itemprop=["\']price["\'][^>]*content=["\']([0-9.,]+)["\']',
+        r'"price"\s*:\s*"?([0-9]+(?:[.,][0-9]{1,2})?)"?',
+    )
+    for padrao in padroes:
+        m = re.search(padrao, texto, re.IGNORECASE)
+        if m:
+            valor = converter_preco_br(m.group(1))
+            if valor is not None and valor > 0:
+                return valor
+    for m in re.finditer(r"R\$\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)", texto):
+        valor = converter_preco_br(m.group(1))
+        if valor is not None and valor > 0:
+            return valor
+    return None
+
+
+def _enriquecer_oferta_mon(link):
+    """Enriquecimento curto (3.0-3.5s, Semaphore(4)) para oferta sem preco ou meli.la//sec/."""
+    link = str(link or "").strip()
+    if not link.startswith(("http://", "https://")):
+        return {"preco": None, "link": link}
+    with _ENRIQUECIMENTO_SEMAFORO_MON:
+        try:
+            r = PAGE_SESSION.get(link, timeout=_ENRIQUECIMENTO_TIMEOUT_MON, allow_redirects=True)
+            final = str(getattr(r, "url", "") or link)
+            preco = None
+            if getattr(r, "status_code", 0) == 200:
+                preco = _extrair_preco_html_mon(getattr(r, "text", "") or "")
+            return {"preco": preco, "link": final}
+        except Exception as erro:
+            print(f"[AVISO] Enriquecimento curto falhou ({link[:80]}): {erro}", file=sys.stderr)
+            return {"preco": None, "link": link}
+
 
 def _travas_teto_por_numero_mon(titulo, preco):
     """v9.6: trava com nome terminando em preco (ex: 'Smart TV 1000') vira termo base com teto."""
@@ -5036,6 +5266,9 @@ def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=Non
     texto = str(titulo or "").strip()
     if not texto:
         return True, "sem_titulo"
+    # Rota expressa: bug real comprovado >= 60% OFF (preco original e atual numericos validos)
+    if _desconto_bug_comprovado_mon(texto, preco, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
+        return False, None
     bloq_num, motivo_num = _travas_teto_por_numero_mon(texto, preco)
     if bloq_num:
         return True, motivo_num or "bloqueado_ate_atingir_valor"
@@ -5053,6 +5286,14 @@ def _kabum_passa_travas(item):
     if titulo_ignorado(titulo) or titulo_generico(titulo):
         return False, "titulo_ignorado"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
+    # Rota expressa: bug real comprovado >= 60% OFF passa antes das travas (so anti-loop/dedup acima)
+    if _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
+        return True, None
+    cat_so_bug = _categoria_so_bug_ampliada_mon(titulo)
+    if cat_so_bug:
+        return False, f"so_bug_sem_bug_{cat_so_bug}"
+    if _eh_roupa_time_mon(titulo):
+        return False, "camisa_time_sem_bug_60"
     if _kabum_termo_combina("brinquedo", texto_norm):
         original_brinq = para_numero(item.get("original_price"))
         desconto_brinq = para_numero(item.get("discount"))
