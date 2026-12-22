@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v9.7"
+BOT_VERSION = "v9.8"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -3217,6 +3217,45 @@ def _limpar_titulo_repetido(texto):
     return t
 
 
+def _juntar_palavras_picotadas(texto):
+    """v9.8: agrupa palavras picotadas (And roid -> Android, Fech adura -> Fechadura, Per fume -> Perfume)."""
+    t = str(texto or "")
+    if not t:
+        return t
+    stop = {
+        "de", "da", "do", "dos", "das", "e", "ou", "com", "sem", "para", "pra",
+        "por", "no", "na", "nos", "nas", "em", "a", "o", "as", "os", "um", "uma",
+        "ate", "mais", "que", "sua", "seu", "som", "led", "rgb", "usb", "pro",
+        "max", "plus", "mini", "kit", "cor", "preto", "branco", "azul", "verde",
+        "vermelho", "rosa", "novo", "nova", "original", "gamer", "casa", "porta",
+        "mesa", "auto", "moto", "cafe", "agua", "leite", "pao", "ar", "tv",
+    }
+    prefixos = {
+        "and", "per", "fech", "cel", "not", "comp", "smart", "blue", "key", "mouse",
+        "tecl", "fone", "relog", "cade", "carr", "vent", "liquid", "micro", "cafe",
+    }
+    partes = t.split()
+    saida = []
+    i = 0
+    while i < len(partes):
+        if i + 1 < len(partes):
+            a, b = partes[i], partes[i + 1]
+            a_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", a)
+            b_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", b)
+            if (
+                a == a_limpo and b == b_limpo
+                and 2 <= len(a) <= 5 and 2 <= len(b) <= 6
+                and b.lower() not in stop
+                and ((a[0].isupper() and b.islower()) or a.lower() in prefixos)
+            ):
+                saida.append(a + b)
+                i += 2
+                continue
+        saida.append(partes[i])
+        i += 1
+    return " ".join(saida)
+
+
 def _remover_frases_meme_inicio(texto):
     t = str(texto or "").strip()
     if not t:
@@ -3285,6 +3324,9 @@ def limpar_nome_produto(texto):
         r"\bclique\s+aqui\b.*$",
         r"\baproveite\b.*$",
         r"\blink\s+do\s+produto\b.*$",
+        r"\bcoloque\s+no\b.*$",
+        r"\bse\s+der\s+erro\b.*$",
+        r"\buse\s+o\b.*$",
         r"\bpre[cç]o\s+(?:at[eé]|ate)\s+dura\s+estoqu\w*\b.*$",
         r"\bem\s+at[eé]\s+\d{1,2}\s*x\s*(?:de\s*)?(?:r\$\s*)?[0-9.,]*(?:\s*sem\s+juros)?",
         r"\b\d{1,2}\s*x\s*de\s*r\$\s*[0-9.,]+(?:\s*sem\s+juros)?",
@@ -3348,6 +3390,7 @@ def limpar_nome_produto(texto):
     t_limpo = re.sub(r"[^\w\s?-?\-\.,/()%+]", " ", t, flags=re.UNICODE)
     t_limpo = re.sub(r"\s+", " ", t_limpo).strip()
     t_limpo = sanitizar_titulo(t_limpo)
+    t_limpo = _juntar_palavras_picotadas(t_limpo)
     if len(t_limpo) > 140:
         t_limpo = t_limpo[:137].rstrip() + "..."
     return t_limpo.strip() or t.strip() or "Oferta"
@@ -4525,7 +4568,7 @@ def _extrair_preco_pagina(url, timeout=4):
     return None
 
 
-def _baixar_foto_fresca(url_foto, timeout=None):
+def _baixar_foto_fresca(url_foto, timeout=None, referer=None):
     """Baixa a imagem a cada envio, sem cache de bytes, para o Telegram nao reutilizar midia antiga."""
     u = str(url_foto or "").strip()
     if not u.startswith(("http://", "https://")):
@@ -4535,7 +4578,7 @@ def _baixar_foto_fresca(url_foto, timeout=None):
         ts_falha = _FOTO_FALHA_CACHE.get(u)
     if ts_falha and agora - ts_falha <= _FOTO_FALHA_TTL:
         return None
-    dados = _baixar_foto_fresca_impl(u, timeout=timeout)
+    dados = _baixar_foto_fresca_impl(u, timeout=timeout, referer=referer)
     if not dados:
         with _FOTO_FALHA_CACHE_LOCK:
             if len(_FOTO_FALHA_CACHE) > 1000:
@@ -4545,7 +4588,7 @@ def _baixar_foto_fresca(url_foto, timeout=None):
     return dados
 
 
-def _baixar_foto_fresca_impl(url_foto, timeout=None):
+def _baixar_foto_fresca_impl(url_foto, timeout=None, referer=None):
     try:
         u = str(url_foto or "").strip()
         if not u.startswith(("http://", "https://")):
@@ -4556,15 +4599,22 @@ def _baixar_foto_fresca_impl(url_foto, timeout=None):
             _timeout_req = 5.0
         if _timeout_req <= 0:
             _timeout_req = 0.3
+        _ref = str(referer or "").strip()
+        if not _ref.startswith(("http://", "https://")):
+            _p = urlparse(u)
+            _ref = f"{_p.scheme}://{_p.netloc}/" if _p.scheme and _p.netloc else ""
+        _headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+            "Cache-Control": "no-cache, no-store, max-age=0",
+            "Pragma": "no-cache",
+        }
+        if _ref:
+            _headers["Referer"] = _ref
         r = requests.get(
             u,
             timeout=min(_timeout_req, 5.0),
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
-                "Cache-Control": "no-cache, no-store, max-age=0",
-                "Pragma": "no-cache",
-            },
+            headers=_headers,
         )
         if r.status_code != 200:
             return None
@@ -4578,8 +4628,8 @@ def _baixar_foto_fresca_impl(url_foto, timeout=None):
     return None
 
 
-def _capturar_foto_externa_com_limite(link, limite=1.5):
-    """v9.7: og:image + API + download com limite rigido de 1.5s; ao estourar retorna None e envia texto."""
+def _capturar_foto_externa_com_limite(link, limite=3.5):
+    """v9.8: og:image + API + download com limite rigido de 3.5s; sem foto valida a oferta e descartada."""
     if not link or not _eh_link_produto_direto(link):
         return None
 
@@ -4597,14 +4647,14 @@ def _capturar_foto_externa_com_limite(link, limite=1.5):
                 img = None
         if not img:
             return None
-        return _baixar_foto_fresca(img, timeout=limite)
+        return _baixar_foto_fresca(img, timeout=limite, referer=link)
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="foto-externa")
     futuro = executor.submit(_trabalho)
     try:
         return futuro.result(timeout=limite)
     except concurrent.futures.TimeoutError:
-        log.info("Foto externa abortada em %.1fs (%s); enviando por sendMessage.", limite, str(link)[:100])
+        log.info("Foto externa abortada em %.1fs (%s); oferta descartada.", limite, str(link)[:100])
         return None
     except Exception as e_foto:
         log.debug("Falha na captura de foto externa (%s): %s", str(link)[:80], e_foto)
@@ -5571,18 +5621,19 @@ def enviar_oferta_blindada(
             else:
                 log.debug("Foto bytes ignorada por formato invalido (%s)", origem)
         else:
-            foto_bytes = _baixar_foto_fresca(foto)
+            foto_bytes = _baixar_foto_fresca(foto, referer=link_eff)
 
     if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
         _t0_foto = time.monotonic()
-        foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=1.5)
+        foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=3.5)
         if foto_bytes:
             log.info("Foto externa recuperada em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
         else:
-            log.info("Foto externa abortada/ausente em %.2fs (%s); oferta segue por sendMessage.", time.monotonic() - _t0_foto, origem)
-    # v9.6: sem foto valida nao descarta mais; segue para envio via sendMessage.
+            log.info("Foto externa abortada/ausente em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
+    # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
     if not foto_bytes:
-        log.info("Sem foto valida (%s); oferta seguira por sendMessage.", origem)
+        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
+        return False
 
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
@@ -5676,29 +5727,7 @@ def enviar_oferta_blindada(
                 return True
             log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
-    # v9.6: fallback obrigatorio por texto - nunca descartar oferta valida por falha de foto/og:image.
-    try:
-        payload_texto = {
-            "chat_id": chat_id,
-            "text": conteudo_msg[:4096],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        }
-        with _ENVIO_SEMAFORO:
-            _aplicar_rate_limit_envio_global()
-            res_msg = _bot_api("sendMessage", payload_texto, timeout=15)
-        if isinstance(res_msg, dict) and res_msg.get("message_id"):
-            new_mid = res_msg.get("message_id")
-            envio_confirmado = True
-            log.info("Alerta enviado via texto fallback (%s) msg_id=%s", origem, new_mid)
-            _confirmar_dedup_envio(new_mid)
-            _registrar_oferta_postada_telemetria(conteudo_msg)
-            return True
-        log.warning("sendMessage fallback falhou (%s)", origem)
-    except Exception as e:
-        if envio_confirmado:
-            return True
-        log.warning("Erro sendMessage fallback (%s): %s", origem, e)
+    # v9.8: sem fallback de texto puro (Lei Petrea 4); se a foto falhar, cancela e descarta.
     _cancelar_dedup_envio()
     return False
 

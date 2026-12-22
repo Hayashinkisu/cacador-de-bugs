@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.7"
+BOT_VERSION = "v9.8"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1446,8 +1446,8 @@ def extrair_imagem_pagina(link, timeout=1.5):
     return _extrair_imagem_mercadolivre_api(link, timeout=restante)
 
 
-def _capturar_imagem_pagina_com_limite(link, limite=1.5):
-    """v9.7: aborta a captura de og:image ao passar de 1.5s; a oferta segue por sendMessage."""
+def _capturar_imagem_pagina_com_limite(link, limite=3.5):
+    """v9.8: aborta a captura de og:image ao passar de 3.5s; sem imagem a oferta e descartada."""
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="foto-monitor")
     futuro = executor.submit(extrair_imagem_pagina, link, limite)
     try:
@@ -1465,7 +1465,7 @@ def resolver_imagem(item):
     imagem = corrigir_imagem_promobit(normalizar_imagem(item.get("image")))
     if imagem:
         return imagem
-    return _capturar_imagem_pagina_com_limite(item.get("permalink"), limite=1.5)
+    return _capturar_imagem_pagina_com_limite(item.get("permalink"), limite=3.5)
 
 
 def extrair_imagem_telegram(bloco):
@@ -1762,6 +1762,7 @@ def sanitizar_titulo(texto):
         t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
         t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]|ou\s+em|em\s+at[eé])\b\s*$", "", t).strip()
         t = re.sub(r"(?i)\b(?:programe\s+e\s+poupe|cancele\s+quando\s+quiser|no\s+pix)\b.*$", "", t).strip()
+        t = re.sub(r"(?i)\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
 
@@ -3405,12 +3406,51 @@ def extrair_link_direto(link):
     return limpar_url(link)
 
 
+def _juntar_palavras_picotadas_mon(texto):
+    t = str(texto or "")
+    if not t:
+        return t
+    stop = {
+        "de", "da", "do", "dos", "das", "e", "ou", "com", "sem", "para", "pra",
+        "por", "no", "na", "nos", "nas", "em", "a", "o", "as", "os", "um", "uma",
+        "ate", "mais", "que", "sua", "seu", "som", "led", "rgb", "usb", "pro",
+        "max", "plus", "mini", "kit", "cor", "preto", "branco", "azul", "verde",
+        "vermelho", "rosa", "novo", "nova", "original", "gamer", "casa", "porta",
+        "mesa", "auto", "moto", "cafe", "agua", "leite", "pao", "ar", "tv",
+    }
+    prefixos = {
+        "and", "per", "fech", "cel", "not", "comp", "smart", "blue", "key", "mouse",
+        "tecl", "fone", "relog", "cade", "carr", "vent", "liquid", "micro", "cafe",
+    }
+    partes = t.split()
+    saida = []
+    i = 0
+    while i < len(partes):
+        if i + 1 < len(partes):
+            a, b = partes[i], partes[i + 1]
+            a_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", a)
+            b_limpo = re.sub(r"[^A-Za-zÀ-ÿ]", "", b)
+            if (
+                a == a_limpo and b == b_limpo
+                and 2 <= len(a) <= 5 and 2 <= len(b) <= 6
+                and b.lower() not in stop
+                and ((a[0].isupper() and b.islower()) or a.lower() in prefixos)
+            ):
+                saida.append(a + b)
+                i += 2
+                continue
+        saida.append(partes[i])
+        i += 1
+    return " ".join(saida)
+
+
 def _limpar_titulo_monitor(titulo):
     t = str(titulo or "").strip()
     if not t:
         return ""
     lixo = [
         r"(?i)\buse\s+o\s+cupom\b[^\n|]*",
+        r"(?i)\bcoloque\s+no\b[^\n|]*",
         r"(?i)\bse\s+der\s+erro\b[^\n|]*",
         r"(?i)\bse\s+o\s+der\s+erro\b[^\n|]*",
         r"(?i)\bcopie\s+o\b[^\n|]*",
@@ -3419,18 +3459,14 @@ def _limpar_titulo_monitor(titulo):
         r"(?i)\bprograme\s+e\s+poupe\b.*$",
         r"(?i)\bcancele\s+quando\s+quiser\b.*$",
         r"(?i)\bno\s+pix\b.*$",
+        r"(?i)\buse\s+o\b.*$",
     ]
     for rg in lixo:
         t = re.sub(rg, " ", t)
     t = re.sub(r"\s+", " ", t).strip(" -|")
-    # titulo picotado: junta tokens curtos quebrados (heuristica simples)
-    partes = t.split()
-    if len(partes) >= 4:
-        curtos = sum(1 for p in partes[:8] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
-        if curtos >= 3:
-            t = re.sub(r"\b([A-Za-zÀ-ÿ]{1,3})\s+([A-Za-zÀ-ÿ]{1,4})\b", r"\1\2", t)
-            t = re.sub(r"\s+", " ", t).strip(" -|")
-    return t
+    # v9.8: titulo picotado - agrupa palavras quebradas (And roid -> Android, Fech adura -> Fechadura)
+    t = _juntar_palavras_picotadas_mon(t)
+    return re.sub(r"\s+", " ", t).strip(" -|")
 
 
 def _cupom_valido_monitor(cupom):
@@ -3561,10 +3597,18 @@ def enviar_telegram_api(token, metodo, payload):
 
 def baixar_imagem(imagem):
     try:
+        _p_img = urlparse(str(imagem or ""))
+        _hdr_img = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+        }
+        if _p_img.scheme and _p_img.netloc:
+            _hdr_img["Referer"] = f"{_p_img.scheme}://{_p_img.netloc}/"
         resposta = PAGE_SESSION.get(
             imagem,
             timeout=PAGINA_TIMEOUT,
             allow_redirects=True,
+            headers=_hdr_img,
         )
     except (requests.RequestException, OSError) as erro:
         print(f"[AVISO] Download da imagem {imagem}: {erro}", file=sys.stderr)
@@ -3788,9 +3832,10 @@ def enviar_oferta_blindada(
             )
 
     if not imagem:
-        imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=1.5)
-        if not imagem:
-            print("[AVISO] monitor.py: foto externa abortada/ausente em 1.5s; oferta seguira por texto.", file=sys.stderr)
+        imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=3.5)
+    if not imagem:
+        print(f"[DESCARTADO] monitor.py: oferta sem foto valida (Lei Petrea 4): {titulo_val[:80]}", file=sys.stderr)
+        return 0
 
     # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
     with _ENVIO_LOCK:
@@ -3901,41 +3946,31 @@ def enviar_oferta_blindada(
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
     import telegram.error as tg_error
 
+    if not imagem:
+        print("[DESCARTADO] monitor.py: envio sem foto bloqueado (Lei Petrea 4).", file=sys.stderr)
+        return None
+
     def _enviar_simples():
-        """Tenta enviar uma única vez (foto e, se falhar, texto)."""
-        if imagem:
-            mid = enviar_telegram_api(
-                token,
-                "sendPhoto",
-                {
-                    "chat_id": chat_id,
-                    "photo": imagem,
-                    "caption": texto,
-                    "parse_mode": "HTML",
-                },
-            )
-            if mid:
-                return mid
-            # Se falhou, tenta upload da imagem
-            baixada = baixar_imagem(imagem)
-            if baixada:
-                conteudo, nome = baixada
-                mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
-                if mid:
-                    return mid
-        # v9.6: fallback por texto - nunca descartar oferta valida por erro de foto/og:image
+        """v9.8: Lei Petrea 4 - envia SO foto; sem fallback de texto puro."""
         mid = enviar_telegram_api(
             token,
-            "sendMessage",
+            "sendPhoto",
             {
                 "chat_id": chat_id,
-                "text": texto,
+                "photo": imagem,
+                "caption": texto,
                 "parse_mode": "HTML",
-                "disable_web_page_preview": True,
             },
         )
         if mid:
             return mid
+        # Se falhou, tenta upload dos bytes da imagem (evita bloqueio de URL direta)
+        baixada = baixar_imagem(imagem)
+        if baixada:
+            conteudo, nome = baixada
+            mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
+            if mid:
+                return mid
         return None
 
     # Retry com tratamento de FloodWait/RetryAfter do Telegram
@@ -4000,7 +4035,8 @@ def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
+            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            continue
 
         mensagem = montar_mensagem_promobit(item, categoria, desconto)
         if not mensagem:
@@ -4058,7 +4094,8 @@ def monitorar_pelando(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
+            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            continue
 
         mensagem = montar_mensagem_generica(item, desconto, "Pelando")
         if not mensagem:
@@ -4106,6 +4143,9 @@ def _monitorar_feed_simples(token, chat_id, config, alertados, limite_alertas, i
         if bloq_rapido:
             continue
         imagem = resolver_imagem(item)
+        if not imagem:
+            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            continue
         mensagem = montar_mensagem_generica(item, item.get("desconto_real"), fonte)
         if not mensagem:
             continue
@@ -4173,7 +4213,8 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
+            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            continue
 
         mensagem = montar_mensagem_generica(item, desconto, "Canal do Telegram")
         if not mensagem:
@@ -4279,7 +4320,8 @@ def monitorar_reefapi(reef_key, token, chat_id, config, alertados, limite_alerta
 
         imagem = resolver_imagem(item)
         if not imagem:
-            print(f"[INFO] Sem imagem; oferta seguira por texto: {item.get('title')}", file=sys.stderr)
+            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            continue
 
         mensagem = montar_mensagem(item, categoria, desconto)
         if not mensagem:
