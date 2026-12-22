@@ -5643,7 +5643,7 @@ def _baixar_foto_fresca_impl(url_foto, timeout=None, referer=None):
             _headers["Referer"] = _ref
         r = requests.get(
             u,
-            timeout=min(_timeout_req, 5.0),
+            timeout=min(_timeout_req, 3.5),
             headers=_headers,
         )
         if r.status_code != 200:
@@ -6460,12 +6460,13 @@ def _registrar_retry_after_telegram(dados=None):
             espera = 0.0
         if dados.get("error_code") == 429 and espera <= 0:
             espera = 1.0
-    if espera > 0:
-        _RETRY_AFTER_ATE[0] = max(_RETRY_AFTER_ATE[0], time.time() + min(espera, 30.0))
-        try:
-            _metricas_runtime_inc("retry_after")
-        except Exception:
-            pass
+        if espera > 0:
+            _RETRY_AFTER_ATE[0] = max(_RETRY_AFTER_ATE[0], time.time() + espera + 0.5)
+            _RETRY_AFTER_ATE[0] = min(_RETRY_AFTER_ATE[0], time.time() + 30.0)
+            try:
+                _metricas_runtime_inc("retry_after")
+            except Exception:
+                pass
     return espera
 
 
