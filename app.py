@@ -503,7 +503,7 @@ def _registrar_envio_auditoria(ts_canal_origem, ts_recebido_bot, ts_enviado_grup
         ULTIMOS_ENVIOS.pop(0)
 
 
-def auditar_vazamentos_historico_destino(client):
+async def auditar_vazamentos_historico_destino(client):
     """Audita o historico do grupo de destino usando o cliente Telethon ja conectado.
     Roda 1 vez ~10s apos o boot. So leitura, nao apaga nada."""
     global _perfumes_vazados_live, _brinquedos_vazados_live, _auditoria_ja_rodou
@@ -537,7 +537,6 @@ def auditar_vazamentos_historico_destino(client):
                 continue
         
         # Atualizar contadores baseados no historico
-        # (so para diagnostico, nao altera o live se ja estiver zerado)
         if perfumes_encontrados > 0:
             _perfumes_vazados_live = perfumes_encontrados
         if brinquedos_encontrados > 0:
