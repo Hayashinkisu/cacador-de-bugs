@@ -1,1 +1,44 @@
-﻿{"bloqueados_total":[],"bloqueados_ate":[],"bloqueados_acima":[],"travas_so_bug":[]}
+﻿{
+  "bloqueados_total": [
+    "Smart TV 1000 Bloq. Total"
+  ],
+  "bloqueados_ate": [
+    {"termo": "Micro-ondas", "valor": 100.0, "ativo": true},
+    {"termo": "Liquidificador", "valor": 100.0, "ativo": true},
+    {"termo": "Parfum", "valor": 100.0, "ativo": true},
+    {"termo": "perfume", "valor": 100.0, "ativo": true},
+    {"termo": "Relógio", "valor": 100.0, "ativo": true},
+    {"termo": "Fone de Ouvido", "valor": 40.0, "ativo": true},
+    {"termo": "Forno Elétrico", "valor": 200.0, "ativo": true},
+    {"termo": "tenis", "valor": 300.0, "ativo": true},
+    {"termo": "Echo Spot com Alexa", "valor": 250.0, "ativo": true}
+  ],
+  "bloqueados_acima": [],
+  "travas_so_bug": [
+    "Jogos de pc",
+    "Microfone",
+    "Nintendo Switch",
+    "Ar Condicionado",
+    "Gabinete",
+    "Frigobar",
+    "iPhone",
+    "Fechadura Digital",
+    "Cafeteira",
+    "Livro",
+    "Ventoinha",
+    "Ventilador",
+    "Headset",
+    "Teclado",
+    "Pneu",
+    "Processador",
+    "Monitor",
+    "Peças Auto",
+    "Jogos / Mídia Física",
+    "Placa-Mãe",
+    "Acessório / Peça",
+    "Brinquedo, lego, hot wheels, infantil, boneca, boneco, mini moto, triciclo, carrinho elétrico, nerf, pelúcia, skatenet, patinete, skate, patins, roller, bicicleta infantil, hoverboard, velocipede, gangorra, escorregador, piscina infantil, barraca infantil",
+    "Amazfit",
+    "amazonfit",
+    "Fire Stick"
+  ]
+}

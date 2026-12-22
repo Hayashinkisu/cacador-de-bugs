@@ -381,11 +381,13 @@ TERMOS_PARFUM_DIRETOS = (
     "parfum", "perfume", "perfumes", "edp", "edt", "edc", "eau de parfum",
     "eau de toilette", "eau de cologne", "colonia", "deo colonia",
     "desodorante colonia", "fragrancia", "body splash",
+    "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+    "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage", "acqua di gio", "armani",
     "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
 )
 TERMOS_PARFUM_MARCAS = (
     "paco rabanne", "carolina herrera", "dior", "chanel", "malbec",
-    "eudora", "boticario", "natura",
+    "eudora", "boticario", "natura", "giorgio armani",
 )
 
 
@@ -2821,13 +2823,35 @@ def _limpar_params_rastreio(url):
             return f"https://www.kabum.com.br{re.sub(r'/+$', '', caminho)}"
         if "magazineluiza" in host_sem_www or "magalu" in host_sem_www or host_sem_www.endswith(".magazineluiza.com.br") or host_sem_www.endswith(".magalu.com"):
             return f"https://www.magazineluiza.com.br{re.sub(r'/+$', '', caminho)}"
+        if "kabum" in host_sem_www or "kabu" in host_sem_www:
+            m = re.search(r"/produto/(\d+)", caminho)
+            if m:
+                return f"https://www.kabum.com.br/produto/{m.group(1)}"
+            return f"https://www.kabum.com.br{re.sub(r'/+$', '', caminho)}"
         if "centauro" in host_sem_www:
             caminho = re.sub(r"/+$", "", caminho) or "/"
             return urlunsplit((partes.scheme or "https", "www.centauro.com.br", caminho, "", ""))
-        if "nike" in host_sem_www or "adidas" in host_sem_www:
-            return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}"
         if "netshoes" in host_sem_www:
             return f"https://www.netshoes.com.br{re.sub(r'/+$', '', caminho)}"
+        if "amazon." in host_sem_www or host_sem_www == "amzn.to":
+            m_asin = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:/|$)", caminho, flags=re.IGNORECASE)
+            if m_asin:
+                return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
+        if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
+            m_ml = re.search(r"/p/(MLB-?\d+)", caminho, flags=re.IGNORECASE)
+            if m_ml:
+                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
+                return f"https://www.mercadolivre.com.br/p/{mid}"
+            if re.search(r"/MLB-?\d+", caminho, flags=re.IGNORECASE):
+                limpo = re.sub(r"/+$", "", caminho) or "/"
+                return f"https://www.mercadolivre.com.br{limpo}"
+        if "shopee" in host_sem_www:
+            m = re.search(r"/product/(\d+)/(\d+)", caminho) or re.search(r"-i\.(\d+)\.(\d+)", caminho)
+            if m:
+                return f"https://shopee.com.br/product/{m.group(1)}/{m.group(2)}"
+            return ""
+        if "nike" in host_sem_www or "adidas" in host_sem_www:
+            return f"https://{host_sem_www}.com{re.sub(r'/+$', '', caminho)}"
         drop_prefixes = ("utm_", "aff_", "pd_rd_", "pf_rd_", "matt_", "gclid_", "fbclid_", "mc_", "gads_", "mmp_", "uls_")
         drop_exact = {
             "tag", "ref", "ref_", "aff", "affiliate", "afid", "campanha", "campaign",
@@ -3256,9 +3280,67 @@ def extrair_link_direto(link):
     return limpar_url(link)
 
 
+def _limpar_titulo_monitor(titulo):
+    t = str(titulo or "").strip()
+    if not t:
+        return ""
+    lixo = [
+        r"(?i)\buse\s+o\s+cupom\b[^\n|]*",
+        r"(?i)\bse\s+der\s+erro\b[^\n|]*",
+        r"(?i)\bse\s+o\s+der\s+erro\b[^\n|]*",
+        r"(?i)\bcopie\s+o\b[^\n|]*",
+        r"(?i)\baba\s+anonima\b[^\n|]*",
+        r"(?i)\b9\s*conto\b[^\n|]*",
+    ]
+    for rg in lixo:
+        t = re.sub(rg, " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -|")
+    # titulo picotado: junta tokens curtos quebrados (heuristica simples)
+    partes = t.split()
+    if len(partes) >= 4:
+        curtos = sum(1 for p in partes[:8] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
+        if curtos >= 3:
+            t = re.sub(r"\b([A-Za-zÀ-ÿ]{1,3})\s+([A-Za-zÀ-ÿ]{1,4})\b", r"\1\2", t)
+            t = re.sub(r"\s+", " ", t).strip(" -|")
+    return t
+
+
+def _cupom_valido_monitor(cupom):
+    c = str(cupom or "").strip()
+    if not c:
+        return ""
+    # pega so o codigo apos marcadores comuns
+    m = re.search(r"(?i)(?:cupom|c[oó]digo|use\s+o\s+cupom)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9._-]{2,})", c)
+    if m:
+        c = m.group(1).strip()
+    c = re.sub(r"[^A-Za-z0-9._-]+", "", c)
+    return c if len(c) >= 4 else ""
+
+
+def _link_quebrado_monitor(url, timeout=2.5):
+    link = str(url or "").strip()
+    if not link.startswith(("http://", "https://")):
+        return False, "invalido"
+    try:
+        r = PAGE_SESSION.get(link, timeout=timeout, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+        status = int(getattr(r, "status_code", 0) or 0)
+        if status == 404:
+            return True, "http_404"
+        texto = (getattr(r, "text", "") or "")[:8000].lower()
+        sinais = ["parece que esta p", "página não encontrada", "pagina nao encontrada", "não encontramos a página", "nao encontramos a pagina", "this page could not be found"]
+        if any(s in texto for s in sinais):
+            return True, "pagina_nao_existe"
+        return False, ""
+    except requests.RequestException:
+        return False, "erro_rede"
+    except Exception:
+        return False, "erro"
+
+
 def montar_mensagem(item, categoria=None, desconto=None):
-    titulo = str(item.get("title") or "Sem título").strip()
-    cupom = item.get("coupon")
+    titulo = _limpar_titulo_monitor(str(item.get("title") or "Sem título").strip()) or "Sem título"
+    cupom_raw = item.get("coupon")
+    cupom = "" if isinstance(cupom_raw, list) else _cupom_valido_monitor(cupom_raw)
     preco = para_numero(item.get("price"))
     original = para_numero(item.get("original_price"))
     is_cupon_hora = item.get("_cupom_hora_metodo") == "formatado"
@@ -3517,13 +3599,35 @@ def enviar_oferta_blindada(
             texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
 
         try:
-            titulo_val = titulo_da_mensagem(texto_puro, 200)
+            titulo_val = _limpar_titulo_monitor(titulo_da_mensagem(texto_puro, 200))
+            # se titulo veio picotado, tenta pegar titulo oficial da loja
+            try:
+                partes_t = titulo_val.split()
+                curtos = sum(1 for p in partes_t[:10] if 1 <= len(re.sub(r'[^A-Za-zÀ-ÿ0-9]', '', p)) <= 3)
+                if curtos >= 3 and link_direto:
+                    r_t = PAGE_SESSION.get(link_direto, timeout=2.5, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+                    if getattr(r_t, "status_code", 0) == 200:
+                        html_t = r_t.text or ""
+                        m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_t, re.IGNORECASE)
+                        if not m_og:
+                            m_og = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', html_t, re.IGNORECASE)
+                        m_tt = re.search(r'<title[^>]*>([^<]+)</title>', html_t, re.IGNORECASE)
+                        cand_t = html.unescape((m_og.group(1) if m_og else (m_tt.group(1) if m_tt else ""))).strip()
+                        cand_t = _limpar_titulo_monitor(cand_t)
+                        if len(cand_t) >= 10:
+                            titulo_val = cand_t
+            except Exception:
+                pass
             preco_val, preco_orig_val = preco_e_original(texto_puro)
             if preco_val is None:
                 valores_preco = precos_texto(texto_puro)
                 preco_val = min(valores_preco) if valores_preco else None
+            bloqueado_link, motivo_link = _link_quebrado_monitor(link_direto)
+            if bloqueado_link:
+                print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
+                return 0
             bloq_trava, motivo_trava = validar_travas_e_bloqueios(
-                titulo_val, preco_val, preco_orig_val, chat_id=chat_id
+                titulo_val, preco_val, preco_orig_val
             )
             if bloq_trava:
                 print(f"[TRAVA v9.4] monitor.py: bloqueado ({motivo_trava}): {titulo_val[:80]}", file=sys.stderr)
@@ -4245,14 +4349,23 @@ _SINONIMOS_TRAVAS_MONITOR = {
         "parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+        "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage", "acqua di gio", "armani",
         "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
     "perfume": (
         "perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+        "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage", "acqua di gio", "armani",
         "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
+    "amazfit": ("amazfit", "amazonfit", "bip", "gts", "gtr", "t-rex", "balance", "cheetah", "active"),
+    "amazonfit": ("amazfit", "amazonfit", "bip", "gts", "gtr", "t-rex", "balance", "cheetah", "active"),
+    "fire stick": ("fire stick", "firestick", "fire tv", "firetv"),
+    "firestick": ("fire stick", "firestick", "fire tv", "firetv"),
+    "fire tv": ("fire stick", "firestick", "fire tv", "firetv"),
     "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
     "fone de ouvido": ("fone", "fones", "fone de ouvido", "earbud", "earbuds", "tws", "headphone", "headphones", "earphone"),
     "jogos de pc": ("jogo", "jogos", "game", "games", "jogos de pc", "midia fisica", "dlc", "gift card", "steam", "nuuvem", "epic games", "ea fc", "fifa", "gta", "resident evil"),

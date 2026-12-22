@@ -891,12 +891,18 @@ _SINONIMOS_TRAVAS_SISTEMA = {
         "parfum", "parfuns", "perfume", "perfumes", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+        "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage",
+        "acqua di gio", "armani",
         "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
     "perfume": (
         "perfume", "perfumes", "parfum", "parfuns", "perfumaria", "colonia",
         "edp", "edt", "edc", "eau de parfum", "eau de toilette", "eau de cologne",
         "deo colonia", "desodorante colonia", "fragrancia", "body splash",
+        "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+        "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage",
+        "acqua di gio", "armani",
         "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
     ),
     "relogio": ("relogio", "relogios", "smartwatch", "smartband", "apple watch", "galaxy watch"),
@@ -963,6 +969,11 @@ _SINONIMOS_TRAVAS_SISTEMA = {
         "acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo",
         "adaptador", "fonte", "carregador", "pelicula", "adesivo", "parafuso",
     ),
+    "amazfit": ("amazfit", "amazonfit", "bip", "gts", "gtr", "t-rex", "balance", "cheetah", "active"),
+    "amazonfit": ("amazfit", "amazonfit", "bip", "gts", "gtr", "t-rex", "balance", "cheetah", "active"),
+    "fire stick": ("fire stick", "firestick", "fire tv", "firetv"),
+    "firestick": ("fire stick", "firestick", "fire tv", "firetv"),
+    "fire tv": ("fire stick", "firestick", "fire tv", "firetv"),
 }
 
 
@@ -1497,11 +1508,13 @@ TERMOS_PARFUM_DIRETOS = (
     "parfum", "perfume", "perfumes", "edp", "edt", "edc", "eau de parfum",
     "eau de toilette", "eau de cologne", "colonia", "deo colonia",
     "desodorante colonia", "fragrancia", "body splash",
+    "lily acetinado", "o boticario", "boticario", "malbec", "egeo", "zaad",
+    "floratta", "natura essenzial", "kaiak", "212 vip", "sauvage", "acqua di gio", "armani",
     "eaudeparfum", "eaudetoilette", "deocolonia", "bodysplash",
 )
 TERMOS_PARFUM_MARCAS = (
     "paco rabanne", "carolina herrera", "dior", "chanel", "malbec",
-    "eudora", "boticario", "natura",
+    "eudora", "boticario", "natura", "giorgio armani",
 )
 
 
@@ -7377,35 +7390,13 @@ def _sincronizar_travas_padrao_escopo(escopo):
     escopo.setdefault("liberados_override", [])
     escopo.setdefault("alertas_monitorados", [])
     escopo.setdefault("travas_so_bug", [])
-    liberados = {_normalizar_para_termos(t) for t in (escopo.get("liberados_override") or [])}
-    dyn = {_normalizar_para_termos(t) for t in (escopo.get("bloqueados_total") or [])}
-    for chave in ("bloqueados_ate", "bloqueados_acima"):
-        for entrada in escopo.get(chave) or []:
-            if isinstance(entrada, dict):
-                dyn.add(_normalizar_para_termos(entrada.get("termo")))
+    # Nunca recriar trava removida pelo usuario: apenas normaliza/preserva o que ja existe.
     so_bug = _normalizar_lista_travas_so_bug(escopo.get("travas_so_bug") or [])
+    if so_bug != (escopo.get("travas_so_bug") or []):
+        escopo["travas_so_bug"] = so_bug
+        return True
     escopo["travas_so_bug"] = so_bug
-    so_bug_norm = {_normalizar_para_termos(x) for x in so_bug}
-    alterou = False
-    for padrao in _TRAVAS_SISTEMA_PADRAO:
-        termo = str(padrao.get("termo") or "").strip()
-        tn = _normalizar_para_termos(termo)
-        if not tn or tn in liberados or tn in dyn or tn in so_bug_norm:
-            continue
-        if padrao.get("modo") == "ate":
-            escopo.setdefault("bloqueados_ate", []).append({
-                "termo": termo,
-                "valor": float(padrao.get("valor") or 0),
-                "ativo": True,
-            })
-            dyn.add(tn)
-            alterou = True
-        elif padrao.get("modo") == "bug":
-            so_bug.append(termo)
-            so_bug_norm.add(tn)
-            alterou = True
-    escopo["travas_so_bug"] = so_bug
-    return alterou
+    return False
 
 
 def _filtros_tem_conteudo_relevante(dados):
