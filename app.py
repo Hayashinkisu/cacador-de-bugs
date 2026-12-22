@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.0"
+BOT_VERSION = "v10.1"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -597,6 +597,9 @@ async def _agendar_auditoria_post_boot():
             pass
     except Exception:
         pass
+
+
+def _eh_mensagem_propria_bot(texto):
     t = normalizar(str(texto or ""))
     if not t:
         return False
@@ -1352,7 +1355,7 @@ def health_check():
         "uptime_seg": int(time.time() - BOOT_TIME.timestamp()) if hasattr(BOOT_TIME, 'timestamp') else 0,
         "rss_mb": _rss_mb_atual(),
         "threads_vivas": threads_vivas,
-        "fila": len(ULTIMOS_ENVIOS),
+        "fila": FILA_ENVIO.qsize(),
         "render_external_url_configurada": bool(os.getenv("RENDER_EXTERNAL_URL")),
         "keepalive_ultimo_status": metricas.get("keepalive_ultimo_status"),
         "keepalive_ultima_latencia_ms": metricas.get("keepalive_ultima_latencia_ms"),
@@ -1361,7 +1364,7 @@ def health_check():
         "reinicios_watchdog": metricas.get("watchdog_reinicios", 0),
         "flood_telethon_count": metricas.get("flood_telethon", 0),
         "retry_after_count": metricas.get("retry_after", 0),
-        "travas_ativas_total": len(_TRAVAS_SISTEMA_PADRAO) if '_TRAVAS_SISTEMA_PADRAO' in dir() else 0,
+        "travas_ativas_total": len(_TRAVAS_SISTEMA_PADRAO),
         "auditoria_live": {
             "perfumes_vazados": _perfumes_vazados_live,
             "brinquedos_vazados": _brinquedos_vazados_live,
@@ -1701,7 +1704,7 @@ def _carregar_backup_travas_arquivo():
         mtime = TRAVAS_BACKUP_PATH.stat().st_mtime
         if _TRAVAS_BACKUP_CACHE.get("mtime") == mtime and _TRAVAS_BACKUP_CACHE.get("dados") is not None:
             return _TRAVAS_BACKUP_CACHE["dados"]
-        bruto = json.loads(TRAVAS_BACKUP_PATH.read_text(encoding="utf-8") or "{}")
+        bruto = json.loads(TRAVAS_BACKUP_PATH.read_text(encoding="utf-8-sig") or "{}")
         if not isinstance(bruto, dict):
             bruto = {}
         _TRAVAS_BACKUP_CACHE["mtime"] = mtime
@@ -5224,6 +5227,8 @@ def _validar_url_online_disponivel_impl(url, timeout=6.0):
         return True, f"anti_bot_ou_timeout:{type(e).__name__}"
     if r.status_code in (404, 410):
         return False, f"http_{r.status_code}"
+    if r.status_code in (401, 403, 429):
+        return True, f"http_{r.status_code}_anti_bot"
     corpo = (r.text or "")[:120000].lower()
     for termo in TERMOS_PAGINA_INDISPONIVEL:
         if termo in corpo:
@@ -5920,19 +5925,28 @@ def enviar_oferta_blindada(
         return False
 
     conteudo_msg = str(caption or texto or "")
+    _canal_log = str(canal or origem or chat_id or "?").replace("\n", " ")[:60]
+    _titulo_log = str(titulo or conteudo_msg or "").replace("\n", " ")[:60]
+
+    def _fluxo_barrar(motivo):
+        log.info(
+            "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: %s",
+            _canal_log, _titulo_log, motivo,
+        )
+        return False
 
     # TRAVA v9.4: bloqueio de origem propria / loop (@Promos e grupos de destino)
     if _nome_eh_destino_bot(origem, canal):
         log.info("TRAVA AUTO-LEITURA (enviar_oferta_blindada): origem de grupo de destino ignorada (%s)", origem or canal)
-        return False
+        return _fluxo_barrar("origem_grupo_destino")
     if "(canal: @promos)" in normalizar(conteudo_msg):
         log.info("TRAVA AUTO-LEITURA (enviar_oferta_blindada): legenda de grupo de destino ignorada")
-        return False
+        return _fluxo_barrar("legenda_grupo_destino")
 
     # TRAVA OBRIGATORIA 1A: Bloqueio definitivo @EconoMister em qualquer campo
     if _esta_canal_banido(origem, canal, titulo, texto, caption, link):
         log.warning("TRAVA SAIDA: Bloqueado @EconoMister (origem=%s canal=%s)", origem, canal)
-        return False
+        return _fluxo_barrar("canal_banido")
 
     eh_teste_manual = str(origem or "").strip().lower() == "teste-manual"
 
@@ -5941,7 +5955,7 @@ def enviar_oferta_blindada(
         data_ok, motivo_data = _msg_data_valida_para_envio(msg_date)
         if not data_ok:
             log.info("TRAVA SAIDA: Mensagem descartada por data (%s) origem=%s", motivo_data, origem)
-            return False
+            return _fluxo_barrar("data_invalida:" + motivo_data)
 
     # Extracao auxiliar de titulo, preco e link para travas de validacao e dedup
     titulo_eff = str(titulo or "").strip()
@@ -5958,7 +5972,7 @@ def enviar_oferta_blindada(
         preco_num = None
     if not eh_teste_manual and (preco_num is None or not (preco_num > 0)):
         log.info("TRAVA PRECO OBRIGATORIO: oferta sem preco valido descartada (%s)", origem)
-        return False
+        return _fluxo_barrar("sem_preco_valido")
     link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
 
     # v9.6: filtro rapido em 0ms ANTES de qualquer HTTP (travas + dedup diario)
@@ -5978,7 +5992,7 @@ def enviar_oferta_blindada(
                 "TRAVA v9.4 bloqueada (rapido): %s - %s",
                 _motivo_early, titulo_eff[:80] if titulo_eff else "",
             )
-            return False
+            return _fluxo_barrar("trava:" + str(_motivo_early or "bloqueado"))
         if not _bloq_early:
             try:
                 titulo_eff = reagrupar_palavras_picotadas(titulo_eff, link_eff) or titulo_eff
@@ -5994,7 +6008,7 @@ def enviar_oferta_blindada(
                 "TRAVA JOGOS (saida rapida): bloqueado '%s' preco=%s origem=%s",
                 titulo_eff, preco_num, origem,
             )
-            return False
+            return _fluxo_barrar("jogos_midia_fisica")
         _bloq_saida_early, _motivo_saida_early = aplicar_filtros_dinamicos(
             _txt_saida_early, preco_num, None, chat_id=None
         )
@@ -6003,30 +6017,30 @@ def enviar_oferta_blindada(
                 "TRAVA DINAMICA (saida rapida): bloqueado '%s' (%s) origem=%s",
                 titulo_eff, _motivo_saida_early, origem,
             )
-            return False
+            return _fluxo_barrar(str(_motivo_saida_early or "filtro_dinamico"))
         if titulo_eff or link_eff:
             _canonical_early = _gerar_canonical_product_id(titulo_eff, link_eff)
             _chaves_early = _chaves_dedup_hoje(titulo_eff, link_eff, _canonical_early)
             if _chaves_early:
                 _permitido_early, _, _ = _enviados_hoje_consultar(_chaves_early, preco_num)
                 if not _permitido_early:
-                    return False
+                    return _fluxo_barrar("repetido_hoje_rapido")
 
     # v8.9: trava global de link - somente URL direta de produto em loja oficial
     titulo_antes_link = titulo_eff
     if not eh_teste_manual:
         if not link_eff:
             _registrar_link_bloqueado(origem, conteudo_msg, "sem_link_produto")
-            return False
+            return _fluxo_barrar("sem_link_produto")
         if _eh_url_telegram(link_eff):
             _registrar_link_bloqueado(origem, link_eff, "bloqueado_link_nao_resolvido")
-            return False
+            return _fluxo_barrar("link_telegram_nao_resolvido")
         if not _host_url(link_eff):
             _registrar_link_bloqueado(origem, link_eff, "sem_link_produto")
-            return False
+            return _fluxo_barrar("link_sem_host")
         link_direto = _limpar_link_para_envio(link_eff, origem=origem)
         if not link_direto or not _eh_link_produto_direto(link_direto):
-            return False
+            return _fluxo_barrar("link_nao_direto")
         if link_direto != link_eff:
             conteudo_msg = _substituir_link_no_conteudo(conteudo_msg, link_eff, link_direto)
         link_eff = link_direto
@@ -6050,7 +6064,7 @@ def enviar_oferta_blindada(
         bloqueado, motivo = validar_travas_e_bloqueios(titulo_eff, preco_num, _preco_orig_trava)
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
-            return False
+            return _fluxo_barrar("trava:" + str(motivo or "bloqueado"))
 
     # v8.7: trava de saida global - jogos bloqueados (so gratis) + filtros dinamicos obrigatorios
     if not eh_teste_manual:
@@ -6061,11 +6075,11 @@ def enviar_oferta_blindada(
             and not _jogo_pode_passar(_txt_trava_saida, preco_num)
         ):
             log.info("TRAVA JOGOS (saida): bloqueado '%s' preco=%s origem=%s", titulo_eff, preco_num, origem)
-            return False
+            return _fluxo_barrar("jogos_midia_fisica")
         _bloq_saida, _motivo_saida = aplicar_filtros_dinamicos(_txt_trava_saida, preco_num, None, chat_id=None)
         if _bloq_saida:
             log.info("TRAVA DINAMICA (saida): bloqueado '%s' (%s) origem=%s", titulo_eff, _motivo_saida, origem)
-            return False
+            return _fluxo_barrar(str(_motivo_saida or "filtro_dinamico"))
 
     # TRAVA OBRIGATORIA 3: Validacao online antes de disparar bug ou preco muito baixo
     if not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
@@ -6086,7 +6100,7 @@ def enviar_oferta_blindada(
                     "TRAVA ONLINE: Bug/oferta descartada (%s) url=%s origem=%s",
                     online_motivo, link_eff[:120], origem,
                 )
-                return False
+                return _fluxo_barrar("online:" + str(online_motivo))
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
     foto_bytes = None
@@ -6110,7 +6124,7 @@ def enviar_oferta_blindada(
     # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
     if not foto_bytes:
         log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
-        return False
+        return _fluxo_barrar("sem_foto_valida")
 
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
@@ -6135,12 +6149,12 @@ def enviar_oferta_blindada(
                 chat_id, canonical_id, preco_num, aliases=aliases_dedup
             )
             if not permitido:
-                return False
+                return _fluxo_barrar("dedup_persistente_hoje")
         permitido_hoje, msgs_hoje, chaves_hoje_antigas = _enviados_hoje_consultar(
             chaves_hoje, preco_num
         )
         if not permitido_hoje:
-            return False
+            return _fluxo_barrar("repetido_hoje")
         for chave_antiga in chaves_hoje_antigas:
             if chave_antiga not in chaves_antigas:
                 chaves_antigas.append(chave_antiga)
@@ -6196,17 +6210,25 @@ def enviar_oferta_blindada(
                 log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
                 _confirmar_dedup_envio(new_mid)
                 _registrar_oferta_postada_telemetria(conteudo_msg)
+                log.info(
+                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s",
+                    _canal_log, _titulo_log, new_mid,
+                )
                 return True
             log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
         except Exception as e:
             if envio_confirmado:
                 log.warning("Erro pos-envio sendPhoto (%s): %s", origem, e)
+                log.info(
+                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=confirmado",
+                    _canal_log, _titulo_log,
+                )
                 return True
             log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
     # v9.8: sem fallback de texto puro (Lei Petrea 4); se a foto falhar, cancela e descarta.
     _cancelar_dedup_envio()
-    return False
+    return _fluxo_barrar("falha_envio_telegram")
 
 
 def formatar_preco(preco):
@@ -9220,17 +9242,28 @@ def _buscar_pelando_api_feed(max_items=40):
         loja_txt = f"{loja_obj.get('name') or ''} {titulo}"
         loja = _detectar_loja_oferta(loja_txt)
         texto = _montar_texto_card(titulo, valores, "", loja)
-        foto = deal.get("image") or deal.get("thumbnail") or ""
-        if isinstance(foto, dict):
-            foto = foto.get("url") or foto.get("src") or ""
+        foto = ""
+        for chave_img in ("imageUrl", "image", "thumbnail", "imageSrcset"):
+            valor_img = deal.get(chave_img)
+            if isinstance(valor_img, list) and valor_img:
+                ultimo = valor_img[-1]
+                valor_img = ultimo.get("url") if isinstance(ultimo, dict) else ultimo
+            if isinstance(valor_img, dict):
+                valor_img = valor_img.get("url") or valor_img.get("src") or ""
+            if isinstance(valor_img, str) and valor_img.strip():
+                foto = valor_img.strip()
+                break
+        link_deal = str(deal.get("sourceUrl") or "").strip()
+        if not link_deal.startswith(("http://", "https://")) or "pelando.com" in urlparse(link_deal).netloc.lower():
+            link_deal = f"https://www.pelando.com.br/d/{slug}"
         itens.append({
             "texto": texto,
             "titulo": titulo,
             "preco": preco,
-            "link": f"https://www.pelando.com.br/d/{slug}",
+            "link": link_deal,
             "link_cupom": "",
             "cupom": "",
-            "foto": str(foto or "").strip() or None,
+            "foto": foto or None,
             "origem": "Pelando",
             "canal": "Fonte: Pelando",
             "loja": loja,
@@ -10359,9 +10392,9 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
         ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_items)),
         ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_items)),
     ]
-    timeouts = {nome: 4.0 for nome, _fn in fontes}
-    timeouts["KaBuM!"] = 5.0
-    timeouts["Mercado Livre"] = 5.0
+    timeouts = {nome: 9.0 for nome, _fn in fontes}
+    timeouts["KaBuM!"] = 12.0
+    timeouts["Mercado Livre"] = 12.0
     try:
         return asyncio.run(_buscar_ofertas_ciclo_rapido_async(fontes, timeouts))
     except Exception as e:
@@ -10703,9 +10736,9 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_por_fonte)),
             ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_por_fonte)),
         ]
-        timeouts = {nome: 4.0 for nome, _fn in fontes}
-        timeouts["KaBuM!"] = 5.0
-        timeouts["Mercado Livre"] = 5.0
+        timeouts = {nome: 9.0 for nome, _fn in fontes}
+        timeouts["KaBuM!"] = 12.0
+        timeouts["Mercado Livre"] = 12.0
     por_fonte = {
         nome: {
             "coletadas": 0,

@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v10.0"
+BOT_VERSION = "v10.1"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -281,7 +281,7 @@ def _carregar_backup_travas_mon():
         mtime = TRAVAS_BACKUP_PATH_MON.stat().st_mtime
         if _TRAVAS_BACKUP_CACHE_MON.get("mtime") == mtime and _TRAVAS_BACKUP_CACHE_MON.get("dados") is not None:
             return _TRAVAS_BACKUP_CACHE_MON["dados"]
-        bruto = json.loads(TRAVAS_BACKUP_PATH_MON.read_text(encoding="utf-8") or "{}")
+        bruto = json.loads(TRAVAS_BACKUP_PATH_MON.read_text(encoding="utf-8-sig") or "{}")
         if not isinstance(bruto, dict):
             bruto = {}
         _TRAVAS_BACKUP_CACHE_MON["mtime"] = mtime
