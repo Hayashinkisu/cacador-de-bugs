@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v10.3"
+BOT_VERSION = "v10.4"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -589,7 +589,9 @@ def carregar_config():
 
     categorias_brutas = dados.get("categorias")
     if not isinstance(categorias_brutas, list):
-        raise ValueError("config.json deve conter uma lista em 'categorias'")
+        categorias_brutas = dados.get("ml_categorias_cobertura")
+    if not isinstance(categorias_brutas, list):
+        categorias_brutas = []
 
     categorias = []
     for item in categorias_brutas:
@@ -603,7 +605,7 @@ def carregar_config():
         categorias.append({"id": category_id, "nome": nome})
 
     if not categorias:
-        raise ValueError("Nenhuma categoria válida encontrada em config.json")
+        categorias = [{"id": "MLB1000", "nome": "Eletrônicos"}]
 
     config = {"categorias": categorias}
     for chave, padrao in PADROES_CONFIG.items():
@@ -967,6 +969,27 @@ def _titulo_casa_trava_sistema(titulo, normal=None):
             return True
     return False
 
+PRECO_MAXIMO_NORMAL_MON = 2000.0
+PRECO_MAXIMO_NOTEBOOK_MON = 5000.0
+_TERMOS_NOTEBOOK_COMPUTADOR_MON = (
+    "notebook", "notebooks", "laptop", "laptops", "macbook", "chromebook",
+    "computador", "computadores", "desktop", "pc gamer", "all in one", "mini pc",
+    "mac mini", "mac studio", "ideapad", "vivobook", "thinkpad", "inspiron",
+    "aspire", "zenbook", "galaxy book", "nitro",
+)
+
+
+def _eh_notebook_ou_computador_mon(texto):
+    tn = re.sub(r"[^a-z0-9]+", " ", normalizar(texto)).strip()
+    if not tn:
+        return False
+    for termo in _TERMOS_NOTEBOOK_COMPUTADOR_MON:
+        t = re.sub(r"[^a-z0-9]+", " ", normalizar(termo)).strip()
+        if t and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?:s|es)?(?![a-z0-9])", tn):
+            return True
+    return False
+
+
 def preco_dentro_limite(titulo, preco):
     _, limite = classificar_regras(titulo)
     if limite is None:
@@ -996,15 +1019,13 @@ def aceitar_oferta(item, desconto=None):
         economia = original - preco
 
     normal = normalizar(titulo)
-    eh_notebook = any(termo in normal for termo in ("notebook", "laptop"))
-    if preco > 3000.0:
-        if not eh_notebook:
+    eh_notebook = _eh_notebook_ou_computador_mon(titulo)
+    bug60 = desconto is not None and desconto + 1e-9 >= 60.0
+    if eh_notebook:
+        if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return None
-        if not (
-            (desconto is not None and desconto >= 50)
-            or (economia is not None and economia >= 1500.0)
-        ):
-            return None
+    elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9 and not bug60:
+        return None
 
     # --- MODOS DE TRAVA "SÓ BUG" ---
     # Verificar categorias restritas com limites de preço
@@ -1048,7 +1069,7 @@ def aceitar_oferta(item, desconto=None):
     
     promocao_geral_livre = not (prioridade or limite is not None or trava_sistema)
 
-    if promocao_geral_livre:
+    if promocao_geral_livre or eh_notebook:
         if PRECO_ORIGINAL_MINIMO > 0 and (original is None or original < PRECO_ORIGINAL_MINIMO):
             return None
         if DESCONTO_GERAL_MINIMO > 0 and (desconto is None or desconto + 1e-9 < DESCONTO_GERAL_MINIMO):
@@ -1061,12 +1082,13 @@ def aceitar_oferta(item, desconto=None):
             return None
 
     if prioridade:
-        if (
+        criterio_prioridade = (
             bug
             or (desconto is not None and desconto >= DESCONTO_PRIORIDADE_NOTEBOOK)
             or (economia is not None and economia >= ECONOMIA_PRIORIDADE_NOTEBOOK)
-        ):
-            item["prioridade_maxima"] = True
+        )
+        if eh_notebook or criterio_prioridade:
+            item["prioridade_maxima"] = bool(criterio_prioridade)
             item["desconto_real"] = desconto
             return item
         return None
@@ -1670,13 +1692,13 @@ def _contexto_e_medida_ou_capacidade(contexto_texto):
     # Tela/Dimensao: pol, polegadas, inch, mm, cm, m, km
     palavras_tela = ["pol", "polegadas", "inch", "mm", "cm", "m", "km"]
     for p in palavras_tela:
-        if re.search(rf"(?<![a-z0-9]){re.escape}(p)(?![a-z0-9])", t):
+        if re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", t):
             return True
     
     # Peso/Volume: g, kg, mg, ml, l, litro, litros
     palavras_peso = ["g", "kg", "mg", "ml", "l", "litro", "litros"]
     for p in palavras_peso:
-        if re.search(rf"\b\d+\s*{re.escape}(p)\b", t):
+        if re.search(rf"\b\d+\s*{re.escape(p)}\b", t):
             return True
         if f" {p} " in t or f"{p} " in t:
             return True
@@ -1716,7 +1738,13 @@ def _remover_preco_unitario(texto):
     # v10.0: remove medidas em polegadas (6,59" / 6.59 pol / 6,59 polegadas)
     num_pol = r"[0-9]{1,3}(?:\.[0-9]{3})*(?:[.,][0-9]{1,2})?"
     t = re.sub(
-        rf"(?i)(?<![\d.,])(?:{num_pol})\s*(?:\"|”|''|pol\b|polegadas?\b|inch\b)",
+        rf"(?i)(?<![\d.,])(?:{num_pol})\s*(?:\"|”|″|''|pol\b|polegadas?\b|inch\b)",
+        " ",
+        t,
+    )
+    # v10.4: remove medidas tecnicas (Hz, GB, TB, mAh, W, V, mm, cm, kg, ml, g, l)
+    t = re.sub(
+        rf"(?i)(?<![a-z0-9.,])(?:{num_pol})\s*(?:ghz|mhz|khz|hz|tb|gb|mb|mah|mm|cm|kg|ml|litros?|gramas?|watts?|kw|volts?|w|v|g|l)(?![a-z0-9])",
         " ",
         t,
     )
@@ -3644,8 +3672,10 @@ def _limpar_titulo_monitor(titulo):
     for rg in lixo:
         t = re.sub(rg, " ", t)
     t = re.sub(r"\s+", " ", t).strip(" -|")
+    t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t).strip(" -|:;,.")
     # v9.8: titulo picotado - agrupa palavras quebradas (And roid -> Android, Fech adura -> Fechadura)
     t = _juntar_palavras_picotadas_mon(t)
+    t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t).strip(" -|:;,.")
     return re.sub(r"\s+", " ", t).strip(" -|")
 
 
@@ -3963,7 +3993,8 @@ def enviar_oferta_blindada(
 
     # v9.6: travas e repeticao do dia ANTES de resolver link, buscar titulo ou imagem
     bloq_trava, motivo_trava = validar_travas_e_bloqueios(
-        titulo_val, preco_val, preco_orig_val
+        titulo_val, preco_val, preco_orig_val,
+        origem=origem, texto_completo=texto_puro,
     )
     if bloq_trava:
         print(
@@ -4014,7 +4045,8 @@ def enviar_oferta_blindada(
 
     # Segunda validacao rapida (sem HTTP extra) com titulo/link final canonico
     bloq_trava, motivo_trava = validar_travas_e_bloqueios(
-        titulo_val, preco_val, preco_orig_val
+        titulo_val, preco_val, preco_orig_val,
+        origem=origem, texto_completo=texto_puro,
     )
     if bloq_trava:
         print(
@@ -4168,14 +4200,12 @@ def enviar_oferta_blindada(
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
-    import telegram.error as tg_error
-
     if not imagem:
         print("[DESCARTADO] monitor.py: envio sem foto bloqueado (Lei Petrea 4).", file=sys.stderr)
         return None
 
     def _enviar_simples():
-        """v9.8: Lei Petrea 4 - envia SO foto; sem fallback de texto puro."""
+        """v10.4: envia foto; se falhar, tenta upload e por fim fallback sendMessage HTML."""
         mid = enviar_telegram_api(
             token,
             "sendPhoto",
@@ -4195,7 +4225,17 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
             mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
             if mid:
                 return mid
-        return None
+        # v10.4: fallback send_message se o envio com foto falhar
+        return enviar_telegram_api(
+            token,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": texto,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
 
     # Retry real para HTTP 429 / retry_after do Telegram
     for tentativa in range(3):
@@ -4838,114 +4878,88 @@ async def coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT):
 
 def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
     saida = saida if saida is not None else {"total": [], "ate": [], "acima": [], "bug": []}
+    for chave in ("total", "ate", "acima", "bug"):
+        saida.setdefault(chave, [])
+    vistos = set()
 
     def _norm(t):
         return _limpar_sufixo_regra_trava_mon(str(t or "")).strip()
 
-    def _adicionar_unico(lista, termo, tag):
-        tn = _norm(termo)
-        if not tn:
-            return
-        key = (tag, tn) if tn else None
-        if key in vistos:
-            return
-        vistos.add(key)
-        if tag == "ate":
-            try:
-                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
-            except (TypeError, ValueError):
-                valor = None
-            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
-        elif tag == "acima":
-            try:
-                valor = float(entrada.get("valor")) if isinstance(entrada, dict) and entrada.get("valor") is not None else None
-            except (TypeError, ValueError):
-                valor = None
-            lista.append({"termo": termo, "valor": valor, "ativo": bool(entrada.get("ativo", True)) if isinstance(entrada, dict) else True})
-        else:
-            lista.append(termo)
+    def _chave(t):
+        return re.sub(r"[^a-z0-9]+", " ", normalizar(_norm(t))).strip()
 
-    # 1) Carregar base unificada (backup + padrao sistema) independentemente de objeto
+    def _add_total(t):
+        tn = _norm(t)
+        k = _chave(tn)
+        if tn and ("total", k) not in vistos:
+            vistos.add(("total", k))
+            saida["total"].append(tn)
+
+    def _add_limite(lista_nome, entrada):
+        if isinstance(entrada, dict):
+            termo = _norm(entrada.get("termo") or entrada.get("item") or "")
+            valor = entrada.get("valor") if entrada.get("valor") is not None else entrada.get("limite")
+            ativo = bool(entrada.get("ativo", True))
+        else:
+            termo = _norm(entrada)
+            valor = None
+            ativo = True
+        k = _chave(termo)
+        if not k or (lista_nome, k) in vistos:
+            return
+        vistos.add((lista_nome, k))
+        saida[lista_nome].append({"termo": termo, "valor": valor, "ativo": ativo})
+
+    def _add_bug(t):
+        tn = _norm(t)
+        k = _chave(tn)
+        if tn and ("bug", k) not in vistos:
+            vistos.add(("bug", k))
+            saida["bug"].append(tn)
+
+    def _consumir(objeto_atual):
+        if isinstance(objeto_atual, dict):
+            for t in objeto_atual.get("bloqueados_total") or []:
+                _add_total(t.get("termo") or t.get("item") or "" if isinstance(t, dict) else t)
+            for entrada in objeto_atual.get("bloqueados_ate") or []:
+                _add_limite("ate", entrada)
+            for entrada in objeto_atual.get("bloqueados_acima") or []:
+                _add_limite("acima", entrada)
+            for t in objeto_atual.get("travas_so_bug") or []:
+                _add_bug(t.get("termo") or t.get("item") or "" if isinstance(t, dict) else t)
+            for t in objeto_atual.get("so_bug") or []:
+                _add_bug(t.get("termo") or t.get("item") or "" if isinstance(t, dict) else t)
+            for t in objeto_atual.get("bug") or []:
+                _add_bug(t)
+            for chave, valor in objeto_atual.items():
+                if chave in ("bloqueados_total", "bloqueados_ate", "bloqueados_acima", "travas_so_bug", "so_bug", "bug"):
+                    continue
+                if isinstance(valor, (dict, list)):
+                    _consumir(valor)
+        elif isinstance(objeto_atual, list):
+            for item in objeto_atual:
+                _consumir(item)
+
     try:
         base = _listas_travas_unificadas_mon()
-        for t in base.get("total") or []:
-            if t not in saida["total"]:
-                saida["total"].append(t)
-        for entrada in (base.get("ate") or []) + (base.get("acima") or []):
-            if isinstance(entrada, dict):
-                termo = entrada.get("termo") or entrada.get("item") or ""
-                valor = entrada.get("valor")
-                ativo = entrada.get("ativo", True)
-            else:
-                termo = entrada
-                valor = None
-                ativo = True
-            if termo and termo not in saida["ate"] and termo not in saida["acima"]:
-                if tag == "ate":
-                    saida["ate"].append({"termo": termo, "valor": valor, "ativo": ativo})
-                else:
-                    saida["acima"].append({"termo": termo, "valor": valor, "ativo": ativo})
-        for t in base.get("so_bug") or []:
-            if t not in saida["bug"]:
-                saida["bug"].append(t)
+        _consumir({
+            "bloqueados_total": base.get("total") or [],
+            "bloqueados_ate": base.get("ate") or [],
+            "bloqueados_acima": base.get("acima") or [],
+            "travas_so_bug": base.get("so_bug") or [],
+        })
     except Exception:
         pass
 
-    # 2) Processar objeto adicional se fornecido (compatibilidade)
-    vistos = set()
-    if objeto is not None:
-        if isinstance(objeto, dict):
-            for chave, valor in objeto.items():
-                if chave == "bloqueados_total" and isinstance(valor, list):
-                    for item in valor:
-                        t = _norm(item)
-                        if t and t not in [_norm(x) for x in saida["total"]]:
-                            saida["total"].append(item)
-                elif chave == "bloqueados_ate" and isinstance(valor, list):
-                    for item in valor:
-                        if isinstance(item, dict):
-                            t = _norm(item.get("termo") or item.get("item") or "")
-                            v = item.get("valor")
-                            a = item.get("ativo", True)
-                        else:
-                            t = _norm(item)
-                            v = None
-                            a = True
-                        if t and t not in [_norm(x) for x in saida["ate"]]:
-                            saida["ate"].append({"termo": t, "valor": v, "ativo": a})
-                elif chave == "bloqueados_acima" and isinstance(valor, list):
-                    for item in valor:
-                        if isinstance(item, dict):
-                            t = _norm(item.get("termo") or item.get("item") or "")
-                            v = item.get("valor")
-                            a = item.get("ativo", True)
-                        else:
-                            t = _norm(item)
-                            v = None
-                            a = True
-                        if t and t not in [_norm(x) for x in saida["acima"]]:
-                            saida["acima"].append({"termo": t, "valor": v, "ativo": a})
-                elif chave == "travas_so_bug" and isinstance(valor, list):
-                    for item in valor:
-                        t = _norm(item)
-                        if t and t not in [_norm(x) for x in saida["bug"]]:
-                            saida["bug"].append(item)
-                else:
-                    _kabum_listas_filtros_dinamicos(valor, saida)
-        elif isinstance(objeto, list):
-            for valor in objeto:
-                _kabum_listas_filtros_dinamicos(valor, saida)
-
-    # 3) Adicionar travas padrao sistema se ainda nao adicionadas
     for padrao in TRAVAS_SISTEMA_PADRAO:
         termo = padrao.get("termo")
-        tn = _norm(termo)
         if padrao.get("modo") == "ate":
-            if not any(_norm(x.get("termo")) == tn for x in saida["ate"]):
-                saida["ate"].append({"termo": termo, "valor": padrao.get("valor"), "ativo": True})
+            _add_limite("ate", {"termo": termo, "valor": padrao.get("valor"), "ativo": True})
         else:
-            if not any(_norm(x) == tn for x in saida["bug"]):
-                saida["bug"].append(termo)
+            _add_bug(termo)
+
+    if objeto is not None:
+        _consumir(objeto)
 
     return saida
 
@@ -5143,7 +5157,7 @@ def _eh_bebida_comida_mon(texto):
 
 def _eh_roupa_time_mon(texto):
     tn = _norm_so_bug_mon(texto)
-    if re.search(r"(?<![a-z0-9])camis(?:a|eta)(?![a-z0-9])", tn):
+    if re.search(r"(?<![a-z0-9])camis(?:a|as|eta|etas)(?![a-z0-9])", tn):
         if re.search(r"(?<![a-z0-9])(?:time|torcedor|torcedora|selecao|selecoes|clube|futebol|jersey|brasil|argentina)(?![a-z0-9])", tn):
             return True
     return False
@@ -5262,17 +5276,106 @@ def _travas_teto_por_numero_mon(titulo, preco):
     return False, None
 
 
-def validar_travas_e_bloqueios(titulo, preco, preco_original=None, categoria=None):
+_PREFIXOS_REPETIDOS_RE_MON = re.compile(
+    r"^\s*(?:(?:promo[cç][ãa]o|promo|promos|oferta|ofertas|bug|rel[âa]mpago|corre|achadinhos?|achados?|alertas?|canal|grupo)\s*[:|\-–—]\s*)+",
+    re.IGNORECASE,
+)
+_ASSINATURAS_INTERNAS_ANTI_LOOP_MON = (
+    "oferta encontrada", "alerta de bug encontrado", "alerta prioritario",
+    "cupons ativos encontrados", "cupom ativo encontrado", "backup_filtros_dinamicos",
+    "backup filtros dinamicos", "(canal:", "status=enviado", "status=barrado",
+)
+
+
+def _limpar_prefixos_repetidos_mon(texto):
+    t = str(texto or "")
+    if not t:
+        return ""
+    for _ in range(6):
+        novo = _PREFIXOS_REPETIDOS_RE_MON.sub("", t).strip()
+        if novo == t:
+            break
+        t = novo
+    t = re.sub(r"(?i)\s*(?:via|por|fonte|canal|cr[eé]ditos?|atribui[çc][ãa]o)?\s*@\s*promos(?: doidas?)?\b", " ", t)
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    return t
+
+
+def _validar_anti_loop_mon(texto="", origem="", canal="", titulo="", msg=None):
+    """Lei 3: bloqueia loops, destino, event.out, sender_id==me.id e assinaturas internas."""
+    if _nome_eh_destino_bot_mon(origem, canal, titulo):
+        return True, "anti_loop_destino"
+    if msg is not None:
+        if getattr(msg, "out", False):
+            return True, "anti_loop_event_out"
+        remetente = getattr(msg, "sender_id", None) or getattr(msg, "from_id", None)
+        remetente = getattr(remetente, "user_id", remetente)
+        conta = globals().get("_CONTA_LOGADA_ID")
+        try:
+            if remetente is not None and conta is not None and int(remetente) == int(conta):
+                return True, "anti_loop_sender_id"
+        except (TypeError, ValueError):
+            pass
+    base = normalizar(f"{texto or ''} {titulo or ''}")
+    if not base:
+        return False, None
+    if "(canal: @promos)" in base:
+        return True, "anti_loop_legenda_promos"
+    base_limpo = normalizar(_limpar_prefixos_repetidos_mon(f"{texto or ''} {titulo or ''}"))
+    for marcador in _ASSINATURAS_INTERNAS_ANTI_LOOP_MON:
+        m = normalizar(marcador)
+        if m in base or m in base_limpo:
+            return True, "anti_loop_assinatura_interna"
+    return False, None
+
+
+def _eh_tv_categoria_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    if "tv box" in tn or "tv stick" in tn or "suporte para tv" in tn or "suporte de tv" in tn:
+        return False
+    return re.search(r"(?<![a-z0-9])(?:smart\s*tv|smarttv|televisao|televisor|tv)(?![a-z0-9])", tn) is not None
+
+
+def validar_travas_e_bloqueios(
+    titulo, preco, preco_original=None, categoria=None,
+    origem=None, canal=None, msg=None, texto_completo=None,
+):
+    """Funcao unica obrigatoria: decide se uma oferta pode ser enviada (monitor.py).
+
+    Precedencia: anti-loop > notebook <= 5000 > bug >= 60% > teto normal <= 2000 +
+    travas (BLOQUEIO_TOTAL > SO_BUG > menor MAX_PRECO, fail-closed) > camisa time > SO_BUG.
+    """
     texto = str(titulo or "").strip()
     if not texto:
         return True, "sem_titulo"
+    texto_full = f"{texto} {str(texto_completo or '')}".strip()
+
+    bloq_loop, motivo_loop = _validar_anti_loop_mon(
+        texto_full, origem=origem, canal=canal, titulo=texto, msg=msg
+    )
+    if bloq_loop:
+        return True, motivo_loop or "anti_loop"
+
+    p = para_numero(preco)
+    eh_notebook = _eh_notebook_ou_computador_mon(texto_full)
+    if eh_notebook and p is not None and p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
+        return True, "notebook_computador_acima_5000"
+
     # Rota expressa: bug real comprovado >= 60% OFF (preco original e atual numericos validos)
-    if _desconto_bug_comprovado_mon(texto, preco, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
+    if _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
         return False, None
-    bloq_num, motivo_num = _travas_teto_por_numero_mon(texto, preco)
+
+    if not eh_notebook and p is not None and p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
+        return True, "teto_geral_2000"
+
+    bloq_num, motivo_num = _travas_teto_por_numero_mon(texto_full, p)
     if bloq_num:
         return True, motivo_num or "bloqueado_ate_atingir_valor"
-    passa, motivo = _kabum_passa_travas({"title": texto, "price": preco, "original_price": preco_original})
+    passa, motivo = _kabum_passa_travas({
+        "title": texto_full, "price": p, "original_price": preco_original,
+    })
     if not passa:
         return True, motivo or "bloqueado_trava_so_bug"
     return False, None
@@ -5286,38 +5389,25 @@ def _kabum_passa_travas(item):
     if titulo_ignorado(titulo) or titulo_generico(titulo):
         return False, "titulo_ignorado"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
-    # Rota expressa: bug real comprovado >= 60% OFF passa antes das travas (so anti-loop/dedup acima)
+    # Rota expressa: bug real comprovado >= 60% OFF passa antes das travas
     if _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
         return True, None
-    cat_so_bug = _categoria_so_bug_ampliada_mon(titulo)
-    if cat_so_bug:
-        return False, f"so_bug_sem_bug_{cat_so_bug}"
-    if _eh_roupa_time_mon(titulo):
-        return False, "camisa_time_sem_bug_60"
-    if _kabum_termo_combina("brinquedo", texto_norm):
-        original_brinq = para_numero(item.get("original_price"))
-        desconto_brinq = para_numero(item.get("discount"))
-        if desconto_brinq is None and original_brinq is not None and original_brinq > preco > 0:
-            desconto_brinq = (original_brinq - preco) / original_brinq * 100.0
-        if desconto_brinq is None or desconto_brinq < LIMIAR_DESCONTO_SO_BUG_MONITOR:
-            return False, "bloqueado_trava_so_bug"
-    if not preco_dentro_limite(titulo, preco):
-        return False, "limite_categoria"
+
+    eh_notebook = _eh_notebook_ou_computador_mon(titulo)
+    if eh_notebook:
+        if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
+            return False, "notebook_computador_acima_5000"
+    elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9:
+        return False, "teto_geral_2000"
+
     filtros = _kabum_listas_filtros_dinamicos()
+
+    # BLOQUEIO_TOTAL tem a maior precedencia
     for termo in filtros.get("total") or []:
         if _kabum_termo_combina(termo, texto_norm):
             return False, "bloqueado_total"
-    for entrada in list(filtros.get("ate") or []) + list(filtros.get("acima") or []):
-        if not isinstance(entrada, dict):
-            continue
-        if entrada.get("ativo") is False:
-            continue
-        termo = entrada.get("termo") or ""
-        if not _kabum_termo_combina(termo, texto_norm):
-            continue
-        limite = _kabum_float(entrada.get("valor"))
-        if limite is None or preco > limite + 1e-9:
-            return False, "bloqueado_ate_atingir_valor"
+
+    # SO_BUG (travas de usuario/sistema) antes de MAX_PRECO
     for termo in filtros.get("bug") or []:
         if not _kabum_termo_combina(termo, texto_norm):
             continue
@@ -5329,8 +5419,38 @@ def _kabum_passa_travas(item):
         desconto = para_numero(item.get("discount"))
         if desconto is None and original is not None and original > preco > 0:
             desconto = (original - preco) / original * 100.0
-        if desconto is None or desconto < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+        if desconto is None or desconto + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
             return False, "bloqueado_trava_so_bug"
+
+    cat_so_bug = _categoria_so_bug_ampliada_mon(titulo)
+    if cat_so_bug:
+        return False, f"so_bug_sem_bug_{cat_so_bug}"
+    if _eh_roupa_time_mon(titulo):
+        return False, "camisa_time_sem_bug_60"
+    if _kabum_termo_combina("brinquedo", texto_norm):
+        original_brinq = para_numero(item.get("original_price"))
+        desconto_brinq = para_numero(item.get("discount"))
+        if desconto_brinq is None and original_brinq is not None and original_brinq > preco > 0:
+            desconto_brinq = (original_brinq - preco) / original_brinq * 100.0
+        if desconto_brinq is None or desconto_brinq + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return False, "bloqueado_trava_so_bug"
+
+    # MAX_PRECO: categoria (TV 1000) e filtros (fail-closed em limite invalido)
+    if not preco_dentro_limite(titulo, preco):
+        return False, "limite_categoria"
+    if _eh_tv_categoria_mon(titulo) and preco > 1000.0 + 1e-9:
+        return False, "teto_tv_1000"
+    for entrada in list(filtros.get("ate") or []) + list(filtros.get("acima") or []):
+        if not isinstance(entrada, dict):
+            continue
+        if entrada.get("ativo") is False:
+            continue
+        termo = entrada.get("termo") or ""
+        if not termo or not _kabum_termo_combina(termo, texto_norm):
+            continue
+        limite = _kabum_float(entrada.get("valor"))
+        if limite is None or preco > limite + 1e-9:
+            return False, "bloqueado_ate_atingir_valor"
     return True, None
 
 

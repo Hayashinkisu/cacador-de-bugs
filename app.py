@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.3"
+BOT_VERSION = "v10.4"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -985,12 +985,6 @@ def _desconto_comprovado_oferta(titulo, preco, preco_original=None):
                 referencias.append(antigo)
     except Exception:
         pass
-    try:
-        for _pos, v in _extrair_todos_precos(texto):
-            if v and float(v) > p:
-                referencias.append(float(v))
-    except Exception:
-        pass
     if not referencias:
         return 0.0
     ref = max(referencias)
@@ -1193,7 +1187,7 @@ def _eh_roupa_time_torcedor(texto):
     t = _normalizar_para_termos(texto)
     if not t:
         return False
-    if re.search(r"(?<![a-z0-9])camis(?:a|eta)(?![a-z0-9])", t):
+    if re.search(r"(?<![a-z0-9])camis(?:a|as|eta|etas)(?![a-z0-9])", t):
         if re.search(
             r"(?<![a-z0-9])(?:time|torcedor|torcedora|selecao|selecoes|clube|futebol|jersey|brasil|argentina)(?![a-z0-9])",
             t,
@@ -1370,20 +1364,42 @@ def _eh_bug_ou_desconto_60(texto, preco, preco_original=None):
     return False, None
 
 
+def _limite_preco_normal():
+    try:
+        valor = float(CONFIG.get("preco_maximo", 2000) or 2000)
+        return valor if valor > 0 else 2000.0
+    except (TypeError, ValueError):
+        return 2000.0
+
+
+def _limite_preco_notebook():
+    for chave in ("preco_maximo_notebook", "preco_maximo_loq"):
+        try:
+            valor = CONFIG.get(chave)
+            if valor is not None and str(valor).strip() != "":
+                numero = float(valor)
+                if numero > 0:
+                    return numero
+        except (TypeError, ValueError):
+            continue
+    return 5000.0
+
+
 def validar_travas_e_bloqueios(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None,
 ):
     """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
 
-    Ordem fixa:
+    Precedencia fixa:
       1) anti-loop (Lei 3)
-      2) excecao notebooks/computadores ate R$ 5.000
-      3) bug real comprovado >= 60% OFF (rota expressa)
-      4) tetos por categoria (TV R$ 1.000; perfume R$ 100; geral R$ 4.000)
-      5) roupa de time/torcedor/selecao so com bug >= 60% OFF
-      6) SO_BUG consolidado (caixa de som, drone, geladeira, celular, brinquedos)
-      7) travas/dedup diaria seguem no fluxo centralizado
+      2) excecao notebooks/computadores ate R$ 5.000 (acima bloqueia)
+      3) bug real comprovado >= 60% OFF (rota expressa, anti-loop ja aplicado)
+      4) teto geral de produtos normais (<= R$ 2.000) + travas de categoria/modo
+         (BLOQUEIO_TOTAL > SO_BUG > menor MAX_PRECO, fail-closed)
+      5) roupa de time/torcedor/selecao so com bug real >= 60% OFF
+      6) SO_BUG consolidado (cafe consumivel, pet, bebidas/comida, dispositivos/optica, etc.)
+      7) dedup diaria segue no fluxo centralizado
 
     Retorna (bloqueado: bool, motivo: str|None).
     """
@@ -1398,32 +1414,6 @@ def validar_travas_e_bloqueios(
     if bloq_loop:
         return True, motivo_loop or "anti_loop"
 
-    try:
-        if _filtro_em_override(texto):
-            return False, None
-    except Exception:
-        pass
-
-    bug60, _desconto_pct, _preco_orig_num, _preco_atual_num = _desconto_bug_comprovado(
-        texto_limpo, preco, preco_original
-    )
-
-    # 2) Excecao Notebooks e Computadores ate R$ 5.000
-    if _eh_notebook_ou_computador(texto_limpo):
-        if preco is None:
-            return False, None
-        try:
-            p_nb = float(preco)
-        except (TypeError, ValueError):
-            return False, None
-        if p_nb <= 5000.0 + 1e-9:
-            return False, None
-        return True, "notebook_computador_acima_5000"
-
-    # 3) Bug real comprovado >= 60% OFF: rota expressa, so anti-loop acima
-    if bug60:
-        return False, None
-
     preco_para_travas = None
     try:
         if preco is not None:
@@ -1431,33 +1421,83 @@ def validar_travas_e_bloqueios(
     except (TypeError, ValueError):
         preco_para_travas = None
 
-    # 4) Tetos por categoria
+    bug60, _desconto_pct, _preco_orig_num, _preco_atual_num = _desconto_bug_comprovado(
+        texto_limpo, preco_para_travas, preco_original
+    )
+
+    # 2) Excecao Notebooks e Computadores ate R$ 5.000 (acima bloqueia sempre)
+    eh_notebook = _eh_notebook_ou_computador(texto_limpo)
+    if eh_notebook and preco_para_travas is not None:
+        if preco_para_travas > _limite_preco_notebook() + 1e-9:
+            return True, "notebook_computador_acima_5000"
+
+    # 3) Bug real comprovado >= 60% OFF: rota expressa, so anti-loop e teto notebook acima
+    if bug60:
+        return False, None
+
+    # 4) Teto geral de produtos normais (<= R$ 2.000)
+    if not eh_notebook and preco_para_travas is not None:
+        if preco_para_travas > _limite_preco_normal() + 1e-9:
+            return True, "teto_geral_2000"
+
+    # Override explicito do usuario no painel (nao fura anti-loop/teto/notebook/bug)
+    try:
+        if _filtro_em_override(texto):
+            return False, None
+    except Exception:
+        pass
+
+    try:
+        unificado = _listas_travas_unificadas()
+    except Exception:
+        unificado = {}
+
+    # 4a) BLOQUEIO_TOTAL (maior precedencia)
+    for termo in unificado.get("total") or []:
+        termo_limpo = _limpar_sufixo_regra_trava(str(termo or ""))
+        if re.match(
+            r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
+            termo_limpo,
+        ):
+            continue
+        if _contem_termo(texto_limpo, [termo]):
+            return True, "bloqueado_total"
+
+    # 4b) SO_BUG (travas de usuario/sistema) antes de MAX_PRECO
+    for termo in unificado.get("so_bug") or []:
+        if not _contem_termo(texto_limpo, [termo]):
+            continue
+        if preco_para_travas is None:
+            return True, "bloqueado_trava_so_bug"
+        bloq_bug, motivo_bug = _validar_trava_so_bug_termo(
+            texto_limpo, termo, preco_para_travas, preco_original
+        )
+        if bloq_bug:
+            return True, motivo_bug or "bloqueado_trava_so_bug"
+
+    trava = _trava_sistema_do_titulo(texto_limpo)
+    if trava and str(trava.get("modo") or "").strip().lower() != "ate":
+        termo_trava = _normalizar_para_termos(trava.get("termo"))
+        if preco_para_travas is None or preco_para_travas <= 0:
+            return True, "bloqueado_trava_so_bug"
+        if "placa mae" in termo_trava and preco_para_travas > PRECO_MAX_PLACA_MAE:
+            return True, "bloqueado_trava_so_bug_placa_mae"
+        if "ar condicionado" in termo_trava and preco_para_travas > PRECO_MAX_AR_CONDICIONADO:
+            return True, "bloqueado_trava_so_bug_ar_condicionado"
+        desconto = _desconto_comprovado_oferta(texto_limpo, preco_para_travas, preco_original)
+        if desconto + 1e-9 < LIMIAR_DESCONTO_SO_BUG:
+            return True, "bloqueado_trava_so_bug"
+
+    # 4c) MAX_PRECO: categoria (TV 1000 / perfume 100), filtros dinamicos, travas numericas e sistema
     if preco_para_travas is not None:
         if _eh_tv_categoria(texto_limpo) and preco_para_travas > 1000.0 + 1e-9:
             return True, "teto_tv_1000"
         if _eh_perfume_categoria(texto_limpo) and preco_para_travas > 100.0 + 1e-9:
             return True, "teto_perfume_100"
-        if preco_para_travas > 4000.0 + 1e-9:
-            return True, "teto_geral_4000"
-
-    # 5) Roupa de time/torcedor/selecao so com bug real >= 60% OFF
-    if _eh_roupa_time_torcedor(texto_limpo) and not bug60:
-        return True, "camisa_time_sem_bug_60"
-
-    # 6) SO_BUG consolidado: so passa com bug real comprovado >= 60% (preco original e atual numericos)
-    so_bug_cat = _eh_so_bug_consolidado(texto_limpo)
-    if so_bug_cat:
-        if preco_para_travas is None:
-            # Nao mata sem preco: o enriquecimento curto tenta obter o preco antes do envio.
-            return False, None
-        if not bug60:
-            return True, f"so_bug_sem_bug_{so_bug_cat}"
-
-    # Sem preco nao mata aqui: o enriquecimento curto decide antes do envio.
     try:
-        bloq, motivo = aplicar_filtros_dinamicos(texto_limpo, preco_para_travas, preco_original)
-        if bloq:
-            return True, motivo or "bloqueado_dinamico"
+        bloq_din, motivo_din = aplicar_filtros_dinamicos(texto_limpo, preco_para_travas, preco_original)
+        if bloq_din:
+            return True, motivo_din or "bloqueado_dinamico"
     except Exception:
         pass
     try:
@@ -1466,75 +1506,42 @@ def validar_travas_e_bloqueios(
             return True, motivo_num or "bloqueado_ate_atingir_valor"
     except Exception:
         pass
-
-    try:
-        unificado = _listas_travas_unificadas()
-        for termo in unificado.get("total") or []:
-            termo_limpo = _limpar_sufixo_regra_trava(str(termo or ""))
-            if re.match(
-                r"^(.*?[^\d\s].*?)\s+([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{2})?|[0-9]+(?:,[0-9]{2})?)$",
-                termo_limpo,
-            ):
-                continue
-            if _contem_termo(texto_limpo, [termo]):
-                return True, "bloqueado_total"
-        for entrada in list(unificado.get("ate") or []) + list(unificado.get("acima") or []):
-            if not isinstance(entrada, dict) or entrada.get("ativo") is False:
-                continue
-            termo = entrada.get("termo") or ""
-            if not termo or not _contem_termo(texto_limpo, [termo]):
-                continue
-            if preco_para_travas is None:
-                continue
-            try:
-                limite = float(entrada.get("valor"))
-            except (TypeError, ValueError):
-                continue
-            if preco_para_travas > limite + 1e-9:
-                return True, "bloqueado_ate_atingir_valor"
-        for termo in unificado.get("so_bug") or []:
-            if not _contem_termo(texto_limpo, [termo]):
-                continue
-            if preco_para_travas is None:
-                # Sem preco nao mata no filtro rapido: o enriquecimento curto decide antes do envio.
-                continue
-            bloq_bug, motivo_bug = _validar_trava_so_bug_termo(
-                texto_limpo, termo, preco_para_travas, preco_original
-            )
-            if bloq_bug:
-                return True, motivo_bug or "bloqueado_trava_so_bug"
-    except Exception:
-        pass
-
-    trava = _trava_sistema_do_titulo(texto_limpo)
-    if trava:
-        modo = str(trava.get("modo") or "").strip().lower()
-        termo = _normalizar_para_termos(trava.get("termo"))
-        if modo == "ate":
-            if preco_para_travas is None:
-                return False, None
-            try:
-                limite = float(trava.get("valor") or 0)
-            except (TypeError, ValueError):
-                return True, "bloqueado_ate_atingir_valor"
-            if preco_para_travas > limite + 1e-9:
-                return True, "bloqueado_ate_atingir_valor"
-            return False, None
-
+    for entrada in list(unificado.get("ate") or []) + list(unificado.get("acima") or []):
+        if not isinstance(entrada, dict) or entrada.get("ativo") is False:
+            continue
+        termo = entrada.get("termo") or ""
+        if not termo or not _contem_termo(texto_limpo, [termo]):
+            continue
         if preco_para_travas is None:
+            return True, "bloqueado_ate_atingir_valor"
+        try:
+            limite = float(entrada.get("valor"))
+        except (TypeError, ValueError):
+            return True, "bloqueado_ate_atingir_valor"
+        if preco_para_travas > limite + 1e-9:
+            return True, "bloqueado_ate_atingir_valor"
+    if trava and str(trava.get("modo") or "").strip().lower() == "ate":
+        if preco_para_travas is None:
+            return True, "bloqueado_ate_atingir_valor"
+        try:
+            limite_sis = float(trava.get("valor") or 0)
+        except (TypeError, ValueError):
+            return True, "bloqueado_ate_atingir_valor"
+        if preco_para_travas > limite_sis + 1e-9:
+            return True, "bloqueado_ate_atingir_valor"
+
+    # 5) Roupa de time/torcedor/selecao so com bug real >= 60% OFF
+    if _eh_roupa_time_torcedor(texto_limpo) and not bug60:
+        return True, "camisa_time_sem_bug_60"
+
+    # 6) SO_BUG consolidado: so passa com bug real comprovado >= 60%
+    so_bug_cat = _eh_so_bug_consolidado(texto_limpo)
+    if so_bug_cat:
+        if preco_para_travas is None:
+            # Nao mata sem preco: o enriquecimento curto tenta obter o preco antes do envio.
             return False, None
-        if "placa mae" in termo:
-            if preco_para_travas > PRECO_MAX_PLACA_MAE:
-                return True, "bloqueado_trava_so_bug_placa_mae"
-        if "ar condicionado" in termo:
-            if preco_para_travas > PRECO_MAX_AR_CONDICIONADO:
-                return True, "bloqueado_trava_so_bug_ar_condicionado"
-        if preco_para_travas <= 0:
-            return True, "bloqueado_trava_so_bug"
-        desconto = _desconto_comprovado_oferta(texto_limpo, preco_para_travas, preco_original)
-        if desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
-            return False, None
-        return True, "bloqueado_trava_so_bug"
+        if not bug60:
+            return True, f"so_bug_sem_bug_{so_bug_cat}"
 
     # Produtos LIVRES: limiares v9.2 (0 / 0 / 10) - passam normalmente.
     return False, None
@@ -1765,7 +1772,7 @@ def health_check():
         and os.getenv("TELETHON_SESSION", "").strip()
     )
     telethon_conectado = bool(telethon_configurado and telethon_status == "conectado")
-    motores_ok = len(threads_vivas) > 0
+    motores_ok = len(threads_vivas) > 0 and bool(_WORKER_FILA_ENVIO_ATIVO[0])
     try:
         _travas_unif = _listas_travas_unificadas()
         travas_ativas_total = sum(len(_travas_unif.get(k) or []) for k in ("total", "ate", "acima", "so_bug"))
@@ -1868,12 +1875,13 @@ def teste():
 
 def carregar_config():
     padrao = {
-        "preco_maximo": 4000,
+        "preco_maximo": 2000,
         "preco_minimo": 1,
         "desconto_minimo_percentual": 0,
         "preco_original_minimo": 0,
         "preco_minimo_seguranca": 10,
-        "preco_maximo_loq": 4300,
+        "preco_maximo_loq": 5000,
+        "preco_maximo_notebook": 5000,
         "bug_extremo_preco_min": 1,
         "bug_extremo_preco_max": 150,
         "bug_extremo_desconto_min": 65,
@@ -3159,7 +3167,13 @@ def _remover_ruido_preco(texto):
     )
     # v10.0: remove medidas em polegadas (6,59" / 6.59 pol / 6,59 polegadas)
     t = re.sub(
-        rf"(?i)(?<![\d.,])(?:{num})\s*(?:\"|”|''|pol\b|polegadas?\b|inch\b)",
+        rf"(?i)(?<![\d.,])(?:{num})\s*(?:\"|”|″|''|pol\b|polegadas?\b|inch\b)",
+        " ",
+        t,
+    )
+    # v10.4: remove medidas tecnicas (Hz, GB, TB, mAh, W, V, mm, cm, kg, ml, g, l)
+    t = re.sub(
+        rf"(?i)(?<![a-z0-9.,])(?:{num})\s*(?:ghz|mhz|khz|hz|tb|gb|mb|mah|mm|cm|kg|ml|litros?|gramas?|watts?|kw|volts?|w|v|g|l)(?![a-z0-9])",
         " ",
         t,
     )
@@ -3236,13 +3250,6 @@ def extrair_preco_atual_e_antigo(texto):
                 return b, a
             if b > a:
                 return a, b
-    m4 = re.search(r"(?i)(?:por(?:\s+apenas)?|agora|sai por|fica por)\s*:?\s*r\$\s*([0-9\.,]+)", t)
-    if m4:
-        atual = _parse_brl(m4.group(1))
-        precos = _extrair_todos_precos(t)
-        maiores = [v for _, v in precos if atual is not None and v > atual * 1.5]
-        if atual is not None and maiores:
-            return atual, max(maiores)
     m5 = re.search(
         rf"(?i)\bde\s*:?\s*({num})\s*(?:por|sai por|fica por|agora|caiu para|->|→)\s*:?\s*({num})",
         t,
@@ -3261,16 +3268,6 @@ def extrair_preco_atual_e_antigo(texto):
         atual = _parse_brl(m6.group(2))
         if antigo is not None and atual is not None and antigo > atual:
             return atual, antigo
-    m7 = re.search(
-        rf"(?i)(?:por|apenas|a\s*vista|à\s*vista|agora|sai por|fica por)\s*:?\s*({num})",
-        t,
-    )
-    if m7:
-        atual = _parse_brl(m7.group(1))
-        precos = _extrair_todos_precos(t)
-        maiores = [v for _, v in precos if atual is not None and v > atual * 1.5]
-        if atual is not None and maiores:
-            return atual, max(maiores)
     return (None, None)
 
 
@@ -4224,6 +4221,7 @@ def sanitizar_titulo(texto):
         t = re.sub(r"\(\s*\)", "", t)
         t = re.sub(r"\[\s*\]", "", t)
         t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t)
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
 
@@ -4554,6 +4552,17 @@ def _promocao_geral_livre_ok(preco, preco_antigo):
 def _resultado_promocao_geral_livre(nome_limpo, texto, preco, preco_antigo, chat_id=None):
     if _texto_casa_trava_configurada(nome_limpo, chat_id=chat_id) or _texto_casa_trava_configurada(texto, chat_id=chat_id):
         return True, preco, "promocao_geral", None
+    try:
+        p_geral = float(preco) if preco is not None else None
+    except (TypeError, ValueError):
+        p_geral = None
+    if p_geral is not None and p_geral > _limite_preco_normal() + 1e-9:
+        try:
+            eh_bug60, _ = _eh_bug_ou_desconto_60(texto, p_geral, preco_antigo)
+        except Exception:
+            eh_bug60 = False
+        if not eh_bug60:
+            return False, preco, "teto_geral_2000", None
     ok_geral, motivo_geral = _promocao_geral_livre_ok(preco, preco_antigo)
     if ok_geral:
         return True, preco, "promocao_geral", None
@@ -4705,7 +4714,7 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
         if preco is not None:
             if 0.0 <= preco <= 120.0:
                 return True, preco, "bug_vip", "bug"
-            maximo_vip = float(CONFIG.get("preco_maximo_loq", 4300)) if vip_categoria == "loq" else float(CONFIG.get("preco_maximo", 4000))
+            maximo_vip = _limite_preco_notebook()
             if preco <= maximo_vip:
                 return True, preco, "ok_vip", vip_categoria
             return False, preco, "preco_fora", vip_categoria
@@ -4727,12 +4736,8 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
 
     # REGRA C - NOTEBOOKS / LENOVO LOQ
     if loq or notebook_ctx:
-        if loq:
-            maximo = float(CONFIG.get("preco_maximo_loq", 4300))
-            tipo = "loq"
-        else:
-            maximo = float(CONFIG.get("preco_maximo", 4000))
-            tipo = "notebook"
+        maximo = _limite_preco_notebook()
+        tipo = "loq" if loq else "notebook"
         if preco is not None:
             if preco <= maximo:
                 return True, preco, "ok", tipo
@@ -6462,6 +6467,16 @@ async def worker_fila_envio(intervalo=1.2):
         _WORKER_FILA_ENVIO_ATIVO[0] = False
 
 
+def motor_worker_fila_envio():
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(worker_fila_envio(1.2))
+    except Exception as e:
+        _WORKER_FILA_ENVIO_ATIVO[0] = False
+        log.error("Thread worker-fila-envio morreu: %s", e)
+
+
 async def _enviar_pela_fila(prioridade=5, fn=None, *args, **kwargs):
     loop = asyncio.get_running_loop()
     alvo = fn or enviar_oferta_blindada
@@ -6724,7 +6739,7 @@ def enviar_oferta_blindada(
         )
         deve_validar = bool(validar_online) if validar_online is not None else eh_bug_ou_baixo
         if deve_validar:
-            online_ok, online_motivo = _validar_url_online_disponivel(link_eff, timeout=6.0)
+            online_ok, online_motivo = _validar_url_online_disponivel(link_eff, timeout=3.5)
             if not online_ok:
                 log.info(
                     "TRAVA ONLINE: Bug/oferta descartada (%s) url=%s origem=%s",
@@ -6855,6 +6870,39 @@ def enviar_oferta_blindada(
                 )
                 return True
             log.warning("Erro sendPhoto upload (%s): %s", origem, e)
+
+    # v10.4: fallback send_message (texto HTML) somente se o envio com foto falhar
+    if not envio_confirmado:
+        url_texto = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            with _ENVIO_SEMAFORO:
+                _aplicar_rate_limit_envio_global()
+                rt = requests.post(
+                    url_texto,
+                    data={
+                        "chat_id": chat_id,
+                        "text": conteudo_msg,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=4.0,
+                )
+            resp_txt = rt.json() if rt.status_code == 200 else {}
+            if isinstance(resp_txt, dict) and resp_txt.get("error_code") == 429:
+                _registrar_retry_after_telegram(resp_txt)
+            if rt.status_code == 200 and isinstance(resp_txt, dict) and resp_txt.get("ok"):
+                new_mid = (resp_txt.get("result") or {}).get("message_id")
+                log.info("Alerta enviado em texto fallback (%s) msg_id=%s", origem, new_mid)
+                _confirmar_dedup_envio(new_mid)
+                _registrar_oferta_postada_telemetria(conteudo_msg)
+                log.info(
+                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s fallback_texto",
+                    _canal_log, _titulo_log, new_mid,
+                )
+                return True
+            log.warning("sendMessage fallback falhou (%s): %s", origem, (getattr(rt, "text", "") or "")[:200])
+        except Exception as e_fb:
+            log.warning("Erro sendMessage fallback (%s): %s", origem, e_fb)
 
     # v9.8: sem fallback de texto puro (Lei Petrea 4); se a foto falhar, cancela e descarta.
     _cancelar_dedup_envio()
@@ -15525,6 +15573,9 @@ def iniciar_motores():
             except Exception as e_sup:
                 log.error("[WATCHDOG 24H THREAD] Erro no supervisor: %s", e_sup)
                 time.sleep(5)
+
+    # v10.4: worker unico da fila de envio sempre ativo (cadencia 1.2s)
+    _iniciar_thread_supervisionada("worker-fila-envio", motor_worker_fila_envio)
 
     if not telethon_ativo:
         with _KEEPALIVE_LOCK:
