@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import concurrent.futures
 import html
 import json
@@ -21,7 +21,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
-BOT_VERSION = "v9.9"
+BOT_VERSION = "v10.0"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1710,6 +1710,13 @@ def _remover_preco_unitario(texto):
     )
     t = re.sub(
         rf"(?i)(?:r\$\s*)?(?:{num_u})\s*(?:cada|/\s*un(?:idade)?)\b",
+        " ",
+        t,
+    )
+    # v10.0: remove medidas em polegadas (6,59" / 6.59 pol / 6,59 polegadas)
+    num_pol = r"[0-9]{1,3}(?:\.[0-9]{3})*(?:[.,][0-9]{1,2})?"
+    t = re.sub(
+        rf"(?i)(?<![\d.,])(?:{num_pol})\s*(?:\"|”|''|pol\b|polegadas?\b|inch\b)",
         " ",
         t,
     )
@@ -3745,6 +3752,20 @@ def montar_mensagem_generica(item, desconto=None, fonte=None):
     return montar_mensagem(item)
 
 
+_FLOOD_TLS = threading.local()
+
+
+def _marcar_flood_http(status_code, dados):
+    retry_after = None
+    if status_code == 429 or (isinstance(dados, dict) and dados.get("error_code") == 429):
+        params = dados.get("parameters") if isinstance(dados, dict) else None
+        try:
+            retry_after = max(float((params or {}).get("retry_after") or 1.0), 0.0)
+        except (TypeError, ValueError):
+            retry_after = 1.0
+    _FLOOD_TLS.retry_after = retry_after
+
+
 def enviar_telegram_api(token, metodo, payload):
     url = TELEGRAM_API_URL.format(token=token, metodo=metodo)
 
@@ -3754,6 +3775,8 @@ def enviar_telegram_api(token, metodo, payload):
     except (requests.RequestException, ValueError) as erro:
         print(f"[ERRO] Telegram {metodo}: {erro}", file=sys.stderr)
         return 0
+
+    _marcar_flood_http(resposta.status_code, dados)
 
     if resposta.status_code != 200 or not isinstance(dados, dict) or not dados.get("ok"):
         print(
@@ -3832,6 +3855,8 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
     except (requests.RequestException, ValueError, OSError) as erro:
         print(f"[ERRO] Telegram sendPhoto upload: {erro}", file=sys.stderr)
         return 0
+
+    _marcar_flood_http(resposta.status_code, dados)
 
     if resposta.status_code != 200 or not isinstance(dados, dict) or not dados.get("ok"):
         print(
@@ -4096,11 +4121,17 @@ def enviar_oferta_blindada(
         except OSError as erro:
             print(f"[ERRO] Salvar alertados.json: {erro}", file=sys.stderr)
 
+    if mid:
+        print(
+            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=ENVIADO message_id={mid}",
+            file=sys.stderr,
+        )
+        return int(mid)
     print(
-        f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=ENVIADO message_id={mid}",
+        f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: falha_envio_telegram",
         file=sys.stderr,
     )
-    return int(mid or 0)
+    return 0
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
@@ -4133,19 +4164,25 @@ def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=Fal
                 return mid
         return None
 
-    # Retry com tratamento de FloodWait/RetryAfter do Telegram
+    # Retry real para HTTP 429 / retry_after do Telegram
     for tentativa in range(3):
+        _FLOOD_TLS.retry_after = None
         mid = _enviar_simples()
         if mid:
             return mid
-        # Se falhou, verificar se é error de FloodWait/RetryAfter
-        # O telegram.error.RetryAfter tem atributo .timeout com os segundos
-        try:
-            # Tenta enviar novamente após pequena pausa
+        retry_after = getattr(_FLOOD_TLS, "retry_after", None)
+        if tentativa >= 2:
+            break
+        if retry_after is not None:
+            espera = min(retry_after + 0.5, 30.0)
+            print(
+                f"[FLOOD] Telegram HTTP 429: retry_after={retry_after:.1f}s; "
+                f"aguardando {espera:.1f}s (tentativa {tentativa + 1}/3)",
+                file=sys.stderr,
+            )
+            time.sleep(espera)
+        else:
             time.sleep(1.0)
-            # Nova tentativa no loop
-        except Exception:
-            pass
 
     # Se ainda falhar após tentativas, retorna 0
     print(
