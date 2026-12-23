@@ -173,6 +173,7 @@ TERMOS_RELOGIO = (
     "smartband",
     "galaxy fit",
     "mi band",
+    "watch",
 )
 TERMOS_AUDIO = ("headset", "headphone")
 PADRAO_FONE = re.compile(r"\b(?:fones?|earbuds?|tws)\b")
@@ -215,7 +216,7 @@ TERMOS_PECA_PC = (
     "monitor",
 )
 LIMITE_TECLADO = 50.0
-LIMITE_RELOGIO = 100.0
+LIMITE_RELOGIO = 350.0
 LIMITE_AUDIO = 50.0
 LIMITE_FONE = 40.0
 LIMITE_MOUSE = 50.0
@@ -1165,7 +1166,7 @@ def aceitar_oferta(item, desconto=None):
 
     normal = normalizar(titulo)
     eh_notebook = _eh_notebook_ou_computador_mon(titulo)
-    bug60 = desconto is not None and desconto + 1e-9 >= 60.0
+    bug60 = desconto is not None and desconto + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
     if eh_notebook:
         if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return None
@@ -4239,10 +4240,10 @@ def enviar_oferta_blindada(
         print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
         return 0
 
-    # Cabecalho destacado para bug real >= 60% OFF
+    # Cabecalho destacado para bug real >= 75% OFF
     if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
         desconto_pct = ((preco_orig_val - preco_val) / preco_orig_val) * 100
-        if desconto_pct >= 60:
+        if desconto_pct + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
             print(
                 f"🚨🚨 ALERTA DE BUG ENCONTRADO 🚨🚨\n"
                 f"{titulo_val}\n\n"
@@ -5278,7 +5279,8 @@ def _kabum_termo_combina(termo, texto_norm):
     return False
 
 
-LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
+LIMIAR_DESCONTO_SO_BUG_MONITOR = 75.0
+PRECO_MAX_RELOGIO_BUG_MON = 350.0
 
 _SO_BUG_MON_CAFE_NAO_CONSUMIVEL = (
     "cafeteira", "cafeteiras", "coffee maker", "coffee machine",
@@ -5315,6 +5317,23 @@ def _so_bug_contem_mon(tn, termos):
         if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?:s|es)?(?![a-z0-9])", tn):
             return True
     return False
+
+
+_SO_BUG_MON_TERMOS_RELOGIO = (
+    "relogio", "relogios", "smartwatch", "smartwatches", "smart watch",
+    "smartband", "smart band", "apple watch", "galaxy watch", "watch",
+    "mi band", "amazfit", "amazonfit", "pulseira inteligente",
+    "cronografo", "cronografos", "pro diver", "quartzo",
+)
+
+
+def _eh_relogio_smartwatch_so_bug_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_RELOGIO):
+        return True
+    return re.search(r"(?<![a-z0-9])watch\s*\d+", tn) is not None
 
 
 def _eh_cafe_consumivel_mon(texto):
@@ -5450,6 +5469,8 @@ def _eh_airsoft_armas_replicas_mon(texto):
 
 def _categoria_so_bug_ampliada_mon(texto):
     tn = _norm_so_bug_mon(texto)
+    if _eh_relogio_smartwatch_so_bug_mon(texto):
+        return "relogio_smartwatch"
     if _so_bug_contem_mon(tn, ("oculos", "óculos", "ray-ban", "gafes")):
         return "oculos"
     if _eh_cafe_consumivel_mon(texto):
@@ -5679,7 +5700,17 @@ def validar_travas_e_bloqueios(
         if _clim_cat in ("climatizador", "ar_condicionado") and p > 650.0 + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
 
-    # MODO ESTRITO SO BUG: sem desconto real comprovado >= 60% nao envia
+    if _eh_relogio_smartwatch_so_bug_mon(texto_full):
+        if p is None or p <= 0:
+            return True, "SO_BUG:Relógios / Smartwatches"
+        desconto_relogio = _desconto_bug_comprovado_mon(texto_full, p, preco_original)
+        if desconto_relogio + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return True, "SO_BUG:Relógios / Smartwatches"
+        if p > PRECO_MAX_RELOGIO_BUG_MON + 1e-9:
+            return True, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
+        return False, "APROVADO_BUG:Relógios / Smartwatches"
+
+    # MODO ESTRITO SO BUG: sem desconto real comprovado >= 75% nao envia
     # Bloqueio TOTAL: Mamadeira - 100% em qualquer preço ou desconto
     aliases_mamadeira = ("mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao", "copo de transição")
     if _kabum_termo_combina(aliases_mamadeira, texto_full.replace("\n", " ")):
@@ -5738,6 +5769,12 @@ def _kabum_passa_travas(item):
         return False, "teto_perfume_100"
     if _eh_climatizador_mon(titulo) in ("climatizador", "ar_condicionado") and preco > 650.0 + 1e-9:
         return False, "bloqueado_trava_so_bug_ar_condicionado"
+    if _eh_relogio_smartwatch_so_bug_mon(titulo):
+        desconto_relogio = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price"))
+        if desconto_relogio + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return False, "SO_BUG:Relógios / Smartwatches"
+        if preco > PRECO_MAX_RELOGIO_BUG_MON + 1e-9:
+            return False, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
     if not bug60:
         _cat_sb = _categoria_so_bug_ampliada_mon(titulo)
         return False, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")

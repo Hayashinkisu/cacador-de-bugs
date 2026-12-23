@@ -7,7 +7,7 @@
     {"termo": "Liquidificador", "valor": 100.0, "ativo": true},
     {"termo": "Parfum", "valor": 100.0, "ativo": true},
     {"termo": "perfume", "valor": 100.0, "ativo": true},
-    {"termo": "Relógio", "valor": 100.0, "ativo": true},
+    {"termo": "Relógio", "valor": 350.0, "ativo": true},
     {"termo": "Fone de Ouvido", "valor": 40.0, "ativo": true},
     {"termo": "Forno Elétrico", "valor": 200.0, "ativo": true},
     {"termo": "tenis", "valor": 300.0, "ativo": true},

@@ -764,6 +764,8 @@ def _gerar_chave_canonica(titulo, preco):
 # Limites de preço por categoria (modo Só Bug)
 PRECO_MAX_AR_CONDICIONADO = 650.0
 PRECO_MAX_PLACA_MAE = 220.0
+PRECO_MAX_RELOGIO_BUG = 350.0
+LIMIAR_DESCONTO_SO_BUG = 75.0
 
 # Sinônimos para categorias restritas em modo Só Bug (sem acentos/minúsculas)
 SINONIMOS_PLACA_MAE_SO_BUG = {
@@ -931,12 +933,12 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
             current = float(m.group(2).replace(".", "").replace(",", "."))
             if original > 0 and current >= 0:
                 desconto_pct = (original - current) / original * 100
-                if desconto_pct >= 65:
-                    return False, None  # Desconto >= 65%, libera
+                if desconto_pct + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
+                    return False, None  # Desconto >= 75%, libera
         except (ValueError, ZeroDivisionError):
             pass
 
-    # Se chegou aqui, não foi possível confirmar desconto >= 65%
+    # Se chegou aqui, não foi possível confirmar desconto >= 75%
     return True, "bloqueado_trava_so_bug"
 
 
@@ -951,7 +953,7 @@ def _aplicar_trava_so_bug_antes_enviar(texto, preco, chat_id=None):
 
 
 # --------------------- v9.4: VALIDACAO UNICA DE TRAVAS & BLOQUEIOS ---------------------
-LIMIAR_DESCONTO_SO_BUG = 60.0
+LIMIAR_DESCONTO_SO_BUG = 75.0
 _SINONIMOS_TRAVAS_SISTEMA = {
     "micro ondas": ("micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas"),
     "liquidificador": ("liquidificador", "liquidificadores", "mixer", "blender"),
@@ -1223,7 +1225,7 @@ def _desconto_bug_comprovado(texto, preco, preco_original=None):
     if original is None or atual is None or original <= 0 or atual <= 0 or original <= atual:
         return False, 0.0, original, atual
     pct = ((original - atual) / original) * 100.0
-    return pct + 1e-9 >= 60.0, pct, original, atual
+    return pct + 1e-9 >= LIMIAR_DESCONTO_SO_BUG, pct, original, atual
 
 
 def _eh_notebook_ou_computador(texto):
@@ -1318,6 +1320,23 @@ def _so_bug_contem(t_norm, termos):
         if re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", t_norm):
             return True
     return False
+
+
+_SO_BUG_TERMOS_RELOGIO = (
+    "relogio", "relogios", "smartwatch", "smartwatches", "smart watch",
+    "smartband", "smart band", "apple watch", "galaxy watch", "watch",
+    "mi band", "amazfit", "amazonfit", "pulseira inteligente",
+    "cronografo", "cronografos", "pro diver", "quartzo",
+)
+
+
+def _eh_relogio_smartwatch_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return False
+    if _so_bug_contem(t, _SO_BUG_TERMOS_RELOGIO):
+        return True
+    return re.search(r"(?<![a-z0-9])watch\s*\d+", t) is not None
 
 
 def _eh_cafe_consumivel_so_bug(texto):
@@ -1472,6 +1491,8 @@ def _categoria_so_bug_ampliada(texto):
 
 
 def _eh_so_bug_consolidado(texto):
+    if _eh_relogio_smartwatch_so_bug(texto):
+        return "relogio_smartwatch"
     nova_cat = _categoria_so_bug_ampliada(texto)
     if nova_cat:
         return nova_cat
@@ -1633,11 +1654,17 @@ def validar_travas_e_bloqueios(
     if _contem_termo(texto_limpo, aliases_roupa_infantil):
         return True, "BLOQUEIO_TOTAL:Roupa Infantil"
 
-    # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 60%
+    # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 75%
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
+    if _eh_relogio_smartwatch_so_bug(texto_limpo):
+        if preco_para_travas is None or preco_para_travas <= 0 or not bug60:
+            return True, "SO_BUG:Relógios / Smartwatches"
+        if preco_para_travas > PRECO_MAX_RELOGIO_BUG + 1e-9:
+            return True, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
+        return False, "APROVADO_BUG:Relógios / Smartwatches"
     _cat_sb = _eh_so_bug_consolidado(texto_limpo)
     if _cat_sb and not bug60:
-        # Apenas categorias restritas (so_bug) sem bug >= 60% sao bloqueadas
+        # Apenas categorias restritas (so_bug) sem bug >= 75% sao bloqueadas
         if _cat_sb == "brinquedo":
             return True, "SO_BUG:Brinquedos / Infantil"
         return True, f"so_bug_sem_bug_{_cat_sb}"
@@ -13552,6 +13579,18 @@ def _sincronizar_travas_padrao_escopo(escopo):
     escopo["travas_so_bug"] = so_bug
     so_bug_norm = {_normalizar_para_termos(x) for x in so_bug}
     alterou = False
+    for entrada in escopo.get("bloqueados_ate") or []:
+        if not isinstance(entrada, dict) or entrada.get("ativo") is False:
+            continue
+        if not _eh_relogio_smartwatch_so_bug(entrada.get("termo") or ""):
+            continue
+        try:
+            if float(entrada.get("valor")) + 1e-9 < PRECO_MAX_RELOGIO_BUG:
+                entrada["valor"] = PRECO_MAX_RELOGIO_BUG
+                alterou = True
+        except (TypeError, ValueError):
+            entrada["valor"] = PRECO_MAX_RELOGIO_BUG
+            alterou = True
     for padrao in _TRAVAS_SISTEMA_PADRAO:
         termo = str(padrao.get("termo") or "").strip()
         tn = _normalizar_para_termos(termo)
