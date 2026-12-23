@@ -7647,6 +7647,8 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             except (TypeError, ValueError):
                 return True
 
+        _link_early = ""
+
         # v9.6: travas e dedup diario em 0ms ANTES de qualquer HTTP
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
