@@ -738,6 +738,10 @@ SINONIMOS_BRINQUEDO_SO_BUG = {
     "skatenet", "patinete", "skate", "patins", "roller", "bicicleta infantil",
     "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil",
     "barraca infantil",
+    "blocos de montar", "bloco de montar", "brick shop", "brick", "mega construx",
+    "mega bloks", "action figure", "massa de modelar", "play-doh", "quebra-cabeca",
+    "quebra cabeça", "jogo de tabuleiro", "bicicleta aro 12", "bicicleta aro 14",
+    "bicicleta aro 16",
 }
 
 SINONIMOS_PROCESSADOR_SO_BUG = {
@@ -2142,36 +2146,116 @@ TERMO_TRAVA_BRINQUEDOS_AGRUPADA = (
 )
 
 _TRAVAS_SISTEMA_PADRAO = [
-    {"termo": "Micro-ondas", "modo": "ate", "valor": 100.0},
-    {"termo": "Liquidificador", "modo": "ate", "valor": 100.0},
-    {"termo": "Parfum", "modo": "ate", "valor": 100.0},
-    {"termo": "perfume", "modo": "ate", "valor": 100.0},
-    {"termo": "Relógio", "modo": "ate", "valor": 100.0},
-    {"termo": "Fone de Ouvido", "modo": "ate", "valor": 40.0},
-    {"termo": "Jogos", "modo": "bug"},
-    {"termo": "Microfone", "modo": "bug"},
-    {"termo": "Nintendo Switch", "modo": "bug"},
-    {"termo": "Ar Condicionado", "modo": "bug"},
-    {"termo": "Gabinete", "modo": "bug"},
-    {"termo": "Frigobar", "modo": "bug"},
-    {"termo": "iPhone", "modo": "bug"},
-    {"termo": "Fechadura Digital", "modo": "bug"},
-    {"termo": "Cafeteira", "modo": "bug"},
-    {"termo": "Livro", "modo": "bug"},
-    {"termo": "Brinquedos", "modo": "bug"},
-    {"termo": "Ventoinha", "modo": "bug"},
-    {"termo": "Ventilador", "modo": "bug"},
-    {"termo": "Headset", "modo": "bug"},
-    {"termo": "Teclado", "modo": "bug"},
-    {"termo": "Pneu", "modo": "bug"},
-    {"termo": "Processador", "modo": "bug"},
-    {"termo": "Monitor", "modo": "bug"},
-    {"termo": "Peça Auto", "modo": "bug"},
-    {"termo": "Placa-Mae", "modo": "bug"},
-    {"termo": "Acessorio", "modo": "bug"},
-    {"termo": "Acessorio / Peça", "modo": "bug"},
-    {"termo": "Jogo Midia Fisica", "modo": "bug"},
-    {"termo": TERMO_TRAVA_BRINQUEDOS_AGRUPADA, "modo": "bug"},
+    {"termo": "Fone de Ouvido", "modo": "ate", "valor": 30.0},
+    {"termo": "Tênis", "modo": "ate", "valor": 300.0},
+    {"termo": "Batedeira", "modo": "ate", "valor": 100.0},
+    {"termo": "Fritadeira", "modo": "ate", "valor": 300.0},
+    {"termo": "Secador de Cabelo", "modo": "ate", "valor": 50.0},
+    {"termo": "Perfume", "modo": "ate", "valor": 100.0},
+    {"termo": "comida", "modo": "bug"},
+    {"termo": "alimento", "modo": "bug"},
+    {"termo": "panettone", "modo": "bug"},
+    {"termo": "chocolate", "modo": "bug"},
+    {"termo": "biscoito", "modo": "bug"},
+    {"termo": "café consumível", "modo": "bug"},
+    {"termo": "doce", "modo": "bug"},
+    {"termo": "bombom", "modo": "bug"},
+    {"termo": "snack", "modo": "bug"},
+    {"termo": "massa", "modo": "bug"},
+    {"termo": "arroz", "modo": "bug"},
+    {"termo": "feijão", "modo": "bug"},
+    {"termo": "azeite", "modo": "bug"},
+    {"termo": "ketchup", "modo": "bug"},
+    {"termo": "damasco", "modo": "bug"},
+    {"termo": "whey", "modo": "bug"},
+    {"termo": "suplemento alimentício", "modo": "bug"},
+    {"termo": "whisky", "modo": "bug"},
+    {"termo": "whiskey", "modo": "bug"},
+    {"termo": "cerveja", "modo": "bug"},
+    {"termo": "vodka", "modo": "bug"},
+    {"termo": "champanhe", "modo": "bug"},
+    {"termo": "champagne", "modo": "bug"},
+    {"termo": "espumante", "modo": "bug"},
+    {"termo": "vinho", "modo": "bug"},
+    {"termo": "malbec", "modo": "bug"},
+    {"termo": "cabernet", "modo": "bug"},
+    {"termo": "merlot", "modo": "bug"},
+    {"termo": "cachaça", "modo": "bug"},
+    {"termo": "gin", "modo": "bug"},
+    {"termo": "licor", "modo": "bug"},
+    {"termo": "rum", "modo": "bug"},
+    {"termo": "tequila", "modo": "bug"},
+    {"termo": "saque", "modo": "bug"},
+    {"termo": "chopp", "modo": "bug"},
+    {"termo": "relógio", "modo": "bug"},
+    {"termo": "relogio", "modo": "bug"},
+    {"termo": "smartwatch", "modo": "bug"},
+    {"termo": "smart watch", "modo": "bug"},
+    {"termo": "watch", "modo": "bug"},
+    {"termo": "pro diver", "modo": "bug"},
+    {"termo": "quartzo", "modo": "bug"},
+    {"termo": "cronógrafo", "modo": "bug"},
+    {"termo": "pulseira inteligente", "modo": "bug"},
+    {"termo": "mi band", "modo": "bug"},
+    {"termo": "amazfit", "modo": "bug"},
+    {"termo": "brinquedo", "modo": "bug"},
+    {"termo": "boneco", "modo": "bug"},
+    {"termo": "boneca", "modo": "bug"},
+    {"termo": "carrinho", "modo": "bug"},
+    {"termo": "lego", "modo": "bug"},
+    {"termo": "hot wheels", "modo": "bug"},
+    {"termo": "blocos de montar", "modo": "bug"},
+    {"termo": "bloco de montar", "modo": "bug"},
+    {"termo": "brick shop", "modo": "bug"},
+    {"termo": "mega construx", "modo": "bug"},
+    {"termo": "playmobil", "modo": "bug"},
+    {"termo": "funko", "modo": "bug"},
+    {"termo": "action figure", "modo": "bug"},
+    {"termo": "cama elástica", "modo": "bug"},
+    {"termo": "pula pula", "modo": "bug"},
+    {"termo": "mini moto", "modo": "bug"},
+    {"termo": "triciclo", "modo": "bug"},
+    {"termo": "nerf", "modo": "bug"},
+    {"termo": "pelúcia", "modo": "bug"},
+    {"termo": "skatenet", "modo": "bug"},
+    {"termo": "patinete", "modo": "bug"},
+    {"termo": "skate", "modo": "bug"},
+    {"termo": "patins", "modo": "bug"},
+    {"termo": "bicicleta infantil", "modo": "bug"},
+    {"termo": "hoverboard", "modo": "bug"},
+    {"termo": "massa de modelar", "modo": "bug"},
+    {"termo": "quebra-cabeça", "modo": "bug"},
+    {"termo": "jogo de tabuleiro", "modo": "bug"},
+    {"termo": "microfone", "modo": "bug"},
+    {"termo": "mic condensador", "modo": "bug"},
+    {"termo": "lapela", "modo": "bug"},
+    {"termo": "hyperx solocast/quadcast", "modo": "bug"},
+    {"termo": "chaleira elétrica", "modo": "bug"},
+    {"termo": "chaleira eletrica", "modo": "bug"},
+    {"termo": "chaleira", "modo": "bug"},
+    {"termo": "jarra elétrica", "modo": "bug"},
+    {"termo": "robô aspirador", "modo": "bug"},
+    {"termo": "robo aspirador", "modo": "bug"},
+    {"termo": "aspirador robô", "modo": "bug"},
+    {"termo": "umidificador de ar", "modo": "bug"},
+    {"termo": "umidificador", "modo": "bug"},
+    {"termo": "difusor umidificador", "modo": "bug"},
+    {"termo": "extratora", "modo": "bug"},
+    {"termo": "higienizadora portátil", "modo": "bug"},
+    {"termo": "higienizadora portatil", "modo": "bug"},
+    {"termo": "extratora portátil", "modo": "bug"},
+    {"termo": "mala de viagem", "modo": "bug"},
+    {"termo": "mala bordo", "modo": "bug"},
+    {"termo": "conjunto de malas", "modo": "bug"},
+    {"termo": "bagagem", "modo": "bug"},
+    {"termo": "livro", "modo": "ate", "valor": 0.0},
+    {"termo": "livros", "modo": "ate", "valor": 0.0},
+    {"termo": "ebook", "modo": "ate", "valor": 0.0},
+    {"termo": "manga", "modo": "ate", "valor": 0.0},
+    {"termo": "hq", "modo": "ate", "valor": 0.0},
+    {"termo": "biografia", "modo": "ate", "valor": 0.0},
+    {"termo": "romance", "modo": "ate", "valor": 0.0},
+    {"termo": "ficção", "modo": "ate", "valor": 0.0},
 ]
 
 
@@ -3417,8 +3501,23 @@ def contem_palavra_chave_notebook(texto):
     return contem_alguma(texto, CONFIG.get("palavras_chave_notebook", []))
 
 
+def _contem_palavra_proibida_integra(texto, termos):
+    """Versao de seguranca: matching de termo inteiro, nao substring."""
+    t = normalizar(texto)
+    if not t:
+        return False
+    for termo in termos or []:
+        tn = normalizar(termo)
+        if not tn:
+            continue
+        padrao = r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])"
+        if re.search(padrao, t):
+            return True
+    return False
+
 def contem_palavra_proibida(texto):
-    return contem_alguma(texto, CONFIG.get("palavras_proibidas", []))
+    # Usa matching de termo inteiro para evitar bloqueio por substring
+    return _contem_palavra_proibida_integra(texto, CONFIG.get("palavras_proibidas", []))
 
 
 def contem_proibida_bug_extremo(texto):
