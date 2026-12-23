@@ -5127,7 +5127,7 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "iphone": ("iphone", "iphones"),
     "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
-    "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
+    "livro": ("livro", "livros", "hq", "manga", "capa dura", "capa comum", "editora", "isbn", "loja kindle", "kindle", "audiobook", "ubook"),
     "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil", "skatenet", "patinete", "skate", "patins", "roller", "bicicleta infantil", "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil", "barraca infantil"),
 
     "ventoinha": ("ventoinha", "ventoinhas", "fan", "fans", "cooler", "coolers"),

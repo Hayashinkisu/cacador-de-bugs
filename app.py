@@ -1447,6 +1447,7 @@ def _limite_preco_notebook():
 def validar_travas_e_bloqueios(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None,
+    link=None,
 ):
     """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
 
@@ -1472,6 +1473,20 @@ def validar_travas_e_bloqueios(
     bloq_loop, motivo_loop = _validar_anti_loop(texto_full, origem=origem, canal=canal, titulo=texto, msg=msg)
     if bloq_loop:
         return True, motivo_loop or "anti_loop"
+
+    # NOVA REGA: ISBN da Amazon Brasil - BLOQUEIO TOTAL
+    if link and "amazon." in link.lower():
+        try:
+            import re as _re
+            m = _re.search(r"/dp/([A-Za-z0-9]+)", link)
+            if m:
+                codigo = m.group(1)
+                # ISBN-10: 10 caracteres, 9 digitos + X no final
+                # Prefixos brasileiros: 85 e 65
+                if _re.match(r"^85\d{8}$|^65\d{8}$|^\d{9}[\dX]$", codigo, _re.IGNORECASE):
+                    return True, "BLOQUEIO_TOTAL:livro_isbn"
+        except Exception:
+            pass
 
     preco_para_travas = None
     try:
@@ -6827,7 +6842,7 @@ def enviar_oferta_blindada(
         except Exception:
             _preco_orig_early = None
         _bloq_early, _motivo_early = validar_travas_e_bloqueios(
-            titulo_eff, preco_num, _preco_orig_early
+            titulo_eff, preco_num, _preco_orig_early, link=link_eff
         )
         if _bloq_early:
             log.info(
@@ -6904,7 +6919,7 @@ def enviar_oferta_blindada(
         except Exception:
             _preco_orig_trava = None
         bloqueado, motivo = validar_travas_e_bloqueios(
-            titulo_eff, preco_num, _preco_orig_trava
+            titulo_eff, preco_num, _preco_orig_trava, link=link_eff
         )
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
@@ -7638,7 +7653,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         _preco_rapido = preco if not _preco_invalido(preco) else preco_atual_q
         if not _preco_invalido(_preco_rapido):
             _bloq_early, _motivo_early = validar_travas_e_bloqueios(
-                texto, _preco_rapido, preco_antigo_q
+                texto, _preco_rapido, preco_antigo_q, link=_link_early
             )
             if _bloq_early:
                 log.info(
@@ -7710,7 +7725,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             return False
 
         chave = chave_dedup(texto, link_prod or link_envio)
-        _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q)
+        _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q, link=link_envio)
         if _bloq_travas:
             log.info("[CANAL] %s -> BARRADO: trava %s", titulo_hist or username_hist or "canal", _motivo_travas)
             log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
@@ -7806,7 +7821,7 @@ async def _processar_item_kabum_app(item):
         if not link_envio:
             return False
         texto_chave = f"{titulo} R$ {preco:.2f}"
-        bloq_kabum, motivo_kabum = validar_travas_e_bloqueios(titulo, preco_aval, preco_antigo)
+        bloq_kabum, motivo_kabum = validar_travas_e_bloqueios(titulo, preco_aval, preco_antigo, link=link_envio)
         if bloq_kabum:
             log.info("TRAVA v9.4 (KaBuM): bloqueado (%s) %s", motivo_kabum, titulo[:90])
             return False
@@ -11446,7 +11461,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 tipo = resultado.get("tipo")
                 _preco_trava_portal = preco if preco is not None else preco_atual_q
                 _bloq_portal, _motivo_portal = validar_travas_e_bloqueios(
-                    texto, _preco_trava_portal, preco_antigo_q
+                    texto, _preco_trava_portal, preco_antigo_q, link=link_prod
                 )
                 if _bloq_portal:
                     log.info(
@@ -12029,7 +12044,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 tipo = resultado.get("tipo")
                 _preco_trava = preco if preco is not None else preco_atual_q
                 _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(
-                    texto, _preco_trava, preco_antigo_q
+                    texto, _preco_trava, preco_antigo_q, link=link_prod
                 )
                 if _bloq_travas:
                     log.info("TRAVA v9.4 (Varredura): bloqueado (%s) origem=%s", _motivo_travas, origem)
