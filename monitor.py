@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v10.5"
+BOT_VERSION = "v10.6"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -1117,7 +1117,7 @@ def _titulo_casa_trava_sistema(titulo, normal=None):
             return True
     return False
 
-PRECO_MAXIMO_NORMAL_MON = 4000.0
+PRECO_MAXIMO_NORMAL_MON = 2000.0
 PRECO_MAXIMO_NOTEBOOK_MON = 5000.0
 _TERMOS_NOTEBOOK_COMPUTADOR_MON = (
     "notebook", "notebooks", "laptop", "laptops", "macbook", "chromebook",
@@ -1628,46 +1628,7 @@ def extrair_imagem_next_data(texto):
 
 
 def _extrair_imagem_mercadolivre_api(url, timeout=1.5):
-    m = re.search(r"(MLB-?\d+)", str(url or ""), flags=re.IGNORECASE)
-    if not m:
-        return None
-    mlb = "MLB" + re.sub(r"\D", "", m.group(1))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
-        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-    }
-    try:
-        limite = min(float(timeout or 1.5), 1.5)
-    except (TypeError, ValueError):
-        limite = 1.5
-    if limite <= 0:
-        limite = 0.3
-    prazo = time.monotonic() + limite
-    for api in (
-        f"https://api.mercadolibre.com/items/{mlb}",
-        f"https://api.mercadolibre.com/products/{mlb}",
-    ):
-        restante = prazo - time.monotonic()
-        if restante <= 0.05:
-            break
-        try:
-            r = PAGE_SESSION.get(api, timeout=max(0.2, restante), headers=headers, allow_redirects=True)
-            if getattr(r, "status_code", 0) != 200:
-                continue
-            data = r.json() if getattr(r, "content", b"") else {}
-            pics = data.get("pictures") or []
-            if isinstance(pics, list) and pics:
-                p0 = pics[0] if isinstance(pics[0], dict) else {}
-                img = p0.get("secure_url") or p0.get("url")
-                if img:
-                    return str(img).replace("-I.jpg", "-O.jpg").replace("-I.png", "-O.png")
-            for chave in ("thumbnail", "secure_thumbnail"):
-                img = data.get(chave)
-                if isinstance(img, str) and img.startswith("http"):
-                    return img.replace("-I.jpg", "-O.jpg").replace("-I.png", "-O.png")
-        except Exception:
-            continue
+    """v10.6: API direta api.mercadolibre.com DESLIGADA."""
     return None
 
 
@@ -1700,10 +1661,8 @@ def extrair_imagem_pagina(link, timeout=1.5):
     elif resposta is not None:
         print(f"[AVISO] Imagem da página {link}: HTTP {resposta.status_code}", file=sys.stderr)
 
-    restante = limite - (time.monotonic() - inicio)
-    if restante <= 0.05:
-        return None
-    return _extrair_imagem_mercadolivre_api(link, timeout=restante)
+    # v10.6: API direta api.mercadolibre.com removida.
+    return None
 
 
 def _capturar_imagem_pagina_com_limite(link, limite=3.5):
@@ -4940,8 +4899,7 @@ def _executar_ciclo_monitor():
         fontes_gratis.append(("Pelando", monitorar_pelando))
     if "telegram" in config["fontes"]:
         fontes_gratis.append(("Telegram", monitorar_telegram))
-    if "kabum_ofertas" in config["fontes"]:
-        fontes_gratis.append(("KaBuM Ofertas", _monitorar_kabum_ofertas))
+    # v10.6: KaBuM Ofertas direto desligado.
     if "pichau" in config["fontes"]:
         fontes_gratis.append(("Pichau", _monitorar_pichau))
     if "terabyte" in config["fontes"]:
@@ -5086,41 +5044,13 @@ def _kabum_item_openbox(produto):
 
 
 def _coletar_ofertas_kabum_sync(timeout=KABUM_TIMEOUT):
-    itens = []
-    vistos = set()
-    sessao = requests.Session()
-    sessao.headers.update(KABUM_HEADERS)
-    limite = min(float(timeout or KABUM_TIMEOUT), 10.0)
-    fontes = (
-        (KABUM_API_HOME, lambda dados: dados.get("produtos") if isinstance(dados, dict) else [], _kabum_item_home),
-        (KABUM_API_OPENBOX, lambda dados: dados.get("data") if isinstance(dados, dict) else [], _kabum_item_openbox),
-    )
-    try:
-        for url, extrator, parser in fontes:
-            try:
-                resposta = sessao.get(url, headers=KABUM_HEADERS, timeout=limite, allow_redirects=True)
-                if resposta.status_code != 200:
-                    continue
-                dados = resposta.json()
-                for bruto in extrator(dados) or []:
-                    item = parser(bruto)
-                    if not item or item["item_id"] in vistos:
-                        continue
-                    vistos.add(item["item_id"])
-                    itens.append(item)
-            except (requests.RequestException, ValueError, OSError):
-                continue
-    finally:
-        try:
-            sessao.close()
-        except Exception:
-            pass
-    return itens
+    """v10.6: coleta KaBuM! direta DESLIGADA (sem API publica)."""
+    return []
 
 
 async def coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT):
-    """v9.0: coleta leve na API publica KaBuM! sem bloquear o loop (timeout 10s)."""
-    return await asyncio.to_thread(_coletar_ofertas_kabum_sync, timeout)
+    """v10.6: coleta KaBuM! direta DESLIGADA."""
+    return []
 
 
 def _kabum_listas_filtros_dinamicos(objeto=None, saida=None):
@@ -5729,7 +5659,7 @@ def validar_travas_e_bloqueios(
             if p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
                 return True, "notebook_computador_acima_5000"
         elif p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
-            return True, "teto_geral_4000"
+            return True, "teto_geral_2000"
         if _eh_tv_categoria_mon(texto_full) and p > 1000.0 + 1e-9:
             return True, "teto_tv_1000"
         if _titulo_eh_perfume(texto_full) and p > 100.0 + 1e-9:
@@ -5809,7 +5739,7 @@ def _kabum_passa_travas(item):
         if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return False, "notebook_computador_acima_5000"
     elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9:
-        return False, "teto_geral_4000"
+        return False, "teto_geral_2000"
     if _eh_tv_categoria_mon(titulo) and preco > 1000.0 + 1e-9:
         return False, "teto_tv_1000"
     if _titulo_eh_perfume(titulo) and preco > 100.0 + 1e-9:
@@ -6060,7 +5990,8 @@ def _kabum_enviar_mensagem(token, chat_id, texto, imagem=None):
 
 
 async def loop_coletor_kabum(token, chat_id, intervalo=KABUM_INTERVALO_SEGUNDOS, timeout=KABUM_TIMEOUT):
-    """v9.0: coletor KaBuM assincrono leve a cada 4 min (timeout 10s) com travas e dedup duplo."""
+    """v10.6: coletor KaBuM direto DESLIGADO (sem coleta/API/HTML direto)."""
+    return
     while True:
         try:
             itens = await coletar_ofertas_kabum_async(timeout=timeout)
@@ -6196,6 +6127,8 @@ async def loop_pesquisa_24h_monitor(intervalo=30):
 
 
 async def loop_coletor_kabum_monitor(intervalo=KABUM_INTERVALO_SEGUNDOS):
+    # v10.6: coletor KaBuM direto DESLIGADO.
+    return
     load_dotenv(BASE_DIR / ".env")
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -6238,17 +6171,15 @@ async def iniciar_monitoramento_continuo():
     tarefas = {}
     reiniciadores = {
         "pesquisa": lambda: loop_pesquisa_24h_monitor(intervalo=300),
-        "kabum": lambda: loop_coletor_kabum_monitor(intervalo=KABUM_INTERVALO_SEGUNDOS),
         "keepalive": lambda: loop_keepalive_monitor(intervalo=240),
     }
     tarefas["pesquisa"] = asyncio.create_task(reiniciadores["pesquisa"](), name="pesquisa-24h-monitor")
-    tarefas["kabum"] = asyncio.create_task(reiniciadores["kabum"](), name="kabum-24h-monitor")
     tarefas["keepalive"] = asyncio.create_task(reiniciadores["keepalive"](), name="keepalive-24h-monitor")
     tarefas["watchdog"] = asyncio.create_task(
         watchdog_pesquisa_24h(tarefas, reiniciadores=reiniciadores, intervalo=30),
         name="watchdog-pesquisa-24h",
     )
-    print(f"[INFO] Monitor {BOT_VERSION} 24h ativo (pesquisa + KaBuM + keep-alive + watchdog 30s).")
+    print(f"[INFO] Monitor {BOT_VERSION} 24h ativo (pesquisa + keep-alive + watchdog 30s; KaBuM direto desligado).")
     await asyncio.gather(*(t for n, t in tarefas.items() if n != "watchdog"))
 
 
@@ -6270,7 +6201,8 @@ if __name__ == "__main__":
 
 
 def _coletar_ofertas_kabum_ofertas_web(timeout=3.5):
-    """Coleta leve de ofertas e open box da KaBuM! via web scraping."""
+    """v10.6: coleta KaBuM! direta DESLIGADA."""
+    return []
     ofertas = []
     try:
         sessao = requests.Session()
@@ -6995,7 +6927,8 @@ def coletar_ofertas_centauro(timeout=3.5):
 
 
 def _monitorar_kabum_ofertas(token, chat_id, config, alertados, limite_alertas):
-    """Monitoramento de ofertas KaBuM! web scraping."""
+    """v10.6: monitoramento KaBuM! direto DESLIGADO."""
+    return 0
     ofertas = _coletar_ofertas_kabum_ofertas_web(timeout=3.5)
     total = 0
     for oferta in ofertas:

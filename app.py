@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.5"
+BOT_VERSION = "v10.6"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,7 +74,7 @@ _RETRY_AFTER_ATE = [0.0]
 _FILA_ENVIO_SEQ = [0]
 _FILA_ENVIO_WORKER_LOOP = [None]
 _WORKER_FILA_ENVIO_ATIVO = [False]
-SEMAFORO_TELETHON = asyncio.Semaphore(4)
+SEMAFORO_TELETHON = asyncio.Semaphore(8)
 SEMAFORO_SCRAPERS = asyncio.Semaphore(4)
 FILA_ENVIO = asyncio.PriorityQueue()
 PRODUTOS_ENVIADOS = {}
@@ -1589,10 +1589,10 @@ def _eh_bug_ou_desconto_60(texto, preco, preco_original=None):
 
 def _limite_preco_normal():
     try:
-        valor = float(CONFIG.get("preco_maximo", 4000) or 4000)
-        return valor if valor > 0 else 4000.0
+        valor = float(CONFIG.get("preco_maximo", 2000) or 2000)
+        return min(valor, 2000.0) if valor > 0 else 2000.0
     except (TypeError, ValueError):
-        return 4000.0
+        return 2000.0
 
 
 def _limite_preco_notebook():
@@ -1670,7 +1670,7 @@ def validar_travas_e_bloqueios(
             if preco_para_travas > _limite_preco_notebook() + 1e-9:
                 return True, "notebook_computador_acima_5000"
         elif preco_para_travas > _limite_preco_normal() + 1e-9:
-            return True, "teto_geral_4000"
+            return True, "teto_geral_2000"
         if _eh_tv_categoria(texto_limpo) and preco_para_travas > 1000.0 + 1e-9:
             return True, "teto_tv_1000"
         if _eh_perfume_categoria(texto_limpo) and preco_para_travas > 100.0 + 1e-9:
@@ -1732,7 +1732,7 @@ def validar_travas_e_bloqueios(
             return True, "SO_BUG:Brinquedos / Infantil"
         return True, f"so_bug_sem_bug_{_cat_sb}"
     # Produtos normais sem bug60: continuam para verificacoes abaixo
-    # (já passaram dos tetos universais: teto_geral_4000, TV, perfume, A/C)
+    # (já passaram dos tetos universais: teto_geral_2000, TV, perfume, A/C)
 
     # Override explicito do usuario no painel (nao fura anti-loop/tetos/bug)
     try:
@@ -2162,7 +2162,7 @@ def teste():
 
 def carregar_config():
     padrao = {
-        "preco_maximo": 4000,
+        "preco_maximo": 2000,
         "preco_minimo": 1,
         "desconto_minimo_percentual": 0,
         "preco_original_minimo": 0,
@@ -4947,7 +4947,7 @@ def _resultado_promocao_geral_livre(nome_limpo, texto, preco, preco_antigo, chat
         except Exception:
             eh_bug60 = False
         if not eh_bug60:
-            return False, preco, "teto_geral_4000", None
+            return False, preco, "teto_geral_2000", None
     ok_geral, motivo_geral = _promocao_geral_livre_ok(preco, preco_antigo)
     if ok_geral:
         return True, preco, "promocao_geral", None
@@ -5679,36 +5679,7 @@ def _extrair_imagem_mercadolivre_api(url, timeout=5):
 
 
 def _extrair_imagem_mercadolivre_api_impl(url, timeout=5):
-    m = re.search(r"(MLB-?\d+)", str(url or ""), flags=re.IGNORECASE)
-    if not m:
-        return None
-    mlb = "MLB" + re.sub(r"\D", "", m.group(1))
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
-        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
-    }
-    for api in (
-        f"https://api.mercadolibre.com/items/{mlb}",
-        f"https://api.mercadolibre.com/products/{mlb}",
-    ):
-        try:
-            r = requests.get(api, timeout=timeout, headers=headers)
-            if getattr(r, "status_code", 0) != 200:
-                continue
-            data = r.json() if r.content else {}
-            pics = data.get("pictures") or []
-            if isinstance(pics, list) and pics:
-                p0 = pics[0] if isinstance(pics[0], dict) else {}
-                img = p0.get("secure_url") or p0.get("url")
-                if img:
-                    return str(img).replace("-I.jpg", "-O.jpg").replace("-I.png", "-O.png")
-            for chave in ("thumbnail", "secure_thumbnail"):
-                img = data.get(chave)
-                if isinstance(img, str) and img.startswith("http"):
-                    return img.replace("-I.jpg", "-O.jpg").replace("-I.png", "-O.png")
-        except Exception:
-            continue
+    """v10.6: API direta api.mercadolibre.com DESLIGADA."""
     return None
 
 
@@ -5810,31 +5781,7 @@ def _extrair_preco_pagina(url, timeout=4):
             return None
         return v
 
-    m_ml = re.search(r"MLB-?(\d{6,})", str(url), flags=re.IGNORECASE)
-    if m_ml and _eh_url_mercadolivre(url):
-        mlb = "MLB" + m_ml.group(1)
-        for api in (
-            f"https://api.mercadolibre.com/items/{mlb}",
-            f"https://api.mercadolibre.com/products/{mlb}",
-        ):
-            try:
-                r_api = requests.get(api, timeout=timeout, headers=headers)
-                if getattr(r_api, "status_code", 0) != 200:
-                    continue
-                data = r_api.json() if getattr(r_api, "content", None) else {}
-                if not isinstance(data, dict):
-                    continue
-                candidatos = [
-                    data.get("price"),
-                    (data.get("buy_box_winner") or {}).get("price") if isinstance(data.get("buy_box_winner"), dict) else None,
-                    (data.get("sale_price") or {}).get("amount") if isinstance(data.get("sale_price"), dict) else None,
-                ]
-                for cand in candidatos:
-                    val = _num(cand)
-                    if val is not None:
-                        return round(val, 2)
-            except Exception:
-                continue
+    # v10.6: API direta api.mercadolibre.com removida.
 
     try:
         r = requests.get(str(url), timeout=timeout, allow_redirects=True, headers=headers)
@@ -6660,6 +6607,9 @@ def _enviados_hoje_consultar(chaves, preco_num):
         return True, [], []
     preco_atual = float(preco_num) if preco_num is not None else 0.0
     hoje = _dia_br_de_ts()
+    bloqueio_log = None
+    chaves_antigas = []
+    msgs = []
     with LOCK_ENVIO_GLOBAL:
         for k in list(_ENVIADOS_HOJE.keys()):
             info = _ENVIADOS_HOJE.get(k)
@@ -6686,22 +6636,25 @@ def _enviados_hoje_consultar(chaves, preco_num):
             and preco_anterior > 0
             and preco_atual <= preco_anterior * 0.95
         )
+        chaves_antigas = [k for k, _ in encontrados]
         if not queda_real:
-            log.info(
-                "TRAVA DEDUP HOJE: bloqueado_repetido_hoje %s (anterior R$ %.2f, atual R$ %.2f)",
-                chaves[0] if chaves else "?", preco_anterior, preco_atual,
-            )
-            return False, [], [k for k, _ in encontrados]
-        msgs = []
-        for _, info in encontrados:
-            try:
-                mid = int(info.get("message_id") or 0)
-            except (TypeError, ValueError):
-                mid = 0
-            cid = str(info.get("chat_id") or "").strip()
-            if mid and (cid, mid) not in msgs:
-                msgs.append((cid, mid))
-        return True, msgs, [k for k, _ in encontrados]
+            bloqueio_log = (chaves[0] if chaves else "?", preco_anterior, preco_atual)
+        else:
+            for _, info in encontrados:
+                try:
+                    mid = int(info.get("message_id") or 0)
+                except (TypeError, ValueError):
+                    mid = 0
+                cid = str(info.get("chat_id") or "").strip()
+                if mid and (cid, mid) not in msgs:
+                    msgs.append((cid, mid))
+    if bloqueio_log:
+        log.info(
+            "TRAVA DEDUP HOJE: bloqueado_repetido_hoje %s (anterior R$ %.2f, atual R$ %.2f)",
+            bloqueio_log[0], bloqueio_log[1], bloqueio_log[2],
+        )
+        return False, [], chaves_antigas
+    return True, msgs, chaves_antigas
 
 
 def _enviados_hoje_reservar(chaves, preco_num, chat_id):
@@ -6799,22 +6752,22 @@ def _registrar_retry_after_telegram(dados=None):
     return espera
 
 
-def _aplicar_rate_limit_envio_global():
-    """Respeita intervalo minimo de 1.2s e RetryAfter do Telegram."""
+def _espera_rate_limit_envio_global():
+    """Calcula espera em RAM (<1ms), sem sleep e sem rede/disco."""
     with _ENVIO_RATE_LOCK:
-        for _ in range(3):
-            espera_retry = max(0.0, _RETRY_AFTER_ATE[0] - time.time())
-            espera_intervalo = 0.0
-            mono = time.monotonic()
-            if _ULTIMO_ENVIO_TG_TS[0] > 0:
-                desde = mono - _ULTIMO_ENVIO_TG_TS[0]
-                if desde < _ENVIO_INTERVALO_MINIMO_SEGUNDOS:
-                    espera_intervalo = _ENVIO_INTERVALO_MINIMO_SEGUNDOS - desde
-            espera = max(espera_retry, espera_intervalo)
-            if espera <= 0.001:
-                _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
-                return
-            time.sleep(min(espera, 30.0))
+        espera_retry = max(0.0, _RETRY_AFTER_ATE[0] - time.time())
+        espera_intervalo = 0.0
+        mono = time.monotonic()
+        if _ULTIMO_ENVIO_TG_TS[0] > 0:
+            desde = mono - _ULTIMO_ENVIO_TG_TS[0]
+            if desde < _ENVIO_INTERVALO_MINIMO_SEGUNDOS:
+                espera_intervalo = _ENVIO_INTERVALO_MINIMO_SEGUNDOS - desde
+        return max(espera_retry, espera_intervalo)
+
+
+def _aplicar_rate_limit_envio_global():
+    """Marca horario do envio em RAM (<1ms); espera fica no worker async."""
+    with _ENVIO_RATE_LOCK:
         _ULTIMO_ENVIO_TG_TS[0] = time.monotonic()
 
 
@@ -6834,6 +6787,12 @@ async def worker_fila_envio(intervalo=1.2):
         while True:
             _prioridade, _seq, job = await FILA_ENVIO.get()
             fut = job.get("future") if isinstance(job, dict) else None
+            try:
+                espera_rate = _espera_rate_limit_envio_global()
+                if espera_rate > 0:
+                    await asyncio.sleep(min(espera_rate, 30.0))
+            except Exception:
+                pass
             try:
                 fn = job.get("fn") if isinstance(job, dict) else None
                 resultado = False
@@ -8086,55 +8045,20 @@ async def _processar_item_kabum_app(item):
 
 
 async def _loop_coletor_kabum_app():
-    """v9.0: coletor KaBuM assincrono leve (4 min, timeout 10s, nao bloqueia loop)."""
-    try:
-        import monitor as _monitor_legado
-    except Exception as e:
-        log.warning("Coletor KaBuM desativado (falha import monitor): %s", e)
-        return
-    while True:
-        try:
-            await asyncio.sleep(KABUM_INTERVALO_SEGUNDOS)
-            itens = await _monitor_legado.coletar_ofertas_kabum_async(timeout=KABUM_TIMEOUT)
-            _registrar_busca_internet("KaBuM", len(itens or []))
-            _log_busca_internet()
-            for item in itens or []:
-                try:
-                    await _processar_item_kabum_app(item)
-                except Exception as e_item:
-                    log.debug("Erro item KaBuM: %s", e_item)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.warning("Coletor KaBuM falhou no ciclo: %s", e)
+    """v10.6: KaBuM! direto DESLIGADO (sem coleta/API/HTML direto)."""
+    log.info("[LOJAS] Coletor KaBuM direto desligado.")
+    return
 
 
 def _executar_ciclo_mercadolivre_app():
-    itens = buscar_ml_html(max_por_fonte=30)
-    novos, _ = processar_e_enviar_ml(
-        itens,
-        limite_envio=None,
-        origem_label="Mercado Livre (HTML)",
-    )
-    return int(novos or 0), len(itens or [])
+    """v10.6: Mercado Livre direto DESLIGADO (sem coleta/API/HTML direto)."""
+    return 0, 0
 
 
 async def _loop_mercadolivre_app():
-    """v9.5: busca continua Mercado Livre 24h isolada em thread."""
-    while True:
-        try:
-            novos, total = await asyncio.to_thread(_executar_ciclo_mercadolivre_app)
-            _registrar_busca_internet("ML", total)
-            _log_busca_internet()
-            if novos:
-                log.info("ML HTML 24h: %d alerta(s) novo(s)", novos)
-            else:
-                log.info("ML HTML 24h: ciclo sem alertas novos (extraidos=%d)", total)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.error("Erro motor Mercado Livre HTML 24h: %s", e)
-        await asyncio.sleep(60)
+    """v10.6: loop Mercado Livre direto DESLIGADO (sem coleta/API/HTML direto)."""
+    log.info("[LOJAS] Coletor Mercado Livre direto desligado.")
+    return
 
 
 async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal=25, janela_segundos=None):
@@ -8490,11 +8414,15 @@ async def motor_telegram():
 
             _tarefas_eventos_tg = set()
 
+            async def _executar_evento_ao_vivo_com_semaforo(ev):
+                async with SEMAFORO_TELETHON:
+                    await _processar_evento_ao_vivo(ev)
+
             @client.on(events.NewMessage(incoming=True))
             async def handler(event):
-                # v9.7: escuta ao vivo dispara imediatamente sem fila, em task propria.
+                # v10.6: escuta ao vivo com SEMAFORO_TELETHON (max 8) em task propria.
                 try:
-                    _tarefa_evento = asyncio.create_task(_processar_evento_ao_vivo(event))
+                    _tarefa_evento = asyncio.create_task(_executar_evento_ao_vivo_com_semaforo(event))
                     _tarefas_eventos_tg.add(_tarefa_evento)
                     _tarefa_evento.add_done_callback(_tarefas_eventos_tg.discard)
                 except Exception as e_task:
@@ -8514,8 +8442,6 @@ async def motor_telegram():
                 "scanner": lambda: _loop_automatico_unificado_30s(),
                 "reforco": lambda: _loop_reforco_historico_canais(client, entidades),
                 "keepalive": lambda: _loop_keepalive_render(),
-                "kabum": lambda: _loop_coletor_kabum_app(),
-                "mercadolivre": lambda: _loop_mercadolivre_app(),
             }
 
             tarefas["scanner"] = asyncio.create_task(
@@ -8530,14 +8456,6 @@ async def motor_telegram():
                 _loop_keepalive_render(),
                 name="keepalive-render-async",
             )
-            tarefas["kabum"] = asyncio.create_task(
-                _loop_coletor_kabum_app(),
-                name="coletor-kabum-4min",
-            )
-            tarefas["mercadolivre"] = asyncio.create_task(
-                _loop_mercadolivre_app(),
-                name="coletor-mercadolivre-24h",
-            )
             task_watchdog = asyncio.create_task(
                 watchdog_pesquisa_24h(
                     tarefas,
@@ -8550,7 +8468,7 @@ async def motor_telegram():
             _registrar_runtime_telethon(asyncio.get_running_loop(), client, entidades)
             _definir_status_telethon("conectado")
             log.info(
-                "Motor Telegram MTProto ATIVO (escuta ao vivo via create_task) + ciclo automatico 30s (11 sites em paralelo com asyncio.gather 3-4s) + reforco historico 60s/4 msgs + ML + KaBuM + watchdog + keep-alive."
+                "Motor Telegram MTProto ATIVO (escuta ao vivo com SEMAFORO_TELETHON=8) + ciclo automatico 30s (6 agregadores com SEMAFORO_SCRAPERS=4) + reforco historico 60s/4 msgs + watchdog + keep-alive. 5 lojas diretas desligadas."
             )
             await client.run_until_disconnected()
         except asyncio.CancelledError:
@@ -8888,7 +8806,8 @@ def _eh_url_mercadolivre(url):
 
 
 def _mercadolivre_link_quebrado(url, timeout=3):
-    """Checa ML via API/GET leve; true apenas quando a pagina nao existe."""
+    """v10.6: validacao direta ML DESLIGADA (sem API/HTML direto)."""
+    return False
     if not _eh_url_mercadolivre(url):
         return False
     chave = url_limpa_dedup(url) or str(url)
@@ -11046,6 +10965,8 @@ def _extrair_cards_genericos_loja(html_texto, base_url, origem, filtro_host=None
 
 
 def _buscar_shopee_direto(max_items=20):
+    # v10.6: Shopee direta DESLIGADA (sem coleta/API/HTML direto).
+    return []
     if requests is None:
         return []
     headers = {
@@ -11128,6 +11049,8 @@ def _buscar_shopee_direto(max_items=20):
 
 
 def _buscar_ml_direto(max_items=20):
+    # v10.6: Mercado Livre direto DESLIGADO (sem API/HTML direto).
+    return []
     headers = dict(ML_API_HEADERS)
     urls = [
         f"https://api.mercadolibre.com/sites/MLB/search?q=ofertas&limit={max_items}",
@@ -11200,6 +11123,8 @@ def _buscar_ml_direto(max_items=20):
 
 
 def _buscar_ml_html_direto(max_items=20):
+    # v10.6: HTML direto do Mercado Livre DESLIGADO.
+    return []
     try:
         r = requests.get("https://www.mercadolivre.com.br/ofertas", headers=ML_HEADERS, timeout=5)
         if getattr(r, "status_code", 0) != 200 or not getattr(r, "text", ""):
@@ -11220,6 +11145,8 @@ def _buscar_ml_html_direto(max_items=20):
 
 
 def _buscar_amazon_direto(max_items=20):
+    # v10.6: Amazon direta DESLIGADA (sem coleta/HTML direto).
+    return []
     headers = {
         **PORTAL_HEADERS,
         "Referer": "https://www.amazon.com.br/",
@@ -11299,6 +11226,8 @@ def _buscar_amazon_direto(max_items=20):
 
 
 def _buscar_magalu_direto(max_items=20):
+    # v10.6: Magalu direta DESLIGADA (sem coleta/HTML direto).
+    return []
     urls = [
         "https://www.magazineluiza.com.br/ofertas",
         "https://www.magazineluiza.com.br/ofertas-do-dia",
@@ -11326,45 +11255,23 @@ def _buscar_magalu_direto(max_items=20):
 
 
 def buscar_shopee_ofertas(max_items=20):
-    diretos = _buscar_shopee_direto(max_items=max_items)
-    if diretos:
-        return diretos
-    fallback = _ofertas_fallback_loja_v6("shopee", max_items=max_items)
-    if fallback:
-        log.info("Shopee: %d oferta(s) via fallback de portais.", len(fallback))
-    return fallback
+    """v10.6: Shopee direta DESLIGADA."""
+    return []
 
 
 def buscar_mercado_livre_ofertas(max_items=20):
-    diretos = _buscar_ml_direto(max_items=max_items)
-    if not diretos:
-        diretos = _buscar_ml_html_direto(max_items=max_items)
-    if diretos:
-        return diretos
-    fallback = _ofertas_fallback_loja_v6("mercadolivre", max_items=max_items)
-    if fallback:
-        log.info("Mercado Livre: %d oferta(s) via fallback de portais.", len(fallback))
-    return fallback
+    """v10.6: Mercado Livre direto DESLIGADO."""
+    return []
 
 
 def buscar_amazon_ofertas(max_items=20):
-    diretos = _buscar_amazon_direto(max_items=max_items)
-    if diretos:
-        return diretos
-    fallback = _ofertas_fallback_loja_v6("amazon", max_items=max_items)
-    if fallback:
-        log.info("Amazon: %d oferta(s) via fallback de portais.", len(fallback))
-    return fallback
+    """v10.6: Amazon direta DESLIGADA."""
+    return []
 
 
 def buscar_magalu_ofertas(max_items=20):
-    diretos = _buscar_magalu_direto(max_items=max_items)
-    if diretos:
-        return diretos
-    fallback = _ofertas_fallback_loja_v6("magalu", max_items=max_items)
-    if fallback:
-        log.info("Magalu: %d oferta(s) via fallback de portais.", len(fallback))
-    return fallback
+    """v10.6: Magalu direta DESLIGADA."""
+    return []
 
 
 def buscar_canais_varredura(limite_por_canal=VARREDURA_MANUAL_LIMITE_CANAL, janela_segundos=None):
@@ -11452,6 +11359,8 @@ def _item_ml_para_varredura(it, origem_padrao="Mercado Livre"):
 
 
 def _coletar_ml_varredura_manual(max_items=30):
+    # v10.6: varredura manual Mercado Livre DESLIGADA.
+    return []
     itens = []
     vistos = set()
     funcoes = (
@@ -11486,6 +11395,8 @@ def _coletar_ml_varredura_manual(max_items=30):
 
 
 def _coletar_kabum_varredura_manual(max_items=30):
+    # v10.6: varredura manual KaBuM! DESLIGADA.
+    return []
     try:
         import monitor as _monitor_kabum
         brutos = _monitor_kabum._coletar_ofertas_kabum_sync(timeout=10)
@@ -11595,8 +11506,41 @@ def _coletar_pechinchou_app(max_items=30):
     return _converter_itens_externos_varredura(brutos, "Pechinchou", "pechinchou", max_items)
 
 
+_SCRAPER_LOOP_LOCK = threading.Lock()
+_SCRAPER_LOOP = None
+
+
+def _obter_loop_scrapers():
+    global _SCRAPER_LOOP
+    with _SCRAPER_LOOP_LOCK:
+        loop = _SCRAPER_LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            return loop
+        loop = asyncio.new_event_loop()
+
+        def _rodar_loop_scrapers():
+            asyncio.set_event_loop(loop)
+            loop.run_forever()
+
+        threading.Thread(
+            target=_rodar_loop_scrapers, name="loop-scrapers-agregadores", daemon=True
+        ).start()
+        for _ in range(200):
+            if loop.is_running():
+                break
+            time.sleep(0.01)
+        _SCRAPER_LOOP = loop
+        return loop
+
+
+def _executar_no_loop_scrapers(coro):
+    loop = _obter_loop_scrapers()
+    futuro = asyncio.run_coroutine_threadsafe(coro, loop)
+    return futuro.result(timeout=60)
+
+
 async def _buscar_ofertas_ciclo_rapido_async(fontes, timeouts):
-    """v9.7: todos os sites em paralelo com asyncio.gather(..., return_exceptions=True)."""
+    """v10.6: agregadores em paralelo com SEMAFORO_SCRAPERS=4 em loop persistente."""
     loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, len(fontes)), thread_name_prefix="ciclo-ofertas"
@@ -11604,7 +11548,8 @@ async def _buscar_ofertas_ciclo_rapido_async(fontes, timeouts):
 
     async def _executar(nome, fn, espera):
         try:
-            retorno = await asyncio.wait_for(loop.run_in_executor(executor, fn), timeout=espera)
+            async with SEMAFORO_SCRAPERS:
+                retorno = await asyncio.wait_for(loop.run_in_executor(executor, fn), timeout=espera)
             return nome, retorno or [], None
         except asyncio.TimeoutError:
             return nome, [], f"timeout {espera:g}s"
@@ -11633,7 +11578,7 @@ async def _buscar_ofertas_ciclo_rapido_async(fontes, timeouts):
 
 
 def buscar_ofertas_ciclo_rapido(max_items=40):
-    # v9.7: os 11 sites da internet em paralelo (ciclo ~3-4s).
+    # v10.6: somente agregadores (KaBuM, ML, Amazon, Magalu e Shopee desligados).
     fontes = [
         ("Gatry", lambda: buscar_gatry(max_items=max_items)),
         ("Pelando", lambda: buscar_pelando(max_items=max_items)),
@@ -11641,17 +11586,10 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
         ("Hardmob", lambda: buscar_hardmob(max_items=max_items)),
         ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_items)),
         ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_items)),
-        ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_items)),
-        ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_items)),
-        ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_items)),
-        ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_items)),
-        ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_items)),
     ]
     timeouts = {nome: 9.0 for nome, _fn in fontes}
-    timeouts["KaBuM!"] = 12.0
-    timeouts["Mercado Livre"] = 12.0
     try:
-        return asyncio.run(_buscar_ofertas_ciclo_rapido_async(fontes, timeouts))
+        return _executar_no_loop_scrapers(_buscar_ofertas_ciclo_rapido_async(fontes, timeouts))
     except Exception as e:
         log.warning("Ciclo rapido: falha na coleta paralela: %s", e)
         return []
@@ -11767,7 +11705,7 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
-    log.info("Ciclo continuo %s ATIVO (a cada 8s, 11 sites em paralelo com asyncio.gather, ciclo ~3-4s).", BOT_VERSION)
+    log.info("Ciclo continuo %s ATIVO (a cada 8s, 6 agregadores com SEMAFORO_SCRAPERS=4; 5 lojas diretas desligadas).", BOT_VERSION)
     while True:
         try:
             novos, total = executar_ciclo_rapido_uma_vez()
@@ -11926,10 +11864,16 @@ async def _coletar_ofertas_completas_async(fontes, timeouts):
     async def _executar_fonte(nome, fn):
         espera = float(timeouts.get(nome, 20))
         try:
-            retorno = await asyncio.wait_for(
-                loop.run_in_executor(executor, fn),
-                timeout=espera,
-            )
+            async def _rodar_fonte():
+                return await asyncio.wait_for(
+                    loop.run_in_executor(executor, fn),
+                    timeout=espera,
+                )
+            if nome == "Canais Telegram":
+                retorno = await _rodar_fonte()
+            else:
+                async with SEMAFORO_SCRAPERS:
+                    retorno = await _rodar_fonte()
             return {"nome": nome, "itens": retorno or [], "erro": None}
         except asyncio.TimeoutError:
             return {"nome": nome, "itens": [], "erro": f"timeout {espera:g}s"}
@@ -11968,16 +11912,10 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
             ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
             ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
-            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
-            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
-            ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_por_fonte)),
-            ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_por_fonte)),
-            ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_por_fonte)),
         ]
         timeouts = {nome: 12.0 for nome, _fn in fontes}
     else:
-        # v9.7: os 11 sites da internet rodam juntos com asyncio.gather(return_exceptions=True).
-        # Canais Telegram ficam na escuta ao vivo + reforco leve de 60s/4 msgs.
+        # v10.6: somente agregadores (5 lojas diretas desligadas).
         fontes = [
             ("Gatry", lambda: buscar_gatry(max_items=max_por_fonte)),
             ("Pelando", lambda: buscar_pelando(max_items=max_por_fonte)),
@@ -11985,15 +11923,8 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             ("Hardmob", lambda: buscar_hardmob(max_items=max_por_fonte)),
             ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
             ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
-            ("KaBuM!", lambda: _coletar_kabum_varredura_manual(max_items=max_por_fonte)),
-            ("Mercado Livre", lambda: _coletar_ml_varredura_manual(max_items=max_por_fonte)),
-            ("Amazon", lambda: buscar_amazon_ofertas(max_items=max_por_fonte)),
-            ("Magalu", lambda: buscar_magalu_ofertas(max_items=max_por_fonte)),
-            ("Shopee", lambda: buscar_shopee_ofertas(max_items=max_por_fonte)),
         ]
         timeouts = {nome: 9.0 for nome, _fn in fontes}
-        timeouts["KaBuM!"] = 12.0
-        timeouts["Mercado Livre"] = 12.0
     por_fonte = {
         nome: {
             "coletadas": 0,
@@ -12008,7 +11939,7 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
         for nome, _fn in fontes
     }
     try:
-        saida_async = asyncio.run(_coletar_ofertas_completas_async(fontes, timeouts))
+        saida_async = _executar_no_loop_scrapers(_coletar_ofertas_completas_async(fontes, timeouts))
     except Exception as e:
         log.warning("Varredura unificada: falha na coleta paralela: %s", e)
         saida_async = [{"nome": nome, "itens": [], "erro": str(e)} for nome, _ in fontes]
@@ -12982,6 +12913,8 @@ def item_elegivel_ml(item, origem_tipo="notebook", chat_id=None):
 
 
 def _buscar_ml_api_queries():
+    # v10.6: API direta api.mercadolibre.com DESLIGADA.
+    return []
     consultas = [
         ("https://api.mercadolibre.com/sites/MLB/search?q=notebook+lenovo+loq&condition=new&sort=price_asc&limit=50", "loq"),
         ("https://api.mercadolibre.com/sites/MLB/search?category=MLB1652&condition=new&sort=price_asc&limit=50", "notebook"),
@@ -13018,6 +12951,8 @@ def _buscar_ml_api_queries():
 
 
 def buscar_ml_html(max_por_fonte=40):
+    # v10.6: HTML/API direto do Mercado Livre DESLIGADO.
+    return []
     resultados = []
     resultados.extend(_buscar_ml_api_queries())
 
@@ -13350,7 +13285,8 @@ def buscar_agora():
 
 
 def motor_mercadolivre():
-    log.info("Motor Mercado Livre ATIVO (HTML, poll 60s).")
+    log.info("Motor Mercado Livre direto DESLIGADO (v10.6).")
+    return
     while True:
         try:
             itens = buscar_ml_html(max_por_fonte=30)
@@ -13956,6 +13892,8 @@ def buscar_promobit_termo(termo):
 
 
 def buscar_mercado_livre_termo(termo):
+    # v10.6: busca direta Mercado Livre DESLIGADA.
+    return []
     out = []
     try:
         r = requests.get(
@@ -14002,6 +13940,8 @@ def buscar_mercado_livre_termo(termo):
 
 
 def buscar_amazon_termo(termo):
+    # v10.6: busca direta Amazon DESLIGADA.
+    return []
     out = []
     try:
         headers = dict(PORTAL_HEADERS)
@@ -14086,6 +14026,8 @@ def _coletar_loja_por_links(html_texto, base_url, origem, termo, href_pred, limi
 
 
 def buscar_magalu_termo(termo):
+    # v10.6: busca direta Magalu DESLIGADA.
+    return []
     try:
         url = f"https://www.magazineluiza.com.br/busca/{quote(termo)}/"
         r = requests.get(url, headers=PORTAL_HEADERS, timeout=4)
@@ -14101,6 +14043,8 @@ def buscar_magalu_termo(termo):
 
 
 def buscar_shopee_termo(termo):
+    # v10.6: busca direta Shopee DESLIGADA.
+    return []
     try:
         url = f"https://shopee.com.br/search?keyword={quote(termo)}"
         headers = dict(PORTAL_HEADERS)
@@ -14122,10 +14066,6 @@ def _buscar_fontes_monitoramento(termo):
         ("Telegram", lambda: buscar_telegram_historico(termo)),
         ("Pelando", lambda: buscar_pelando_termo(termo)),
         ("Promobit", lambda: buscar_promobit_termo(termo)),
-        ("Mercado Livre", lambda: buscar_mercado_livre_termo(termo)),
-        ("Amazon", lambda: buscar_amazon_termo(termo)),
-        ("Magazine Luiza", lambda: buscar_magalu_termo(termo)),
-        ("Shopee", lambda: buscar_shopee_termo(termo)),
     ]
     todos = []
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(fontes), thread_name_prefix="mon-busca")
@@ -16044,7 +15984,7 @@ def iniciar_motores():
             if not _KEEPALIVE_THREAD_INICIADA:
                 _KEEPALIVE_THREAD_INICIADA = True
                 _iniciar_thread_supervisionada("keepalive-render", motor_keepalive_render)
-        _iniciar_thread_supervisionada("motor-mercadolivre", motor_mercadolivre)
+        # v10.6: motor Mercado Livre direto desligado.
     else:
         log.info("Keep-alive Render assincrono ativo no loop Telethon (thread sincrona nao duplicada).")
 
