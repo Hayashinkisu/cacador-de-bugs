@@ -1342,11 +1342,24 @@ def _validar_anti_loop(texto="", origem="", canal="", titulo="", msg=None):
     base = normalizar(f"{texto or ''} {titulo or ''}")
     if not base:
         return False, None
+    destinos = ids_chats_destino_telegram()
+    is_destino = canal and str(canal) in map(str, destinos)
+    if is_destino:
+        if "(canal: @promos)" in base:
+            return True, "anti_loop_legenda_promos"
+        for marcador in _ASSINATURAS_INTERNAS_ANTI_LOOP:
+            if normalizar(marcador) in base:
+                return True, "anti_loop_assinatura_interna"
+        if "preço no link" in base or "preco no link" in base:
+            return True, "anti_loop_assinatura_interna"
+        return False, None
     if "(canal: @promos)" in base:
-        return True, "anti_loop_legenda_promos"
+        pass
     for marcador in _ASSINATURAS_INTERNAS_ANTI_LOOP:
         if normalizar(marcador) in base:
-            return True, "anti_loop_assinatura_interna"
+            pass
+    if "preço no link" in base or "preco no link" in base:
+        pass
     return False, None
 
 
