@@ -805,6 +805,36 @@ SINONIMOS_FILAMENTO_3D_SO_BUG = {
     "filamento 1,75mm", "filamento 1.75mm", "filamento impressora 3d", "voolt3d",
 }
 
+SINONIMOS_SANDUICHEIRA_SO_BUG = {
+    "sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill",
+}
+
+SINONIMOS_FERRO_PASSAR_SO_BUG = {
+    "ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco",
+    "passadeira a vapor",
+}
+
+SINONIMOS_GRILL_SO_BUG = {
+    "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
+}
+
+
+def _categoria_novas_travas_so_bug(texto):
+    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar e Grill."""
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return None
+    for nome, sinonimos in (
+        ("Sanduicheira", SINONIMOS_SANDUICHEIRA_SO_BUG),
+        ("Ferro de Passar", SINONIMOS_FERRO_PASSAR_SO_BUG),
+        ("Grill", SINONIMOS_GRILL_SO_BUG),
+    ):
+        for sinonimo in sinonimos:
+            tn = _normalizar_para_termos_so_bug(sinonimo)
+            if tn and re.search(r"(?<![a-z0-9])" + re.escape(tn) + r"(?:s|es)?(?![a-z0-9])", t):
+                return nome
+    return None
+
 
 def _normalizar_para_termos_so_bug(texto):
     """Normaliza texto para matching de sinônimos em modo Só Bug (sem acentos, minúsculas)."""
@@ -861,6 +891,17 @@ def _categoria_para_so_bug(texto):
         if tn and tn in t:
             return "filamento_3d", sinonimo
 
+    # Verificar Sanduicheira / Ferro de Passar / Grill (SO_BUG >= 75% OFF)
+    for categoria_grupo, sinonimos_grupo in (
+        ("sanduicheira", SINONIMOS_SANDUICHEIRA_SO_BUG),
+        ("ferro_passar", SINONIMOS_FERRO_PASSAR_SO_BUG),
+        ("grill", SINONIMOS_GRILL_SO_BUG),
+    ):
+        for sinonimo in sinonimos_grupo:
+            tn = _normalizar_para_termos_so_bug(sinonimo)
+            if tn and tn in t:
+                return categoria_grupo, sinonimo
+
     return None
 
 
@@ -889,6 +930,14 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
     termos_suplementos = ("whey", "creatina", "pre-treino", "pretreino", "pre treino", "bcaa", "isolado", "isolada")
     if any(termo in t_suplemento for termo in termos_suplementos):
         return False, None
+
+    # Sanduicheira / Ferro de Passar / Grill: exige desconto real >= 75%
+    nome_grupo_novo = _categoria_novas_travas_so_bug(titulo)
+    if nome_grupo_novo:
+        ok_bug_novo, _pct_novo, _orig_novo, _atual_novo = _desconto_bug_comprovado(titulo, preco, None)
+        if ok_bug_novo:
+            return False, None
+        return True, f"SO_BUG:{nome_grupo_novo}"
 
     # Verificar categorias restritas com limites de preço
     cat = _categoria_para_so_bug(titulo)
@@ -981,6 +1030,9 @@ _SINONIMOS_TRAVAS_SISTEMA = {
     "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
     "iphone": ("iphone", "iphones"),
     "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
+    "sanduicheira": ("sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill"),
+    "ferro de passar": ("ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco", "passadeira a vapor"),
+    "grill": ("grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman"),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "ubook"),
     "brinquedo": (
@@ -1468,6 +1520,9 @@ def _eh_airsoft_armas_replicas_so_bug(texto):
 
 
 def _categoria_so_bug_ampliada(texto):
+    nome_grupo_novo = _categoria_novas_travas_so_bug(texto)
+    if nome_grupo_novo:
+        return nome_grupo_novo.lower().replace(" ", "_")
     if _eh_cafe_consumivel_so_bug(texto):
         return "cafe_consumivel"
     if _eh_pet_so_bug(texto):
@@ -1656,6 +1711,14 @@ def validar_travas_e_bloqueios(
 
     # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 75%
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
+    _nome_grupo_novo = _categoria_novas_travas_so_bug(texto_limpo)
+    if _nome_grupo_novo:
+        _ok_bug_novo, _pct_novo, _orig_novo, _atual_novo = _desconto_bug_comprovado(
+            texto_limpo, preco_para_travas, preco_original
+        )
+        if preco_para_travas is None or preco_para_travas <= 0 or not _ok_bug_novo:
+            return True, f"SO_BUG:{_nome_grupo_novo}"
+        return False, f"APROVADO_BUG:{_nome_grupo_novo}"
     if _eh_relogio_smartwatch_so_bug(texto_limpo):
         if preco_para_travas is None or preco_para_travas <= 0 or not bug60:
             return True, "SO_BUG:Relógios / Smartwatches"
@@ -2410,6 +2473,9 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "mala bordo", "modo": "bug"},
     {"termo": "conjunto de malas", "modo": "bug"},
     {"termo": "bagagem", "modo": "bug"},
+    {"termo": "Sanduicheira", "modo": "bug"},
+    {"termo": "Ferro de Passar", "modo": "bug"},
+    {"termo": "Grill", "modo": "bug"},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},

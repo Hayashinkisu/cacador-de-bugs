@@ -339,6 +339,9 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "mala bordo", "modo": "bug"},
     {"termo": "conjunto de malas", "modo": "bug"},
     {"termo": "bagagem", "modo": "bug"},
+    {"termo": "Sanduicheira", "modo": "bug"},
+    {"termo": "Ferro de Passar", "modo": "bug"},
+    {"termo": "Grill", "modo": "bug"},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},
@@ -1083,6 +1086,9 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "smart tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
     "tv": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
     "televisor": ("smart tv", "smarttv", "televisor", "televisao", "tv", "android tv", "google tv", "roku tv", "4k uhd tv", "qled", "oled"),
+    "sanduicheira": ("sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill"),
+    "ferro de passar": ("ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco", "passadeira a vapor"),
+    "grill": ("grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman"),
 }
 
 
@@ -5254,6 +5260,9 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "jogos midia fisica": ("jogos", "jogo", "midia fisica", "game", "games", "ps4", "ps5", "xbox", "nintendo", "switch", "steam", "nuuvem", "epic games", "dlc", "gift card"),
     "placa mae": ("placa mae", "placa-mae", "motherboard", "b450", "b550", "b650", "b850", "a320", "a520", "a620", "h510", "h610", "b660", "b760", "z690", "z790", "x570", "x670", "am4", "am5", "lga 1200", "lga 1700", "lga 1851"),
     "acessorio peca": ("acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo", "adaptador", "fonte", "carregador", "pelicula", "adesivo", "parafuso"),
+    "sanduicheira": ("sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill"),
+    "ferro de passar": ("ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco", "passadeira a vapor"),
+    "grill": ("grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman"),
 }
 
 
@@ -5334,6 +5343,32 @@ def _eh_relogio_smartwatch_so_bug_mon(texto):
     if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_RELOGIO):
         return True
     return re.search(r"(?<![a-z0-9])watch\s*\d+", tn) is not None
+
+
+_SO_BUG_MON_TERMOS_SANDUICHEIRA = (
+    "sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill",
+)
+_SO_BUG_MON_TERMOS_FERRO_PASSAR = (
+    "ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco",
+    "passadeira a vapor",
+)
+_SO_BUG_MON_TERMOS_GRILL = (
+    "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
+)
+
+
+def _categoria_novas_travas_so_bug_mon(texto):
+    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar e Grill."""
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return None
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_SANDUICHEIRA):
+        return "Sanduicheira"
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_FERRO_PASSAR):
+        return "Ferro de Passar"
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_GRILL):
+        return "Grill"
+    return None
 
 
 def _eh_cafe_consumivel_mon(texto):
@@ -5469,6 +5504,9 @@ def _eh_airsoft_armas_replicas_mon(texto):
 
 def _categoria_so_bug_ampliada_mon(texto):
     tn = _norm_so_bug_mon(texto)
+    nome_grupo_novo = _categoria_novas_travas_so_bug_mon(texto)
+    if nome_grupo_novo:
+        return nome_grupo_novo.lower().replace(" ", "_")
     if _eh_relogio_smartwatch_so_bug_mon(texto):
         return "relogio_smartwatch"
     if _so_bug_contem_mon(tn, ("oculos", "óculos", "ray-ban", "gafes")):
@@ -5710,6 +5748,15 @@ def validar_travas_e_bloqueios(
             return True, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
         return False, "APROVADO_BUG:Relógios / Smartwatches"
 
+    _nome_grupo_novo_mon = _categoria_novas_travas_so_bug_mon(texto_full)
+    if _nome_grupo_novo_mon:
+        if p is None or p <= 0:
+            return True, f"SO_BUG:{_nome_grupo_novo_mon}"
+        _desconto_novo_mon = _desconto_bug_comprovado_mon(texto_full, p, preco_original)
+        if _desconto_novo_mon + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return True, f"SO_BUG:{_nome_grupo_novo_mon}"
+        return False, f"APROVADO_BUG:{_nome_grupo_novo_mon}"
+
     # MODO ESTRITO SO BUG: sem desconto real comprovado >= 75% nao envia
     # Bloqueio TOTAL: Mamadeira - 100% em qualquer preço ou desconto
     aliases_mamadeira = ("mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao", "copo de transição")
@@ -5775,6 +5822,11 @@ def _kabum_passa_travas(item):
             return False, "SO_BUG:Relógios / Smartwatches"
         if preco > PRECO_MAX_RELOGIO_BUG_MON + 1e-9:
             return False, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
+    _nome_grupo_novo_kabum = _categoria_novas_travas_so_bug_mon(titulo)
+    if _nome_grupo_novo_kabum:
+        _desconto_novo_kabum = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price"))
+        if _desconto_novo_kabum + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+            return False, f"SO_BUG:{_nome_grupo_novo_kabum}"
     if not bug60:
         _cat_sb = _categoria_so_bug_ampliada_mon(titulo)
         return False, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
