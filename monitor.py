@@ -5471,6 +5471,12 @@ def _categoria_so_bug_ampliada_mon(texto):
         return "porta_joias_vidro_cristal"
     if _eh_airsoft_armas_replicas_mon(texto):
         return "airsoft_armas_replicas"
+    if _so_bug_contem_mon(tn, ("brinquedo", "boneca", "boneco", "lego", "hot wheels", "nerf",
+                               "pelucia", "pelúcia", "skatenet", "patinete", "skate",
+                               "patins", "roller", "bicicleta infantil", "hoverboard",
+                               "infantil", "bebe", "bebê", "mordedor", "carrinho de bebe",
+                               "carrinho de bebê", "cadeirinha auto")):
+        return "brinquedo"
     return None
 
 
@@ -5674,9 +5680,30 @@ def validar_travas_e_bloqueios(
             return True, "bloqueado_trava_so_bug_ar_condicionado"
 
     # MODO ESTRITO SO BUG: sem desconto real comprovado >= 60% nao envia
+    # Bloqueio TOTAL: Mamadeira - 100% em qualquer preço ou desconto
+    aliases_mamadeira = ("mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao", "copo de transição")
+    if _kabum_termo_combina(aliases_mamadeira, texto_full.replace("\n", " ")):
+        return True, "BLOQUEIO_TOTAL:Mamadeira"
+
+    # Bloqueio TOTAL: Fralda - 100% em qualquer preço ou desconto
+    aliases_fralda = ("fralda", "fraldas", "fralda descartavel", "fralda descartável", "fralda de pano",
+                      "fralda calca", "fralda calça", "fralda geriatrica", "fralda geriátrica")
+    if _kabum_termo_combina(aliases_fralda, texto_full.replace("\n", " ")):
+        return True, "BLOQUEIO_TOTAL:Fralda"
+
+    # Bloqueio TOTAL: Roupa Infantil - 100% em qualquer preço ou desconto
+    aliases_roupa_infantil = ("roupa infantil", "roupas infantis", "roupa de bebe", "roupa de bebê",
+                              "body bebe", "body bebê", "macacao bebe", "macacão bebê",
+                              "conjunto infantil", "pijama infantil", "camiseta infantil",
+                              "vestido infantil", "calca infantil", "calça infantil")
+    if _kabum_termo_combina(aliases_roupa_infantil, texto_full.replace("\n", " ")):
+        return True, "BLOQUEIO_TOTAL:Roupa Infantil"
+
     ok60 = _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
     if not ok60:
         _cat_sb = _categoria_so_bug_ampliada_mon(texto_full)
+        if _cat_sb == "brinquedo":
+            return True, "SO_BUG:Brinquedos / Infantil"
         return True, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
 
     bloq_num, motivo_num = _travas_teto_por_numero_mon(texto_full, p)

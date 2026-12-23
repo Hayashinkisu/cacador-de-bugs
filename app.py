@@ -1491,7 +1491,9 @@ def _eh_so_bug_consolidado(texto):
     for categoria, termos in grupos:
         if _contem_termo(t, termos):
             return categoria
-    termos_brinq = list(SINONIMOS_BRINQUEDO_SO_BUG) + ["brinquedo", "mobilidade infantil", "infantil"]
+    termos_brinq = list(SINONIMOS_BRINQUEDO_SO_BUG) + ["brinquedo", "mobilidade infantil", "infantil",
+                      "carrinho", "bebe", "bebê", "cadeirinha auto",
+                      "carrinho de bebe", "carrinho de bebê"]
     if _contem_termo(t, termos_brinq):
         return "brinquedo"
     return None
@@ -1612,11 +1614,32 @@ def validar_travas_e_bloqueios(
     if _contem_termo(texto_limpo, aliases_filamento):
         return True, "BLOQUEIO_TOTAL:Filamento 3D"
 
+    # Bloqueio TOTAL: Mamadeira - 100% em qualquer preço ou desconto
+    aliases_mamadeira = ("mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao", "copo de transição")
+    if _contem_termo(texto_limpo, aliases_mamadeira):
+        return True, "BLOQUEIO_TOTAL:Mamadeira"
+
+    # Bloqueio TOTAL: Fralda - 100% em qualquer preço ou desconto
+    aliases_fralda = ("fralda", "fraldas", "fralda descartavel", "fralda descartável", "fralda de pano",
+                      "fralda calca", "fralda calça", "fralda geriatrica", "fralda geriátrica")
+    if _contem_termo(texto_limpo, aliases_fralda):
+        return True, "BLOQUEIO_TOTAL:Fralda"
+
+    # Bloqueio TOTAL: Roupa Infantil - 100% em qualquer preço ou desconto
+    aliases_roupa_infantil = ("roupa infantil", "roupas infantis", "roupa de bebe", "roupa de bebê",
+                              "body bebe", "body bebê", "macacao bebe", "macacão bebê",
+                              "conjunto infantil", "pijama infantil", "camiseta infantil",
+                              "vestido infantil", "calca infantil", "calça infantil")
+    if _contem_termo(texto_limpo, aliases_roupa_infantil):
+        return True, "BLOQUEIO_TOTAL:Roupa Infantil"
+
     # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 60%
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
     _cat_sb = _eh_so_bug_consolidado(texto_limpo)
     if _cat_sb and not bug60:
         # Apenas categorias restritas (so_bug) sem bug >= 60% sao bloqueadas
+        if _cat_sb == "brinquedo":
+            return True, "SO_BUG:Brinquedos / Infantil"
         return True, f"so_bug_sem_bug_{_cat_sb}"
     # Produtos normais sem bug60: continuam para verificacoes abaixo
     # (já passaram dos tetos universais: teto_geral_4000, TV, perfume, A/C)
