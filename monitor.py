@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import gc
 import html
 import json
 import os
@@ -20,7 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
-ENVIADOS_HOJE_MON_PATH = BASE_DIR / "enviados_hoje_monitor.json"
+ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
 BOT_VERSION = "v10.5"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
@@ -635,13 +636,13 @@ def _eh_numero_monetario_contexto(texto_ao_lado):
     nao_preco = ["pol", "polegada", "pol", "polegadas", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "volts", "btus",
                  "tela", "display", "amoled", "oled", "ips", "screen", "monitor", "processador", "cpu", "ram", "ssd",
                  "bateria", "câmera", "camera", "zooom", "foco", "resolucao", "resolution", "refresh", "hz"]
-    # Indicadores monetários que DEVEM aparecer imediatamente antes do número para ser aceito como preço
+    # Indicadores monetários que DEVEM aparecer para ser aceito como preço
     monetario_exigente = ["r$", "brl", "por ", "a partir de ", "por R$", "por BRL", "sai por", "fica por", "agora por"]
     # Palavras que indicam que não é preço (unidades técnicas isoladas)
     nao_preco_simples = ["pol", "polegada", "hz", "mp", "mah", "w", "gb", "tb", "ml", "l", "g", "kg", "cm", "mm", "v", "btus"]
     tem_tecnico = any(palavra in t for palavra in nao_preco_simples)
-    # Verificar se há indicador monetário explícito imediatamente antes do número
-    tem_monetario_explicito = any(t.startswith(palavra.strip()) or " " + t.startswith(palavra.strip()) for palavra in monetario_exigente)
+    # Verificar se há indicador monetário explícito EM QUALQUER LUGAR do texto
+    tem_monetario_explicito = any(palavra in t for palavra in monetario_exigente)
     # Verificar se o número está próximo a especificação técnica (sem indicador monetário)
     # Padrões onde número vem após palavras de especificação
     padroes_especificacao = [
@@ -650,17 +651,17 @@ def _eh_numero_monetario_contexto(texto_ao_lado):
         r"(?<![a-z])(?:polegadas|pol)\s+r?\$?\s*\d",  # "polegadas 6.59"
         r"(?<![a-z])(?:hz|mp|mah|gb|tb|w|watts|kg|litros|cm|mm|metros|v)\s+r?\$?\s*\d",  # specs with units
     ]
-    # Se tem indicador monetário explícito, trata como preço
+    # Se tem indicador monetário explícito, trata como preço (desde que nao seja espec de tela/medida pura)
     if tem_monetario_explicito:
-        # Mas ainda verificar se não tem especificação técnica próxima
+        # Ainda verificar se nao eh especificacao tecnica pura sem contexto de preco
         for padrao in padroes_especificacao:
             if re.search(padrao, t):
                 return False
         return True
-    # Se tem palavra de unidade técnica próxima SEM indicador monetário -> bloqueia 100%
+    # Se tem palavra de unidade tecnica proxima SEM indicador monetario -> nao e preco
     if tem_tecnico and not tem_monetario_explicito:
         return False
-    # Se é número isolado sem contexto monetário claro -> não captura
+    # Se e numero isolado sem contexto monetario claro -> nao captura
     return False
 
 
@@ -799,8 +800,8 @@ def salvar_alertados(ids):
 
 
 def _carregar_enviados_hoje_mon():
-    hoje = _hoje_br()
-    dados = carregar_json(ENVIADOS_HOJE_MON_PATH, {})
+    hoje = _hoje_sao_paulo_mon()
+    dados = carregar_json(ENVIADOS_HOJE_PATH, {})
     if not isinstance(dados, dict) or dados.get("data") != hoje:
         return {"data": hoje, "itens": {}}
     if not isinstance(dados.get("itens"), dict):
@@ -808,10 +809,56 @@ def _carregar_enviados_hoje_mon():
     return dados
 
 
+def _hoje_sao_paulo_mon():
+    return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
+
+
+def _chaves_dedup_mon(link, titulo=""):
+    """Gera chaves de deduplicacao compatíveis com o sistema: amazon:<ASIN>, url:..., titulo:...".
+    Retorna lista de chaves para verificar repeticao diaria.
+    """
+    import re as _re
+    from urllib.parse import urlparse, parse_qsl
+    
+    chaves = []
+    
+    # Verificar Amazon ASIN
+    if "amazon." in (link or "").lower():
+        m = _re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})", link)
+        if m:
+            asin = m.group(1).upper()
+            chaves.append(f"amazon:{asin}")
+    
+    # URL limpa (remover params de rastreamento)
+    url_limpa = link or ""
+    if url_limpa:
+        try:
+            p = urlparse(url_limpa)
+            # Remover params desnecessários
+            params_uteis = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values) 
+                          if k not in ("ref", "refinement_over", "language", "campaign", "utm_source", "utm_medium", "utm_campaign")]
+            query_limpa = "&".join(f"{k}={v}" for k, v in params_uteis) if params_uteis else ""
+            url_limpa = f"{p.scheme}://{p.netloc}{p.path}?{query_limpa}" if query_limpa else f"{p.scheme}://{p.netloc}{p.path}"
+            if url_limpa not in chaves:
+                chaves.append(f"url:{url_limpa}")
+        except Exception:
+            pass
+    
+    # Titulo normalizado (primeiras palavras significativas)
+    titulo_norm = (titulo or "").lower()
+    titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_norm).strip()
+    tokens = [t for t in titulo_norm.split() if len(t) >= 3]
+    titulo_simplificado = "_".join(tokens[:6]) if tokens else ""
+    if titulo_simplificado:
+        chaves.append(f"titulo:{titulo_simplificado[:120]}")
+    
+    return chaves
+
+
 def _ja_enviado_hoje_canonico(chave):
-    """Verificação rápida em memória de enviados_hoje (< 1ms).
-    APENAS verifica dicionário, NÃO contém operações de rede.
-    Retorna True se a chave já foi enviada hoje.
+    """Verificação rápida em memoria de enviados_hoje (< 1ms).
+    APENAS verifica dicionario, Nao contem operacoes de rede.
+    Retorna True se a chave ja foi enviada hoje.
     """
     with _ENVIO_LOCK:
         dados_hoje = _carregar_enviados_hoje_mon()
@@ -4260,6 +4307,20 @@ def enviar_oferta_blindada(
         dados_hoje["itens"] = itens_hoje
         _salvar_enviados_hoje_mon(dados_hoje)
 
+    # --- DEFENSIVE CHECK: validacao final de travas antes do envio real no Telegram ---
+    if not eh_teste_manual and titulo_val and preco_val is not None:
+        _bloq_def, _motivo_def = validar_travas_e_bloqueios(
+            titulo_val, preco_val, preco_orig_val, origem=origem, texto_completo=texto_puro,
+            categoria=""
+        )
+        if _bloq_def:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: defesa_trava:{_motivo_def or 'bloqueado'}",
+                file=sys.stderr,
+            )
+            return 0
+    # ----------------------------------------------------------------
+
     # --- FASE 4: rede (apagar antigas, alertados, rate limit e envio) fora do lock ---
     for cid_msg, mid_msg in msg_antigas_mon:
         _apagar_mensagem_monitor(token, cid_msg, mid_msg)
@@ -4783,9 +4844,11 @@ async def _executar_fontes_gratis_paralelo(token, chat_id, config, alertados, li
 
     async def _rodar(nome_fonte, funcao, cota):
         try:
-            return nome_fonte, await loop.run_in_executor(
+            result = await loop.run_in_executor(
                 executor, lambda: funcao(token, chat_id, config, alertados, cota)
             )
+            gc.collect()
+            return nome_fonte, result
         except asyncio.CancelledError:
             raise
         except Exception as erro_fonte:
@@ -4907,6 +4970,7 @@ def _executar_ciclo_monitor():
         print("[ERRO] Nenhuma fonte de dados foi executada.", file=sys.stderr)
         return 1
 
+    gc.collect()
     _log_busca_internet_mon()
     print(f"[INFO] Finalizado: {total_alertas} alerta(s) enviado(s).")
     return 0
@@ -5385,6 +5449,9 @@ def _eh_airsoft_armas_replicas_mon(texto):
 
 
 def _categoria_so_bug_ampliada_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if _so_bug_contem_mon(tn, ("oculos", "óculos", "ray-ban", "gafes")):
+        return "oculos"
     if _eh_cafe_consumivel_mon(texto):
         return "cafe_consumivel"
     if _eh_pet_mon(texto):

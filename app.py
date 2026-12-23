@@ -85,7 +85,7 @@ BOOT_TIME = datetime.now(timezone.utc)  # Timestamp exato de inicializacao do se
 MAX_IDADE_MENSAGEM_SEGUNDOS = 10 * 60  # Descarta mensagens com mais de 10 minutos
 TERMOS_CANAIS_BANIDOS = ("economister",)
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
-_ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")
+_ENVIADOS_DIA = datetime.now(_TZ_BR).strftime("%Y-%m-%d")  # Inicializado no import
 _BUSCA_INTERNET_LOCK = threading.Lock()
 _BUSCA_INTERNET_CONTAGEM = {
     "ML": 0, "KaBuM": 0, "Pelando": 0, "Gatry": 0, "Promobit": 0, "Hardmob": 0,
@@ -640,11 +640,50 @@ def _carregar_alertados():
     return set()
 
 
+def _hoje_sao_paulo():
+    return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
+
+
+def _chave_dedup(item):
+    """Gera chave de deduplicacao: amazon:<ASIN> ou url_limpa|titulo_normalizado."""
+    link = str(item.get("link") or "").strip()
+    titulo = str(item.get("titulo") or item.get("title") or "").strip()
+    
+    # Verificar Amazon ASIN
+    asin = ""
+    if "amazon." in link.lower():
+        import re as _re
+        m = _re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})", link)
+        if m:
+            asin = m.group(1).upper()
+            return f"amazon:{asin}"
+    
+    # URL limpa (remover params rastreamento)
+    url_limpa = link
+    if link:
+        from urllib.parse import urlparse, parse_qsl
+        try:
+            p = urlparse(link)
+            # Remover params desnecessários
+            params_uteis = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values) if k not in ("ref", "refinement_over", "language", "campaign")]
+            query_limpa = "&".join(f"{k}={v}" for k, v in params_uteis)
+            url_limpa = f"{p.scheme}://{p.netloc}{p.path}?{query_limpa}" if query_limpa else f"{p.scheme}://{p.netloc}{p.path}"
+        except Exception:
+            url_limpa = link
+    
+    # Titulo normalizado
+    titulo_norm = titulo.lower()
+    titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_norm).strip()
+    tokens = [t for t in titulo_norm.split() if len(t) >= 3]
+    titulo_simplificado = "_".join(tokens[:6]) if tokens else ""
+    
+    return f"url:{url_limpa}|titulo:{titulo_simplificado}"
+
+
 def _salvar_alertados():
-    global _ENVIADOS_DIA
     try:
-        hoje = _hoje_br()
-        with ENVIADOS_LOCK:
+        hoje = _hoje_sao_paulo()
+        with LOCK_ENVIO_GLOBAL:
             if _ENVIADOS_DIA != hoje:
                 ENVIADOS.clear()
                 _ENVIADOS_DIA = hoje
@@ -655,6 +694,12 @@ def _salvar_alertados():
         )
     except Exception as e:
         log.warning("Falha ao salvar alertados.json: %s", e)
+
+
+def _ja_enviado_hoje_global(chave):
+    """Verifica se chave ja foi enviada hoje usando LOCK_ENVIO_GLOBAL."""
+    with LOCK_ENVIO_GLOBAL:
+        return chave in ENVIADOS
 
 
 def _carregar_historico_enviados():
@@ -749,6 +794,15 @@ SINONIMOS_PROCESSADOR_SO_BUG = {
     "core i7", "core i9", "core ultra", "xeon",
 }
 
+SINONIMOS_LP_SO_BUG = {
+    "disco de vinil", "discos de vinil", "vinil", "lp", "vinyl", "vitrola", "toca-discos",
+}
+
+SINONIMOS_FILAMENTO_3D_SO_BUG = {
+    "filamento", "filamento pla", "filamento abs", "filamento petg", "filamento tpu",
+    "filamento 1,75mm", "filamento 1.75mm", "filamento impressora 3d", "voolt3d",
+}
+
 
 def _normalizar_para_termos_so_bug(texto):
     """Normaliza texto para matching de sinônimos em modo Só Bug (sem acentos, minúsculas)."""
@@ -793,6 +847,18 @@ def _categoria_para_so_bug(texto):
         if tn and tn in t:
             return "processador", sinonimo
 
+    # Verificar Discos de Vinil / LP (100% bloqueado)
+    for sinonimo in SINONIMOS_LP_SO_BUG:
+        tn = _normalizar_para_termos_so_bug(sinonimo)
+        if tn and tn in t:
+            return "lp", sinonimo
+
+    # Verificar Filamento 3D (100% bloqueado)
+    for sinonimo in SINONIMOS_FILAMENTO_3D_SO_BUG:
+        tn = _normalizar_para_termos_so_bug(sinonimo)
+        if tn and tn in t:
+            return "filamento_3d", sinonimo
+
     return None
 
 
@@ -816,11 +882,25 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
     if preco is None:
         return True, "sem_preco"
 
+    # Suplementos 100% liberados (whey, creatina, pre-treino)
+    t_suplemento = _normalizar_para_termos_so_bug(titulo or "")
+    termos_suplementos = ("whey", "creatina", "pre-treino", "pretreino", "pre treino", "bcaa", "isolado", "isolada")
+    if any(termo in t_suplemento for termo in termos_suplementos):
+        return False, None
+
     # Verificar categorias restritas com limites de preço
     cat = _categoria_para_so_bug(titulo)
     if cat:
         categoria, nome_encontrado = cat
         preco_f = float(preco)
+
+        # Bloqueio TOTAL: Discos de Vinil / LP - 100% em qualquer preço ou desconto
+        if categoria == "lp":
+            return True, "BLOQUEIO_TOTAL:Discos de Vinil / LP"
+
+        # Bloqueio TOTAL: Filamento 3D - 100% em qualquer preço ou desconto
+        if categoria == "filamento_3d":
+            return True, "BLOQUEIO_TOTAL:Filamento 3D"
 
         if categoria == "placa_mae" and preco_f > PRECO_MAX_PLACA_MAE:
             return True, f"bloqueado_trava_so_bug_placa_mae_acima_de_{PRECO_MAX_PLACA_MAE}"
@@ -1309,16 +1389,18 @@ def _eh_bebida_comida_so_bug(texto):
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return False
+    termos_suplementos = ("whey", "creatina", "pre-treino", "pretreino", "bcaa", "isolado", "isolada")
+    tem_suplemento = any(termo in t for termo in termos_suplementos)
+    if tem_suplemento:
+        return False  # Suplementos 100% liberados
     return _so_bug_contem(t, (
         "bebida", "bebidas", "bebida alcoolica", "bebidas alcoolicas",
         "whisky", "whiskey", "cachaca", "vinho", "cerveja", "gin", "vodka", "licor",
-        "alimento", "alimentos", "comida", "comidas", "condimento", "condimentos",
+        "alimento", "alimentos", "condimento", "condimentos",
         "adocante", "adocantes", "damasco", "ketchup", "xylitol",
         "refrigerante", "refrigerantes", "suco", "sucos", "energetico", "isotonico", "cha",
         "agua mineral", "agua de coco", "agua tonica",
         "chocolate", "biscoito", "bolacha", "achocolatado", "arroz", "feijao", "leite",
-        "whey", "creatina", "azeite", "acucar", "tempero", "molho", "maionese",
-        "mostarda", "mel", "geleia", "pate",
     ))
 
 
@@ -1397,6 +1479,10 @@ def _eh_so_bug_consolidado(texto):
     if not t:
         return None
     grupos = (
+        ("oculos", ("oculos", "óculos", "óculos de sol", "ray-ban", "sol", "gafes")),
+        ("robô_aspirador", ("robo aspirador", "aspirador robô", "robô aspirador", "robot aspirador")),
+        ("bebedouro", ("bebedouro", "bebedouro eletrico", "bebedouro automático", "bebedouro automatico")),
+        ("bolsas", ("bolsas", "bolsa", "mochila", "mochilas", "carteira", "carteiras")),
         ("caixa_de_som", ("caixa de som", "soundbar", "alto falante", "speaker", "jbl")),
         ("drone", ("drone", "drones")),
         ("geladeira", ("geladeira", "refrigerador", "freezer", "frigobar")),
@@ -1514,6 +1600,17 @@ def validar_travas_e_bloqueios(
         _clim_cat = _eh_climatizador_so_bug(texto_limpo)
         if _clim_cat in ("climatizador", "ar_condicionado") and preco_para_travas > PRECO_MAX_AR_CONDICIONADO + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
+
+# Bloqueio TOTAL: Discos de Vinil / LP - 100% em qualquer preço ou desconto
+    aliases_lp = ("disco de vinil", "discos de vinil", "vinil", "lp", "vinyl", "vitrola", "toca-discos")
+    if _contem_termo(texto_limpo, aliases_lp):
+        return True, "BLOQUEIO_TOTAL:Discos de Vinil / LP"
+
+    # Bloqueio TOTAL: Filamento 3D - 100% em qualquer preço ou desconto
+    aliases_filamento = ("filamento", "filamento pla", "filamento abs", "filamento petg", "filamento tpu",
+                         "filamento 1,75mm", "filamento 1.75mm", "filamento impressora 3d", "voolt3d")
+    if _contem_termo(texto_limpo, aliases_filamento):
+        return True, "BLOQUEIO_TOTAL:Filamento 3D"
 
     # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 60%
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
@@ -7047,6 +7144,20 @@ def enviar_oferta_blindada(
     def _cancelar_dedup_envio():
         _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
         _enviados_hoje_cancelar(reserva_hoje)
+
+    # --- DEFENSIVE CHECK: validacao final de travas antes do envio real no Telegram ---
+    if not eh_teste_manual:
+        _pc_def, _po_def = extrair_preco_atual_e_antigo(conteudo_msg or titulo_eff)
+        _bloq_def, _motivo_def = validar_travas_e_bloqueios(
+            titulo_eff, preco_num, _po_def, link=link_eff, categoria=""
+        )
+        if _bloq_def:
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: defesa_trava:%s",
+                _canal_log, _titulo_log, _motivo_def or "bloqueado",
+            )
+            return _fluxo_barrar("trava_defensiva:" + str(_motivo_def or "bloqueado"))
+    # ----------------------------------------------------------------
 
     envio_confirmado = False
     if foto_bytes:

@@ -1,4 +1,5 @@
 {
+  "fontes": ["promobit", "telegram", "kabum_ofertas", "pichau", "terabyte", "casas_bahia", "ponto", "extra", "fast_shop", "nike", "adidas", "netshoes", "centauro"],
   "bot_version": "v10.5",
   "preco_maximo": 2000,
   "preco_maximo_notebook": 5000,
@@ -76,7 +77,18 @@
     "ssd 1tb",
     "ssd 2tb",
     "tablet",
-    "ipad"
+    "ipad",
+    "discos de vinil",
+    "vinil",
+    "lp",
+    "filamento 3d",
+    "filamento pla",
+    "filamento abs",
+    "filamento petg",
+    "filamento tpu",
+    "filamento 1,75mm",
+    "filamento 1.75mm",
+    "voolt3d"
   ],
   "palavras_proibidas": [
     "capa",
