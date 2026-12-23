@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v10.6"
+BOT_VERSION = "v10.7"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -354,8 +354,11 @@ TRAVAS_SISTEMA_PADRAO = [
 # Termos para "Peças Moto" (junto com Peças Auto em modo Só Bug)
 _TERMOS_PECAS_MOTO = (
     "moto", "cg titan", "escapamento", "ponteira", "kit relacao", "capacete",
-    "bauleto", "carenagem", "guidão", "pecas auto", "automotivo", "carro",
-    "amortecedor", "pastilha de freio", "bateria automotiva", "oleo motor",
+    "bauleto", "carenagem", "guidão", "pecas auto", "peca auto", "autopecas",
+    "automotivo", "carro", "caminhao", "amortecedor", "pastilha de freio",
+    "bateria automotiva", "oleo motor", "oleo de motor", "pneu", "pneus",
+    "desforcimetro", "torqueador", "torquimetro", "soquete", "soquetes",
+    "chave de roda", "macaco hidraulico", "retrovisor",
     "farol", "lente", "vidro", "espelho", "pneu moto", "kit corrente",
 )
 # Novos termos expandidos para reconhecer jogos de console/PC em modo Só Bug
@@ -2924,11 +2927,23 @@ def limpar_url(url):
     return url.rstrip(".,;)")
 
 
+_RESOLVER_URL_CACHE_MON = {}
+_RESOLVER_URL_CACHE_LOCK_MON = threading.Lock()
+_RESOLVER_URL_CACHE_TTL_MON = 1200.0
+_RESOLVER_URL_CACHE_MAX_MON = 1000
+
+
 def resolver_e_limpar_url(url, timeout=3.5):
-    """Resolve URL to direct store link and remove affiliate/tracking parameters.
-    Reuses existing HTTP pool client (PAGE_SESSION); timeout <= 3.5s."""
+    """v10.7: resolve URL direta de loja com cache RAM (TTL 20min, max 1000) e leitura HTML."""
     if not url or not url.startswith(("http://", "https://")):
         return ""
+    chave = url.strip()
+    agora = time.time()
+    with _RESOLVER_URL_CACHE_LOCK_MON:
+        item = _RESOLVER_URL_CACHE_MON.get(chave)
+        if item and agora - item[0] <= _RESOLVER_URL_CACHE_TTL_MON:
+            return item[1]
+    resultado = ""
     try:
         r = PAGE_SESSION.get(
             url,
@@ -2939,11 +2954,37 @@ def resolver_e_limpar_url(url, timeout=3.5):
         final = str(getattr(r, "url", url) or url)
         limpo = _limpar_params_rastreio(final)
         if limpo:
-            return limpo
+            resultado = limpo
+        try:
+            host_final = (urlparse(final).netloc or "").lower()
+            path_final = (urlparse(final).path or "").lower()
+            precisa_html = (
+                host_final.endswith("meli.la")
+                or "/sec/" in path_final
+                or path_final.startswith("/sec")
+                or host_final.endswith("mercadolivre.com.br")
+            )
+            if precisa_html or (getattr(r, "status_code", 0) == 200 and not resultado):
+                html_texto = getattr(r, "text", "") or ""
+                alternativo = _extrair_url_final_de_html(html_texto, final)
+                if alternativo and alternativo != final:
+                    cand = _limpar_params_rastreio(alternativo)
+                    host_cand = (urlparse(cand).netloc or "").lower()
+                    path_cand = (urlparse(cand).path or "").lower()
+                    if cand and host_loja_permitida(host_cand) and not host_cand.endswith("meli.la") and "/sec/" not in path_cand:
+                        resultado = cand
+        except Exception:
+            pass
     except Exception as e:
         print(f"[AVISO] resolver_e_limpar_url {url[:80]}: {e}", file=sys.stderr)
-    # Fallback: limpar apenas a URL original
-    return _limpar_params_rastreio(url) if url else ""
+    if not resultado:
+        resultado = _limpar_params_rastreio(url) if url else ""
+    with _RESOLVER_URL_CACHE_LOCK_MON:
+        if len(_RESOLVER_URL_CACHE_MON) >= _RESOLVER_URL_CACHE_MAX_MON:
+            for k in sorted(_RESOLVER_URL_CACHE_MON, key=lambda x: _RESOLVER_URL_CACHE_MON[x][0])[:200]:
+                _RESOLVER_URL_CACHE_MON.pop(k, None)
+        _RESOLVER_URL_CACHE_MON[chave] = (agora, resultado)
+    return resultado
 
 
 def _limpar_params_magalu(url):
@@ -3088,45 +3129,62 @@ def normalizar_link_canonico_loja(url):
 
 
 def _extrair_url_final_de_html(texto, url_atual):
-    """Extrai a URL final de um corpo HTML que faz redirect via meta, JS ou link canônico.
-    Usado para meli.la, /sec/ e outros encurtadores que redirectam via HTML."""
-    if not texto:
+    """v10.7: extrai URL final via meta refresh, window.location, og:url e link canonical."""
+    bruto = str(texto or "")
+    if not bruto:
         return url_atual
-    # Busca por meta refresh
-    for tag in re.findall(r'<meta\b[^>]*>', str(texto or ""), re.IGNORECASE | re.DOTALL):
-        if 'refresh' not in tag.lower():
+    base = str(url_atual or "")
+
+    def _abs(valor):
+        u = html.unescape(str(valor or "").strip().strip("'\""))
+        if not u:
+            return ""
+        if u.startswith("//"):
+            u = "https:" + u
+        if u.lower().startswith(("http://", "https://")):
+            return u
+        if base and u.startswith("/"):
+            return urljoin(base, u)
+        return ""
+
+    for tag in re.findall(r"<meta\b[^>]*>", bruto, re.IGNORECASE | re.DOTALL):
+        if "refresh" not in tag.lower():
             continue
         conteudo = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
         if conteudo:
-            url_redirect = conteudo.group(1)
-            if url_redirect.startswith('http'):
-                return url_redirect
-            # Relative URL - join with current
-            from urllib.parse import urljoin
-            return urljoin(url_atual, url_redirect)
-    
-    # Busca por link canônico
-    for tag in re.findall(r'<link[^>]*rel=[^>]*canonical[^>]*>', str(texto or ""), re.IGNORECASE):
-        href = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        if href and href.group(1).startswith('http'):
-            return href.group(1)
-    
-    # Busca por window.location
-    for pattern in [r'window\.location\.href\s*=\s*["\']([^"\']+)["\']',
-                    r'window\.location\.replace\s*\(\s*["\']([^"\']+)["\']',
-                    r'window\.open\s*\(\s*["\']([^"\']+)["\']']:
-        match = re.search(pattern, str(texto or ""), re.IGNORECASE)
-        if match and match.group(1).startswith('http'):
-            return match.group(1)
-    
-    # Busca por og:url
-    for tag in re.findall(r'<meta\b[^>]*>', str(texto or ""), re.IGNORECASE | re.DOTALL):
-        property_ = re.search(r'property\s*=\s*["\']og:url["\']', tag, re.IGNORECASE)
-        if property_:
+            m_url = re.search(r"url\s*=\s*([^;\"'\s>]+)", conteudo.group(1), re.IGNORECASE)
+            alvo = _abs(m_url.group(1) if m_url else conteudo.group(1))
+            if alvo:
+                return alvo
+
+    for tag in re.findall(r"<link\b[^>]*>", bruto, re.IGNORECASE | re.DOTALL):
+        if "canonical" not in tag.lower():
+            continue
+        href = re.search(r'href\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        alvo = _abs(href.group(1)) if href else ""
+        if alvo:
+            return alvo
+
+    padroes_js = (
+        r'(?:window\.)?location(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
+        r'(?:window\.)?location\.(?:replace|assign)\s*\(\s*["\']([^"\']+)["\']',
+        r'window\.location\.href\s*=\s*["\']([^"\']+)["\']',
+        r'window\.open\s*\(\s*["\']([^"\']+)["\']',
+    )
+    for pattern in padroes_js:
+        match = re.search(pattern, bruto, re.IGNORECASE)
+        if match:
+            alvo = _abs(match.group(1))
+            if alvo:
+                return alvo
+
+    for tag in re.findall(r"<meta\b[^>]*>", bruto, re.IGNORECASE | re.DOTALL):
+        if re.search(r'(?:property|name)\s*=\s*["\'](?:og:url|twitter:url)["\']', tag, re.IGNORECASE):
             conteudo = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
-            if conteudo and conteudo.group(1).startswith('http'):
-                return conteudo.group(1)
-    
+            alvo = _abs(conteudo.group(1)) if conteudo else ""
+            if alvo:
+                return alvo
+
     return url_atual
 
 
@@ -3834,7 +3892,7 @@ def _link_quebrado_monitor(url, timeout=2.5):
         if status == 404:
             return True, "http_404"
         texto = (getattr(r, "text", "") or "")[:8000].lower()
-        sinais = ["parece que esta p", "página não encontrada", "pagina nao encontrada", "não encontramos a página", "nao encontramos a pagina", "this page could not be found"]
+        sinais = ["parece que esta p", "página não encontrada", "pagina nao encontrada", "página não existe", "pagina nao existe", "não encontramos a página", "nao encontramos a pagina", "this page could not be found"]
         if any(s in texto for s in sinais):
             return True, "pagina_nao_existe"
         return False, ""
@@ -5183,10 +5241,11 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
     "headset": ("headset", "headsets"),
     "teclado": ("teclado", "teclados"),
-    "pneu": ("pneu", "pneus"),
+    "pneu": ("pneu", "pneus", "desforcimetro", "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda", "macaco hidraulico", "oleo de motor", "bateria automotiva", "capacete", "retrovisor", "escapamento", "amortecedor", "pastilha de freio", "kit relacao", "autopecas", "caminhao"),
     "processador": ("processador", "cpu", "ryzen", "intel core", "core i3", "core i5", "core i7", "core i9", "core ultra", "xeon", "threadripper", "athlon", "celeron"),
     "monitor": ("monitor", "monitores"),
-    "pecas auto": ("pecas auto", "peca auto", "pecas automotivas", "peca automotiva", "automotivo"),
+    "pecas auto": ("pecas auto", "peca auto", "autopecas", "pecas automotivas", "peca automotiva", "automotivo", "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro", "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda", "macaco hidraulico", "oleo de motor", "bateria automotiva", "capacete", "retrovisor", "escapamento", "amortecedor", "pastilha de freio", "kit relacao"),
+    "pecas auto moto caminhao": ("pecas auto", "peca auto", "autopecas", "pecas automotivas", "peca automotiva", "automotivo", "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro", "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda", "macaco hidraulico", "oleo de motor", "bateria automotiva", "capacete", "retrovisor", "escapamento", "amortecedor", "pastilha de freio", "kit relacao"),
     "jogos midia fisica": ("jogos", "jogo", "midia fisica", "game", "games", "ps4", "ps5", "xbox", "nintendo", "switch", "steam", "nuuvem", "epic games", "dlc", "gift card"),
     "placa mae": ("placa mae", "placa-mae", "motherboard", "b450", "b550", "b650", "b850", "a320", "a520", "a620", "h510", "h610", "b660", "b760", "z690", "z790", "x570", "x670", "am4", "am5", "lga 1200", "lga 1700", "lga 1851"),
     "acessorio peca": ("acessorio", "acessorios", "peca", "pecas", "suporte", "capa", "cabo", "adaptador", "fonte", "carregador", "pelicula", "adesivo", "parafuso"),
@@ -5220,6 +5279,73 @@ def _kabum_termo_combina(termo, texto_norm):
 
 LIMIAR_DESCONTO_SO_BUG_MONITOR = 75.0
 PRECO_MAX_RELOGIO_BUG_MON = 350.0
+
+# v10.7: 2 gatilhos independentes para itens SO_BUG
+PISO_ERRO_OBVIO_RELOGIO_MON = 30.0
+PISO_ERRO_OBVIO_NOTEBOOK_MON = 800.0
+PISO_ERRO_OBVIO_ELETRODOMESTICO_MON = 30.0
+CANAIS_VELOCIDADE_BUG_MON = ("leedpromocoes", "bugsepromos", "sharkdaspromo")
+SINAIS_BUG_EXPLICITO_GATILHO2_MON = (
+    "bug", "erro de preco", "erro de cadastro", "preco errado", "bug de preco",
+    "preco bugado", "valor errado", "bugou",
+)
+ALIASES_PECAS_AUTO_MOTO_SO_BUG_MON = (
+    "pecas auto", "peca auto", "autopecas", "peca automotiva", "pecas automotivas",
+    "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro", "torqueador",
+    "torquimetro", "soquete", "soquetes", "chave de roda", "macaco hidraulico",
+    "oleo de motor", "oleo motor", "bateria automotiva", "capacete", "retrovisor",
+    "escapamento", "amortecedor", "pastilha de freio", "kit relacao",
+)
+
+
+def _match_termo_borda_mon(tn, alias):
+    a = _norm_so_bug_mon(alias)
+    if not tn or not a:
+        return False
+    return re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", tn) is not None
+
+
+def _eh_pecas_auto_moto_so_bug_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    celular_moto = ("motorola" in tn) or re.search(r"(?<![a-z0-9])moto\s+[gez](?![a-z0-9])", tn) is not None
+    for alias in ALIASES_PECAS_AUTO_MOTO_SO_BUG_MON:
+        if alias == "moto" and celular_moto:
+            continue
+        if _match_termo_borda_mon(tn, alias):
+            return True
+    return False
+
+
+def _canal_eh_velocidade_bug_mon(origem=None, canal=None, texto=None):
+    base = _norm_so_bug_mon(f"{origem or ''} {canal or ''} {texto or ''}")
+    if not base:
+        return False
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(c) + r"(?![a-z0-9])", base) for c in CANAIS_VELOCIDADE_BUG_MON)
+
+
+def _gatilho2_bug_cadastro_mon(texto, preco, preco_original=None, categoria=None, origem=None, canal=None, texto_completo=None):
+    p = para_numero(preco)
+    if p is None or p < 0:
+        return False, None
+    cat = _norm_so_bug_mon(categoria or "")
+    titulo = str(texto or "")
+    eh_nb = cat in ("notebook", "notebook computador") or _eh_notebook_ou_computador_mon(titulo)
+    eh_rel = cat in ("relogio", "relogio smartwatch", "relogios smartwatches") or _eh_relogio_smartwatch_so_bug_mon(titulo)
+    eh_eletro = cat in ("eletrodomestico", "sanduicheira", "ferro passar", "ferro de passar", "grill") or _categoria_novas_travas_so_bug_mon(titulo) is not None
+    if eh_rel and p < PISO_ERRO_OBVIO_RELOGIO_MON:
+        return True, "piso_erro_obvio_relogio"
+    if eh_nb and p < PISO_ERRO_OBVIO_NOTEBOOK_MON:
+        return True, "piso_erro_obvio_notebook"
+    if eh_eletro and p < PISO_ERRO_OBVIO_ELETRODOMESTICO_MON:
+        return True, "piso_erro_obvio_eletrodomestico"
+    if _canal_eh_velocidade_bug_mon(origem, canal, texto) and 0 < p <= 800.0:
+        conteudo_norm = _norm_so_bug_mon(f"{titulo} {texto_completo or ''}")
+        for sinal in SINAIS_BUG_EXPLICITO_GATILHO2_MON:
+            if _match_termo_borda_mon(conteudo_norm, sinal):
+                return True, "canal_velocidade_alerta_bug"
+    return False, None
 
 _SO_BUG_MON_CAFE_NAO_CONSUMIVEL = (
     "cafeteira", "cafeteiras", "coffee maker", "coffee machine",
@@ -5654,10 +5780,13 @@ def validar_travas_e_bloqueios(
 
     p = para_numero(preco)
     eh_notebook = _eh_notebook_ou_computador_mon(texto_full)
+    _sem_teto_so_bug_mon = _eh_relogio_smartwatch_so_bug_mon(texto_full) or _eh_pecas_auto_moto_so_bug_mon(texto_full)
     if p is not None:
         if eh_notebook:
             if p > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
                 return True, "notebook_computador_acima_5000"
+        elif _sem_teto_so_bug_mon:
+            pass  # v10.7: Relogios/Smartwatches e Pecas Auto sem teto rigido
         elif p > PRECO_MAXIMO_NORMAL_MON + 1e-9:
             return True, "teto_geral_2000"
         if _eh_tv_categoria_mon(texto_full) and p > 1000.0 + 1e-9:
@@ -5668,26 +5797,41 @@ def validar_travas_e_bloqueios(
         if _clim_cat in ("climatizador", "ar_condicionado") and p > 650.0 + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
 
+    # v10.7: 2 gatilhos independentes para itens SO_BUG
+    ok60 = p is not None and p > 0 and (
+        _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
+    )
+    _g2_kwargs_mon = {"origem": origem, "canal": canal, "texto_completo": texto_full}
+    if _eh_pecas_auto_moto_so_bug_mon(texto_full):
+        _ok_g2_auto_mon, _ = _gatilho2_bug_cadastro_mon(
+            texto_full, p, preco_original, categoria="pecas_auto", **_g2_kwargs_mon
+        )
+        if ok60 or _ok_g2_auto_mon:
+            return False, "APROVADO_BUG:Peças Auto / Moto / Caminhão"
+        return True, "SO_BUG:Peças Auto / Moto / Caminhão"
     if _eh_relogio_smartwatch_so_bug_mon(texto_full):
-        if p is None or p <= 0:
-            return True, "SO_BUG:Relógios / Smartwatches"
-        desconto_relogio = _desconto_bug_comprovado_mon(texto_full, p, preco_original)
-        if desconto_relogio + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
-            return True, "SO_BUG:Relógios / Smartwatches"
-        if p > PRECO_MAX_RELOGIO_BUG_MON + 1e-9:
-            return True, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
-        return False, "APROVADO_BUG:Relógios / Smartwatches"
+        _ok_g2_rel_mon, _ = _gatilho2_bug_cadastro_mon(
+            texto_full, p, preco_original, categoria="relogio", **_g2_kwargs_mon
+        )
+        if ok60 or _ok_g2_rel_mon:
+            return False, "APROVADO_BUG:Relógios / Smartwatches"
+        return True, "SO_BUG:Relógios / Smartwatches"
+    if _eh_notebook_ou_computador_mon(texto_full):
+        _ok_g2_nb_mon, _ = _gatilho2_bug_cadastro_mon(
+            texto_full, p, preco_original, categoria="notebook", **_g2_kwargs_mon
+        )
+        if ok60 or _ok_g2_nb_mon:
+            return False, "APROVADO_BUG:Notebook / Computador"
 
     _nome_grupo_novo_mon = _categoria_novas_travas_so_bug_mon(texto_full)
     if _nome_grupo_novo_mon:
-        if p is None or p <= 0:
-            return True, f"SO_BUG:{_nome_grupo_novo_mon}"
-        _desconto_novo_mon = _desconto_bug_comprovado_mon(texto_full, p, preco_original)
-        if _desconto_novo_mon + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
-            return True, f"SO_BUG:{_nome_grupo_novo_mon}"
-        return False, f"APROVADO_BUG:{_nome_grupo_novo_mon}"
+        _ok90_novo_mon, _ = _gatilho2_bug_cadastro_mon(
+            texto_full, p, preco_original, categoria=_nome_grupo_novo_mon, **_g2_kwargs_mon
+        )
+        if ok60 or _ok90_novo_mon:
+            return False, f"APROVADO_BUG:{_nome_grupo_novo_mon}"
+        return True, f"SO_BUG:{_nome_grupo_novo_mon}"
 
-    # MODO ESTRITO SO BUG: sem desconto real comprovado >= 75% nao envia
     # Bloqueio TOTAL: Mamadeira - 100% em qualquer preço ou desconto
     aliases_mamadeira = ("mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao", "copo de transição")
     if _kabum_termo_combina(aliases_mamadeira, texto_full.replace("\n", " ")):
@@ -5707,13 +5851,18 @@ def validar_travas_e_bloqueios(
     if _kabum_termo_combina(aliases_roupa_infantil, texto_full.replace("\n", " ")):
         return True, "BLOQUEIO_TOTAL:Roupa Infantil"
 
-    ok60 = _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
-    if not ok60:
-        _cat_sb = _categoria_so_bug_ampliada_mon(texto_full)
+    _cat_sb = _categoria_so_bug_ampliada_mon(texto_full)
+    if _cat_sb and not ok60:
+        _ok_g2_sb_mon, _ = _gatilho2_bug_cadastro_mon(
+            texto_full, p, preco_original, categoria=_cat_sb, **_g2_kwargs_mon
+        )
+        if _ok_g2_sb_mon:
+            return False, f"APROVADO_BUG:{_cat_sb}"
         if _cat_sb == "brinquedo":
             return True, "SO_BUG:Brinquedos / Infantil"
-        return True, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
+        return True, f"so_bug_sem_bug_{_cat_sb}"
 
+    # Produtos fora de SO_BUG seguem livres no fluxo normal (tetos/travas abaixo)
     bloq_num, motivo_num = _travas_teto_por_numero_mon(texto_full, p)
     if bloq_num:
         return True, motivo_num or "bloqueado_ate_atingir_valor"
@@ -5735,9 +5884,12 @@ def _kabum_passa_travas(item):
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
     bug60 = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
     eh_notebook = _eh_notebook_ou_computador_mon(titulo)
+    _sem_teto_so_bug_kabum = _eh_relogio_smartwatch_so_bug_mon(titulo) or _eh_pecas_auto_moto_so_bug_mon(titulo)
     if eh_notebook:
         if preco > PRECO_MAXIMO_NOTEBOOK_MON + 1e-9:
             return False, "notebook_computador_acima_5000"
+    elif _sem_teto_so_bug_kabum:
+        pass  # v10.7: sem teto rigido
     elif preco > PRECO_MAXIMO_NORMAL_MON + 1e-9:
         return False, "teto_geral_2000"
     if _eh_tv_categoria_mon(titulo) and preco > 1000.0 + 1e-9:
@@ -5746,20 +5898,38 @@ def _kabum_passa_travas(item):
         return False, "teto_perfume_100"
     if _eh_climatizador_mon(titulo) in ("climatizador", "ar_condicionado") and preco > 650.0 + 1e-9:
         return False, "bloqueado_trava_so_bug_ar_condicionado"
+    _g2_kwargs_kabum = {
+        "origem": item.get("origem") or item.get("channel"),
+        "canal": item.get("channel"),
+        "texto_completo": item.get("texto") or item.get("title"),
+    }
+    if _eh_pecas_auto_moto_so_bug_mon(titulo):
+        _ok_g2_auto_k, _ = _gatilho2_bug_cadastro_mon(
+            titulo, preco, item.get("original_price"), categoria="pecas_auto", **_g2_kwargs_kabum
+        )
+        if not (bug60 or _ok_g2_auto_k):
+            return False, "SO_BUG:Peças Auto / Moto / Caminhão"
     if _eh_relogio_smartwatch_so_bug_mon(titulo):
-        desconto_relogio = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price"))
-        if desconto_relogio + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+        _ok_g2_rel_k, _ = _gatilho2_bug_cadastro_mon(
+            titulo, preco, item.get("original_price"), categoria="relogio", **_g2_kwargs_kabum
+        )
+        if not (bug60 or _ok_g2_rel_k):
             return False, "SO_BUG:Relógios / Smartwatches"
-        if preco > PRECO_MAX_RELOGIO_BUG_MON + 1e-9:
-            return False, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
     _nome_grupo_novo_kabum = _categoria_novas_travas_so_bug_mon(titulo)
     if _nome_grupo_novo_kabum:
-        _desconto_novo_kabum = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price"))
-        if _desconto_novo_kabum + 1e-9 < LIMIAR_DESCONTO_SO_BUG_MONITOR:
+        _ok_g2_novo_k, _ = _gatilho2_bug_cadastro_mon(
+            titulo, preco, item.get("original_price"), categoria=_nome_grupo_novo_kabum, **_g2_kwargs_kabum
+        )
+        if not (bug60 or _ok_g2_novo_k):
             return False, f"SO_BUG:{_nome_grupo_novo_kabum}"
     if not bug60:
         _cat_sb = _categoria_so_bug_ampliada_mon(titulo)
-        return False, (f"so_bug_sem_bug_{_cat_sb}" if _cat_sb else "so_bug_sem_bug_60")
+        if _cat_sb:
+            _ok_g2_sb_k, _ = _gatilho2_bug_cadastro_mon(
+                titulo, preco, item.get("original_price"), categoria=_cat_sb, **_g2_kwargs_kabum
+            )
+            if not _ok_g2_sb_k:
+                return False, f"so_bug_sem_bug_{_cat_sb}"
 
     filtros = _kabum_listas_filtros_dinamicos()
 

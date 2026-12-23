@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.6"
+BOT_VERSION = "v10.7"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -818,6 +818,86 @@ SINONIMOS_GRILL_SO_BUG = {
     "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
 }
 
+# v10.7: 2 gatilhos independentes para itens SO_BUG
+PISO_ERRO_OBVIO_RELOGIO = 30.0
+PISO_ERRO_OBVIO_NOTEBOOK = 800.0
+PISO_ERRO_OBVIO_ELETRODOMESTICO = 30.0
+CANAIS_VELOCIDADE_BUG = ("leedpromocoes", "bugsepromos", "sharkdaspromo")
+SINAIS_BUG_EXPLICITO_GATILHO2 = (
+    "bug", "erro de preco", "erro de cadastro", "preco errado", "bug de preco",
+    "preco bugado", "valor errado", "bugou",
+)
+ALIASES_PECAS_AUTO_MOTO_SO_BUG = (
+    "pecas auto", "peca auto", "autopecas", "peca automotiva", "pecas automotivas",
+    "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro", "torqueador",
+    "torquimetro", "soquete", "soquetes", "chave de roda", "macaco hidraulico",
+    "oleo de motor", "oleo motor", "bateria automotiva", "capacete", "retrovisor",
+    "escapamento", "amortecedor", "pastilha de freio", "kit relacao",
+)
+
+
+def _match_termo_borda(normalizado, alias):
+    a = _normalizar_para_termos_so_bug(alias)
+    if not normalizado or not a:
+        return False
+    return re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", normalizado) is not None
+
+
+def _eh_pecas_auto_moto_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return False
+    celular_moto = ("motorola" in t) or re.search(r"(?<![a-z0-9])moto\s+[gez](?![a-z0-9])", t) is not None
+    for alias in ALIASES_PECAS_AUTO_MOTO_SO_BUG:
+        if alias == "moto" and celular_moto:
+            continue
+        if _match_termo_borda(t, alias):
+            return True
+    return False
+
+
+def _canal_eh_velocidade_bug(origem=None, canal=None, texto=None):
+    base = _normalizar_para_termos_so_bug(f"{origem or ''} {canal or ''} {texto or ''}")
+    if not base:
+        return False
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(c) + r"(?![a-z0-9])", base) for c in CANAIS_VELOCIDADE_BUG)
+
+
+def _gatilho2_bug_cadastro(texto, preco, preco_original=None, categoria=None, origem=None, canal=None, texto_completo=None):
+    """Gatilho 2: piso de erro obvio da categoria OU canal de velocidade com alerta explicito de bug."""
+    try:
+        p = float(preco)
+    except (TypeError, ValueError):
+        return False, None
+    if p < 0:
+        return False, None
+    cat = _normalizar_para_termos_so_bug(categoria or "")
+    titulo = str(texto or "")
+    eh_nb = (
+        cat in ("notebook", "notebook computador")
+        or _eh_notebook_ou_computador(titulo)
+    )
+    eh_rel = (
+        cat in ("relogio", "relogio smartwatch", "relogios smartwatches", "relogio smartwatch so bug")
+        or _eh_relogio_smartwatch_so_bug(titulo)
+    )
+    eh_eletro = (
+        cat in ("eletrodomestico", "sanduicheira", "ferro passar", "ferro de passar", "grill")
+        or _categoria_novas_travas_so_bug(titulo) is not None
+    )
+    if eh_rel and p < PISO_ERRO_OBVIO_RELOGIO:
+        return True, "piso_erro_obvio_relogio"
+    if eh_nb and p < PISO_ERRO_OBVIO_NOTEBOOK:
+        return True, "piso_erro_obvio_notebook"
+    if eh_eletro and p < PISO_ERRO_OBVIO_ELETRODOMESTICO:
+        return True, "piso_erro_obvio_eletrodomestico"
+    if _canal_eh_velocidade_bug(origem, canal, texto) and 0 < p <= 800.0:
+        conteudo_norm = _normalizar_para_termos_so_bug(f"{titulo} {texto_completo or ''}")
+        for sinal in SINAIS_BUG_EXPLICITO_GATILHO2:
+            if _match_termo_borda(conteudo_norm, sinal):
+                return True, "canal_velocidade_alerta_bug"
+    return False, None
+
 
 def _categoria_novas_travas_so_bug(texto):
     """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar e Grill."""
@@ -854,6 +934,10 @@ def _categoria_para_so_bug(texto):
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return None
+
+    # v10.7: grupo unificado Peças Auto / Moto / Caminhão (modo SO_BUG)
+    if _eh_pecas_auto_moto_so_bug(texto):
+        return "pecas_auto_moto_caminhao", "pecas auto"
 
     # Verificar Placa-Mãe
     for sinonimo in SINONIMOS_PLACA_MAE_SO_BUG:
@@ -931,11 +1015,24 @@ def _check_trava_so_bug(titulo, preco, chat_id=None):
     if any(termo in t_suplemento for termo in termos_suplementos):
         return False, None
 
-    # Sanduicheira / Ferro de Passar / Grill: exige desconto real >= 75%
+    # v10.7: Peças Auto / Moto / Caminhão com 2 gatilhos independentes
+    if _eh_pecas_auto_moto_so_bug(titulo):
+        ok_auto_75, _pct_auto, _o_auto, _a_auto = _desconto_bug_comprovado(titulo, preco, None)
+        ok_auto_g2, _mot_auto_g2 = _gatilho2_bug_cadastro(
+            titulo, preco, None, categoria="pecas_auto", chat_id=chat_id
+        )
+        if ok_auto_75 or ok_auto_g2:
+            return False, None
+        return True, "SO_BUG:Peças Auto / Moto / Caminhão"
+
+    # Sanduicheira / Ferro de Passar / Grill: exige desconto real >= 75% ou gatilho 2
     nome_grupo_novo = _categoria_novas_travas_so_bug(titulo)
     if nome_grupo_novo:
         ok_bug_novo, _pct_novo, _orig_novo, _atual_novo = _desconto_bug_comprovado(titulo, preco, None)
-        if ok_bug_novo:
+        ok_g2_novo, _mot_g2_novo = _gatilho2_bug_cadastro(
+            titulo, preco, None, categoria=nome_grupo_novo, origem=chat_id
+        )
+        if ok_bug_novo or ok_g2_novo:
             return False, None
         return True, f"SO_BUG:{nome_grupo_novo}"
 
@@ -1054,13 +1151,33 @@ _SINONIMOS_TRAVAS_SISTEMA = {
     "ventilador": ("ventilador", "ventiladores", "circulador de ar", "circulador"),
     "headset": ("headset", "headsets"),
     "teclado": ("teclado", "teclados"),
-    "pneu": ("pneu", "pneus"),
+    "pneu": (
+        "pneu", "pneus", "desforcimetro", "torqueador", "torquimetro", "soquete",
+        "soquetes", "chave de roda", "macaco hidraulico", "oleo de motor",
+        "bateria automotiva", "capacete", "retrovisor", "escapamento", "amortecedor",
+        "pastilha de freio", "kit relacao", "autopecas", "caminhao",
+    ),
     "processador": (
         "processador", "cpu", "ryzen", "intel core", "core i3", "core i5", "core i7",
         "core i9", "core ultra", "xeon", "threadripper", "athlon", "celeron",
     ),
     "monitor": ("monitor", "monitores"),
-    "pecas auto": ("pecas auto", "peca auto", "pecas automotivas", "peca automotiva", "automotivo"),
+    "pecas auto": (
+        "pecas auto", "peca auto", "autopecas", "pecas automotivas", "peca automotiva",
+        "automotivo", "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro",
+        "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda",
+        "macaco hidraulico", "oleo de motor", "oleo motor", "bateria automotiva",
+        "capacete", "retrovisor", "escapamento", "amortecedor", "pastilha de freio",
+        "kit relacao",
+    ),
+    "pecas auto moto caminhao": (
+        "pecas auto", "peca auto", "autopecas", "pecas automotivas", "peca automotiva",
+        "automotivo", "carro", "moto", "caminhao", "pneu", "pneus", "desforcimetro",
+        "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda",
+        "macaco hidraulico", "oleo de motor", "oleo motor", "bateria automotiva",
+        "capacete", "retrovisor", "escapamento", "amortecedor", "pastilha de freio",
+        "kit relacao",
+    ),
     "jogos midia fisica": (
         "jogos", "jogo", "midia fisica", "game", "games", "ps4", "ps5", "xbox",
         "nintendo", "switch", "steam", "nuuvem", "epic games", "dlc", "gift card",
@@ -1665,10 +1782,13 @@ def validar_travas_e_bloqueios(
 
     # 2) Tetos universais (valem tambem quando ha bug real)
     eh_notebook = _eh_notebook_ou_computador(texto_limpo)
+    _sem_teto_so_bug = _eh_relogio_smartwatch_so_bug(texto_limpo) or _eh_pecas_auto_moto_so_bug(texto_limpo)
     if preco_para_travas is not None:
         if eh_notebook:
             if preco_para_travas > _limite_preco_notebook() + 1e-9:
                 return True, "notebook_computador_acima_5000"
+        elif _sem_teto_so_bug:
+            pass  # v10.7: Relogios/Smartwatches e Pecas Auto sem teto rigido
         elif preco_para_travas > _limite_preco_normal() + 1e-9:
             return True, "teto_geral_2000"
         if _eh_tv_categoria(texto_limpo) and preco_para_travas > 1000.0 + 1e-9:
@@ -1709,24 +1829,47 @@ def validar_travas_e_bloqueios(
     if _contem_termo(texto_limpo, aliases_roupa_infantil):
         return True, "BLOQUEIO_TOTAL:Roupa Infantil"
 
-    # 3) MODO ESTRITO SO BUG: apenas categorias restritas exigem desconto >= 75%
+    # 3) MODO SO_BUG: 2 gatilhos independentes (desconto >=75% OU bug de cadastro)
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
+    _g2_kwargs = {"origem": origem, "canal": canal, "texto_completo": texto_full}
+    if _eh_pecas_auto_moto_so_bug(texto_limpo):
+        _ok_g2_auto, _mot_g2_auto = _gatilho2_bug_cadastro(
+            texto_limpo, preco_para_travas, preco_original, categoria="pecas_auto", **_g2_kwargs
+        )
+        if bug60 or _ok_g2_auto:
+            return False, "APROVADO_BUG:Peças Auto / Moto / Caminhão"
+        return True, "SO_BUG:Peças Auto / Moto / Caminhão"
+    if _eh_relogio_smartwatch_so_bug(texto_limpo):
+        _ok_g2_rel, _mot_g2_rel = _gatilho2_bug_cadastro(
+            texto_limpo, preco_para_travas, preco_original, categoria="relogio", **_g2_kwargs
+        )
+        if bug60 or _ok_g2_rel:
+            return False, "APROVADO_BUG:Relógios / Smartwatches"
+        return True, "SO_BUG:Relógios / Smartwatches"
+    if _eh_notebook_ou_computador(texto_limpo):
+        _ok_g2_nb, _mot_g2_nb = _gatilho2_bug_cadastro(
+            texto_limpo, preco_para_travas, preco_original, categoria="notebook", **_g2_kwargs
+        )
+        if bug60 or _ok_g2_nb:
+            return False, "APROVADO_BUG:Notebook / Computador"
     _nome_grupo_novo = _categoria_novas_travas_so_bug(texto_limpo)
     if _nome_grupo_novo:
         _ok_bug_novo, _pct_novo, _orig_novo, _atual_novo = _desconto_bug_comprovado(
             texto_limpo, preco_para_travas, preco_original
         )
-        if preco_para_travas is None or preco_para_travas <= 0 or not _ok_bug_novo:
-            return True, f"SO_BUG:{_nome_grupo_novo}"
-        return False, f"APROVADO_BUG:{_nome_grupo_novo}"
-    if _eh_relogio_smartwatch_so_bug(texto_limpo):
-        if preco_para_travas is None or preco_para_travas <= 0 or not bug60:
-            return True, "SO_BUG:Relógios / Smartwatches"
-        if preco_para_travas > PRECO_MAX_RELOGIO_BUG + 1e-9:
-            return True, "SO_BUG_ACIMA_TETO_RIGIDO:Relógios / Smartwatches"
-        return False, "APROVADO_BUG:Relógios / Smartwatches"
+        _ok_g2_novo, _mot_g2_novo = _gatilho2_bug_cadastro(
+            texto_limpo, preco_para_travas, preco_original, categoria=_nome_grupo_novo, **_g2_kwargs
+        )
+        if (_ok_bug_novo or _ok_g2_novo) and preco_para_travas is not None and preco_para_travas > 0:
+            return False, f"APROVADO_BUG:{_nome_grupo_novo}"
+        return True, f"SO_BUG:{_nome_grupo_novo}"
     _cat_sb = _eh_so_bug_consolidado(texto_limpo)
     if _cat_sb and not bug60:
+        _ok_g2_sb, _mot_g2_sb = _gatilho2_bug_cadastro(
+            texto_limpo, preco_para_travas, preco_original, categoria=_cat_sb, **_g2_kwargs
+        )
+        if _ok_g2_sb:
+            return False, f"APROVADO_BUG:{_cat_sb}"
         # Apenas categorias restritas (so_bug) sem bug >= 75% sao bloqueadas
         if _cat_sb == "brinquedo":
             return True, "SO_BUG:Brinquedos / Infantil"
@@ -2293,6 +2436,8 @@ def _contem_termo(texto, termos):
         if re.search(padrao, t):
             return True
         tn_compacto = re.sub(r"[^a-z0-9]", "", tn)
+        if tn_compacto == "ebook" and "notebook" in t_compacto:
+            continue
         if len(tn_compacto) >= 5 and tn_compacto in t_compacto:
             return True
     return False
@@ -2476,6 +2621,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Sanduicheira", "modo": "bug"},
     {"termo": "Ferro de Passar", "modo": "bug"},
     {"termo": "Grill", "modo": "bug"},
+    {"termo": "Peças Auto / Moto / Caminhão", "modo": "bug"},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},
@@ -2903,6 +3049,10 @@ CATEGORIAS_LIBERAVEIS_TERMOS = {
     "pecas_automotivas": [
         "pasta termica", "pisca", "chicote", "seta", "retrovisor", "manete", "lampada",
         "vela", "filtro de oleo", "pastilha de freio", "peca automotiva", "pecas automotivas",
+        "pecas auto", "peca auto", "autopecas", "carro", "moto", "caminhao", "pneu", "pneus",
+        "desforcimetro", "torqueador", "torquimetro", "soquete", "soquetes", "chave de roda",
+        "macaco hidraulico", "oleo de motor", "bateria automotiva", "capacete",
+        "escapamento", "amortecedor", "kit relacao",
     ],
 }
 
@@ -2946,6 +3096,16 @@ _ALIASES_CATEGORIAS_OVERRIDE = {
     "pecas automotivas": "pecas_automotivas", "peca automotiva": "pecas_automotivas",
     "automotivo": "pecas_automotivas", "pecas": "pecas_automotivas",
     "pecas auto": "pecas_automotivas", "peca auto": "pecas_automotivas",
+    "autopecas": "pecas_automotivas", "pecas auto moto caminhao": "pecas_automotivas",
+    "carro": "pecas_automotivas", "moto": "pecas_automotivas",
+    "caminhao": "pecas_automotivas", "desforcimetro": "pecas_automotivas",
+    "torqueador": "pecas_automotivas", "torquimetro": "pecas_automotivas",
+    "soquete": "pecas_automotivas", "soquetes": "pecas_automotivas",
+    "chave de roda": "pecas_automotivas", "macaco hidraulico": "pecas_automotivas",
+    "oleo de motor": "pecas_automotivas", "bateria automotiva": "pecas_automotivas",
+    "capacete": "pecas_automotivas", "retrovisor": "pecas_automotivas",
+    "escapamento": "pecas_automotivas", "amortecedor": "pecas_automotivas",
+    "pastilha de freio": "pecas_automotivas", "kit relacao": "pecas_automotivas",
     "micro ondas": "micro ondas", "microondas": "micro ondas",
     "liquidificador": "liquidificador", "liquidificadores": "liquidificador",
     "parfum": "perfume", "parfuns": "perfume",
@@ -6062,12 +6222,12 @@ def _validar_url_online_disponivel_impl(url, timeout=6.0):
         return True, f"anti_bot_ou_timeout:{type(e).__name__}"
     if r.status_code in (404, 410):
         return False, f"http_{r.status_code}"
-    if r.status_code in (401, 403, 429):
-        return True, f"http_{r.status_code}_anti_bot"
+    if r.status_code in (401, 403, 429, 500, 502, 503, 504):
+        # v10.7: 403/500/timeout nao descartam oferta boa do Telegram
+        return True, f"http_{r.status_code}_sem_bloqueio"
     corpo = (r.text or "")[:120000].lower()
-    for termo in TERMOS_PAGINA_INDISPONIVEL:
-        if termo in corpo:
-            return False, f"pagina_indisponivel:{termo}"
+    if re.search(r"p[aá]gina\s+n[aã]o\s+existe", corpo):
+        return False, "pagina_indisponivel:pagina_nao_existe"
     return True, f"http_{r.status_code}"
 
 
@@ -7014,7 +7174,8 @@ def enviar_oferta_blindada(
         except Exception:
             _preco_orig_early = None
         _bloq_early, _motivo_early = validar_travas_e_bloqueios(
-            titulo_eff, preco_num, _preco_orig_early, link=link_eff
+            titulo_eff, preco_num, _preco_orig_early, link=link_eff,
+            origem=origem, canal=canal, texto_completo=conteudo_msg,
         )
         if _bloq_early:
             log.info(
@@ -7091,7 +7252,8 @@ def enviar_oferta_blindada(
         except Exception:
             _preco_orig_trava = None
         bloqueado, motivo = validar_travas_e_bloqueios(
-            titulo_eff, preco_num, _preco_orig_trava, link=link_eff
+            titulo_eff, preco_num, _preco_orig_trava, link=link_eff,
+            origem=origem, canal=canal, texto_completo=conteudo_msg,
         )
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
@@ -8563,8 +8725,8 @@ _RESOLUCAO_LINK_CACHE_LOCK = threading.Lock()
 _ML_VALIDACAO_CACHE = {}
 _ML_VALIDACAO_CACHE_LOCK = threading.Lock()
 _ML_VALIDACAO_TTL_SEGUNDOS = 3600
-_RESOLUCAO_LINK_TTL = 600.0
-_RESOLUCAO_LINK_ERRO_TTL = 600.0
+_RESOLUCAO_LINK_TTL = 1200.0
+_RESOLUCAO_LINK_ERRO_TTL = 1200.0
 _TITULO_LINK_CACHE = {}
 _TITULO_LINK_CACHE_LOCK = threading.Lock()
 _TITULO_LINK_TTL = 600.0
@@ -9389,6 +9551,12 @@ def _extrair_url_produto_do_html(html_texto, base_url=""):
     ):
         _add(m.group(1), 0)
     for m in re.finditer(
+        r'<meta[^>]+content=["\'][^"\']*?url=([^"\';\s>]+)[^>]*http-equiv=["\']?refresh',
+        texto,
+        flags=re.IGNORECASE,
+    ):
+        _add(m.group(1), 0)
+    for m in re.finditer(
         r'<meta[^>]+(?:property|name)=["\'](?:og:url|twitter:url)["\'][^>]+content=["\']([^"\']+)["\']',
         texto,
         flags=re.IGNORECASE,
@@ -9400,6 +9568,13 @@ def _extrair_url_produto_do_html(html_texto, base_url=""):
         flags=re.IGNORECASE,
     ):
         _add(m.group(1), 1)
+    for m in re.finditer(
+        r'(?:window\.)?location(?:\.href)?\s*=\s*["\']([^"\']+)["\']|'
+        r'location\.(?:replace|assign)\(\s*["\']([^"\']+)["\']',
+        texto,
+        flags=re.IGNORECASE,
+    ):
+        _add(m.group(1) or m.group(2), 0)
     for m in re.finditer(r'https?:(?:\\?/){2}[^\s"\'<>\\]+', texto, flags=re.IGNORECASE):
         bruto = _desescapar_url_json(m.group(0).replace("\\/", "/"))
         _add(bruto, 2)
@@ -9602,8 +9777,8 @@ def _resolver_link_direto_global(url, origem="", session=None, timeout=5, _visit
         chave, origem=origem, session=session, timeout=timeout, visited=set()
     )
     with _RESOLUCAO_LINK_CACHE_LOCK:
-        if len(_RESOLUCAO_LINK_CACHE) > 1500:
-            for k in sorted(_RESOLUCAO_LINK_CACHE, key=lambda x: _RESOLUCAO_LINK_CACHE[x][0])[:300]:
+        if len(_RESOLUCAO_LINK_CACHE) >= 1000:
+            for k in sorted(_RESOLUCAO_LINK_CACHE, key=lambda x: _RESOLUCAO_LINK_CACHE[x][0])[:200]:
                 _RESOLUCAO_LINK_CACHE.pop(k, None)
         _RESOLUCAO_LINK_CACHE[chave] = (agora, resultado)
     return resultado
