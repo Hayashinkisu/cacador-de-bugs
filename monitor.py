@@ -120,7 +120,11 @@ _semaphore_envio = asyncio.Semaphore(4)  # Até 4 ofertas em paralelo
 _fila_envio = asyncio.Queue()  # Fila desacoplada de envio (1.2s entre envios)
 _RATE_LIMITE_ENVIO_SEGUNDOS = 0.8
 
-CONFIG_FONTES = ["promobit", "pelando", "reefapi", "telegram", "kabum"]
+CONFIG_FONTES = [
+    "promobit", "pelando", "reefapi", "telegram", "kabum",
+    "kabum_ofertas", "pichau", "terabyte", "casas_bahia", "ponto",
+    "extra", "fast_shop", "nike", "adidas", "netshoes", "centauro",
+]
 
 PALAVRAS_BUG = re.compile(
     r"\b(?:bug|erro|relampago|imperdivel|menor preco)\b"
@@ -713,7 +717,7 @@ def carregar_config():
     fontes = [
         fonte
         for fonte in fontes
-        if fonte in {"promobit", "pelando", "telegram", "reefapi"}
+        if fonte in {"promobit", "pelando", "telegram", "reefapi", "kabum_ofertas", "pichau", "terabyte", "casas_bahia", "ponto", "extra", "fast_shop", "nike", "adidas", "netshoes", "centauro"}
     ]
     config["fontes"] = list(dict.fromkeys(fontes)) or ["promobit", "telegram"]
 
@@ -2904,7 +2908,29 @@ def limpar_url(url):
     url = html.unescape(str(url or "")).strip().strip("'\"<>")
     if url.startswith("//"):
         url = "https:" + url
-    return url.rstrip(".,;)]")
+    return url.rstrip(".,;)")
+
+
+def resolver_e_limpar_url(url, timeout=3.5):
+    """Resolve URL to direct store link and remove affiliate/tracking parameters.
+    Reuses existing HTTP pool client (PAGE_SESSION); timeout <= 3.5s."""
+    if not url or not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        r = PAGE_SESSION.get(
+            url,
+            timeout=min(float(timeout or 3.5), 3.5),
+            allow_redirects=True,
+            headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")},
+        )
+        final = str(getattr(r, "url", url) or url)
+        limpo = _limpar_params_rastreio(final)
+        if limpo:
+            return limpo
+    except Exception as e:
+        print(f"[AVISO] resolver_e_limpar_url {url[:80]}: {e}", file=sys.stderr)
+    # Fallback: limpar apenas a URL original
+    return _limpar_params_rastreio(url) if url else ""
 
 
 def _limpar_params_magalu(url):
@@ -4844,6 +4870,28 @@ def _executar_ciclo_monitor():
         fontes_gratis.append(("Pelando", monitorar_pelando))
     if "telegram" in config["fontes"]:
         fontes_gratis.append(("Telegram", monitorar_telegram))
+    if "kabum_ofertas" in config["fontes"]:
+        fontes_gratis.append(("KaBuM Ofertas", _monitorar_kabum_ofertas))
+    if "pichau" in config["fontes"]:
+        fontes_gratis.append(("Pichau", _monitorar_pichau))
+    if "terabyte" in config["fontes"]:
+        fontes_gratis.append(("Terabyte", _monitorar_terabyte))
+    if "casas_bahia" in config["fontes"]:
+        fontes_gratis.append(("Casas Bahia", _monitorar_casas_bahia))
+    if "ponto" in config["fontes"]:
+        fontes_gratis.append(("Ponto", _monitorar_ponto))
+    if "extra" in config["fontes"]:
+        fontes_gratis.append(("Extra", _monitorar_extra))
+    if "fast_shop" in config["fontes"]:
+        fontes_gratis.append(("Fast Shop", _monitorar_fast_shop))
+    if "nike" in config["fontes"]:
+        fontes_gratis.append(("Nike", _monitorar_nike))
+    if "adidas" in config["fontes"]:
+        fontes_gratis.append(("Adidas", _monitorar_adidas))
+    if "netshoes" in config["fontes"]:
+        fontes_gratis.append(("Netshoes", _monitorar_netshoes))
+    if "centauro" in config["fontes"]:
+        fontes_gratis.append(("Centauro", _monitorar_centauro))
     fontes_gratis.append(("Adrenaline For Sale", monitorar_adrenaline))
     fontes_gratis.append(("Pechinchou", monitorar_pechinchou))
 
@@ -6033,4 +6081,1128 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# --------------------- NOVAS FONTES DE LOJAS LEVES ---------------------
+
+
+def _coletar_ofertas_kabum_ofertas_web(timeout=3.5):
+    """Coleta leve de ofertas e open box da KaBuM! via web scraping."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.kabum.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        # Página ofertas
+        try:
+            r = sessao.get("https://www.kabum.com.br/ofertas", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "KaBuM",
+                        })
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        # Página Open Box
+        try:
+            r2 = sessao.get("https://www.kabum.com.br/open-box", timeout=limite, allow_redirects=True)
+            if r2.status_code == 200:
+                texto2 = r2.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto2,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "KaBuM-OpenBox",
+                        })
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_pichau(timeout=3.5):
+    """Coleta leve de promoções relâmpago do Pichau."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://pichau.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://pichau.com.br/promocao", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Pichau",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Pichau coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_terabyte(timeout=3.5):
+    """Coleta leve de promoções da Terabyte."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.terabyteshop.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.terabyteshop.com.br/promocao", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Terabyte",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Terabyte coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_casas_bahia(timeout=3.5):
+    """Coleta leve de eletrodomésticos da Casas Bahia."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.casasbahia.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.casasbahia.com.br/promocoes", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Casas Bahia",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Casas Bahia coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_ponto(timeout=3.5):
+    """Coleta leve de eletrodomésticos da Ponto."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.pontofrio.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.pontofrio.com.br/promocoes", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Ponto",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Ponto coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_extra(timeout=3.5):
+    """Coleta leve de eletrodomésticos da Extra."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.extra.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.extra.com.br/promocoes", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Extra",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Extra coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_fast_shop(timeout=3.5):
+    """Coleta leve de eletrodomésticos da Fast Shop."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.fastshop.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.fastshop.com.br/promocoes", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Fast Shop",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Fast Shop coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_nike(timeout=3.5):
+    """Coleta leve de tênis e roupas da Nike."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.nike.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.nike.com.br/launch", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*title[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Nike",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Nike coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_adidas(timeout=3.5):
+    """Coleta leve de tênis e roupas da Adidas."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.adidas.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.adidas.com.br/promocao", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Adidas",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Adidas coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_netshoes(timeout=3.5):
+    """Coleta leve de tênis e esportes da Netshoes."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.netshoes.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.netshoes.com.br/promocao", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Netshoes",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Netshoes coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def coletar_ofertas_centauro(timeout=3.5):
+    """Coleta leve de tênis e esportes da Centauro."""
+    ofertas = []
+    try:
+        sessao = requests.Session()
+        sessao.headers.update({
+            **CHROME_HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": "https://www.centauro.com.br/",
+        })
+        limite = min(float(timeout or 3.5), 3.5)
+        try:
+            r = sessao.get("https://www.centauro.com.br/promocao", timeout=limite, allow_redirects=True)
+            if r.status_code == 200:
+                texto = r.text or ""
+                for match in re.finditer(
+                    r'<[^>]+class="[^"]*product[^"]*"[^>]*>(.*?)</[^>]+>',
+                    texto,
+                    re.DOTALL | re.IGNORECASE,
+                ):
+                    bloco = match.group(1)
+                    try:
+                        titulo_match = re.search(
+                            r'<[^>]+class="[^"]*name[^"]*"[^>]*>(.*?)</[^>]+>',
+                            bloco,
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        titulo = str(titulo_match.group(1).strip()) if titulo_match else ""
+                        if not titulo or len(titulo) < 6:
+                            continue
+                        link_match = re.search(r'href="([^"]+)"', bloco)
+                        link = str(link_match.group(1)).strip() if link_match else ""
+                        if not link:
+                            continue
+                        link_limpo = resolver_e_limpar_url(link)
+                        if not link_limpo:
+                            continue
+                        preco_match = re.search(r'R\$\s*([0-9.,]+)', bloco)
+                        preco = converter_preco_br(preco_match.group(1)) if preco_match else None
+                        if preco is None or preco <= 0:
+                            continue
+                        ofertas.append({
+                            "title": titulo,
+                            "price": preco,
+                            "original_price": preco,
+                            "permalink": link_limpo,
+                            "source": "Centauro",
+                        })
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"[AVISO] Centauro coleta: {e}", file=sys.stderr)
+    except Exception:
+        pass
+    finally:
+        try:
+            sessao.close()
+        except Exception:
+            pass
+    return ofertas
+
+
+def _monitorar_kabum_ofertas(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de ofertas KaBuM! web scraping."""
+    ofertas = _coletar_ofertas_kabum_ofertas_web(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"kabum_web:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"kabum_web:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "KaBuM",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "KaBuM")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_pichau(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de promoções Pichau."""
+    ofertas = coletar_ofertas_pichau(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"pichau:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"pichau:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Pichau",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Pichau")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_terabyte(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de promoções Terabyte."""
+    ofertas = coletar_ofertas_terabyte(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"terabyte:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"terabyte:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Terabyte",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Terabyte")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_casas_bahia(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de eletrodomésticos Casas Bahia."""
+    ofertas = coletar_ofertas_casas_bahia(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"casas_bahia:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"casas_bahia:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Casas Bahia",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Casas Bahia")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_ponto(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de eletrodomésticos Ponto."""
+    ofertas = coletar_ofertas_ponto(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"ponto:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"ponto:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Ponto",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Ponto")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_extra(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de eletrodomésticos Extra."""
+    ofertas = coletar_ofertas_extra(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"extra:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"extra:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Extra",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Extra")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_fast_shop(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de eletrodomésticos Fast Shop."""
+    ofertas = coletar_ofertas_fast_shop(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"fast_shop:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"fast_shop:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Fast Shop",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Fast Shop")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_nike(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de Nike."""
+    ofertas = coletar_ofertas_nike(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"nike:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"nike:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Nike",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Nike")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_adidas(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de Adidas."""
+    ofertas = coletar_ofertas_adidas(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"adidas:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"adidas:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Adidas",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Adidas")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_netshoes(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de Netshoes."""
+    ofertas = coletar_ofertas_netshoes(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"netshoes:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"netshoes:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Netshoes",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Netshoes")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
+
+
+def _monitorar_centauro(token, chat_id, config, alertados, limite_alertas):
+    """Monitoramento de Centauro."""
+    ofertas = coletar_ofertas_centauro(timeout=3.5)
+    total = 0
+    for oferta in ofertas:
+        if total >= limite_alertas:
+            break
+        chave = f"centauro:{oferta.get('title')[:60]}"
+        if chave in alertados:
+            continue
+        item = {
+            "id": f"centauro:{hash(oferta.get('permalink'))}",
+            "title": oferta.get("title"),
+            "store": "Centauro",
+            "price": oferta.get("price"),
+            "original_price": oferta.get("original_price"),
+            "permalink": oferta.get("permalink"),
+        }
+        item = aceitar_oferta(item)
+        if item is None or ja_alertado(item, alertados):
+            continue
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        if bloq_rapido:
+            continue
+        imagem = resolver_imagem(item)
+        if not imagem:
+            continue
+        mensagem = montar_mensagem_generica(item, item.get("desconto_real"), "Centauro")
+        if not mensagem:
+            continue
+        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+            continue
+        total += 1
+    return total
 
