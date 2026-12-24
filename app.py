@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.8"
+BOT_VERSION = "v10.9"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -5489,17 +5489,8 @@ def normalizar_link_produto(link):
             path = path_amz
             host_sem_www = "amazon.com.br"
         if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
-            m_ml = re.search(r"/p/(MLB-?\d+)", path, flags=re.IGNORECASE)
-            if m_ml:
-                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
-                return f"https://www.mercadolivre.com.br/p/{mid}"
-            m_ml_path = re.search(r"/(MLB-?\d+)", path, flags=re.IGNORECASE)
-            if m_ml_path:
-                mid_path = m_ml_path.group(1).upper()
-                clean_path = re.sub(r"/+$", "", path) or "/"
-                if host_sem_www.startswith("produto.") or "produto." in host_sem_www:
-                    return f"https://produto.mercadolivre.com.br{clean_path}"
-                return f"https://www.mercadolivre.com.br{clean_path}"
+            # v10.9: preserva a URL real do Mercado Livre (nunca monta /p/MLB a mao).
+            path = re.sub(r"/+$", "", path) or "/"
         if "aliexpress" in host_sem_www:
             m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", path, flags=re.IGNORECASE)
             if m_ali:
@@ -7329,7 +7320,7 @@ def enviar_oferta_blindada(
             _registrar_link_bloqueado(origem, link_eff, "sem_link_produto")
             return _fluxo_barrar("link_sem_host")
         link_direto = _limpar_link_para_envio(link_eff, origem=origem)
-        if not link_direto or not _eh_link_produto_direto(link_direto):
+        if not link_direto or not (_eh_link_produto_direto(link_direto) or _eh_link_ml_curto_seguro(link_direto)):
             return _fluxo_barrar("link_nao_direto")
         if link_direto != link_eff:
             conteudo_msg = _substituir_link_no_conteudo(conteudo_msg, link_eff, link_direto)
@@ -9499,6 +9490,77 @@ def _extrair_ml_id_de_texto(texto):
     return ""
 
 
+def _eh_link_ml_curto_seguro(url):
+    """v10.9: link curto real do Mercado Livre (meli.la ou /sec/) que pode ser mantido como fallback."""
+    try:
+        u = str(url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return False
+        host = _host_url(u)
+        path = (urlparse(u).path or "").lower()
+        if host.endswith("meli.la"):
+            return True
+        if "mercadolivre" in host or "mercadolibre" in host:
+            return path == "/sec" or path.startswith("/sec/") or "/sec/" in path
+        return False
+    except Exception:
+        return False
+
+
+def _extrair_url_ml_real_de_html(html_texto, base_url="", ml_id=""):
+    """v10.9: extrai URL real de produto ML do HTML (JSON/meta/links), sem montar /p/MLB."""
+    bruto = _desescapar_url_json(html_texto)
+    if not bruto:
+        return ""
+    alvo = re.sub(r"\D", "", str(ml_id or ""))
+    candidatos = []
+
+    def _add(valor):
+        v = str(valor or "").strip().strip("\"'")
+        if not v:
+            return
+        v = v.replace("\\/", "/")
+        if v.startswith("//"):
+            v = "https:" + v
+        elif not v.lower().startswith(("http://", "https://")):
+            if re.match(r"^(?:www\.|produto\.)?mercadolivr[eo]\.com(?:\.br)?/", v, re.IGNORECASE):
+                v = "https://" + v
+            elif v.startswith("/") and base_url:
+                v = _url_absoluta_simples(v, base_url)
+            else:
+                return
+        if not v or not _eh_url_mercadolivre(v):
+            return
+        path = (urlparse(v).path or "").lower()
+        if not re.search(r"/(?:p/)?mlb-?\d+", path):
+            return
+        if any(x in path for x in ("/social", "/sec", "/gz", "/jm/", "/acessibilidade", "/c/")):
+            return
+        if not _eh_link_produto_direto(v):
+            return
+        if v not in candidatos:
+            candidatos.append(v)
+
+    for m in re.finditer(r'https?://[^\s"\'<>\\]+', bruto, flags=re.IGNORECASE):
+        _add(m.group(0))
+    for m in re.finditer(r'(?:www\.|produto\.)?mercadolivr[eo]\.com(?:\.br)?/[^\s"\'<>\\]+', bruto, flags=re.IGNORECASE):
+        _add(m.group(0))
+    for m in re.finditer(r'"url"\s*:\s*"([^"]+)"', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    for m in re.finditer(r'<meta[^>]+content=["\']([^"\']+)["\']', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    for m in re.finditer(r'<link[^>]+href=["\']([^"\']+)["\']', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    if not candidatos:
+        return ""
+    if alvo:
+        for c in candidatos:
+            if re.search(rf"mlb-?{re.escape(alvo)}(?:\D|$)", c, flags=re.IGNORECASE):
+                return c
+        return ""
+    return candidatos[0]
+
+
 def _resolver_link_gatry(url, session=None, timeout=5):
     try:
         path = urlparse(str(url or "")).path or ""
@@ -9588,8 +9650,6 @@ def _extrair_url_produto_do_html(html_texto, base_url=""):
         if path.endswith(EXTENSOES_IGNORADAS_OFERTA):
             return
         if _eh_host_agregador_ou_social(host):
-            return
-        if "mercadolivre" in host or "mercadolibre" in host:
             return
         if any(x in path for x in ("/login", "/cadastro", "/entrar", "/register", "/checkout")):
             return
@@ -9730,6 +9790,8 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
                 )
             except Exception as e:
                 log.debug("Falha seguindo redirecionamento %s: %s", limpo, e)
+                if _eh_link_ml_curto_seguro(limpo):
+                    return normalizar_link_produto(limpo) or limpo
                 return ""
             try:
                 final = getattr(r, "url", "") or ""
@@ -9747,19 +9809,24 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
                 or _eh_link_social_intermediario(limpo) or _eh_link_social_intermediario(final)
             )
             if ml_contexto:
-                if final and _eh_link_produto_direto(final) and _eh_url_mercadolivre(final):
-                    final_norm = normalizar_link_produto(final)
-                    if final_norm and not _mercadolivre_link_quebrado(final_norm):
-                        return final_norm
-                    _registrar_link_bloqueado(origem, final_norm or final, "pagina_indisponivel_404")
-                    return ""
                 ml_id = _extrair_ml_id_de_texto(html_texto) or _extrair_ml_id_de_texto(final)
-                if ml_id:
-                    candidato_ml = f"https://www.mercadolivre.com.br/p/{ml_id}"
-                    if _mercadolivre_link_quebrado(candidato_ml):
-                        _registrar_link_bloqueado(origem, candidato_ml, "pagina_indisponivel_404")
-                        return ""
-                    return candidato_ml
+                url_ml_html = _extrair_url_ml_real_de_html(html_texto, final or limpo, ml_id)
+                candidatos_ml = []
+                if url_ml_html:
+                    candidatos_ml.append(url_ml_html)
+                if final and _eh_link_produto_direto(final) and _eh_url_mercadolivre(final):
+                    candidatos_ml.append(final)
+                for cand_ml in candidatos_ml:
+                    cand_norm = normalizar_link_produto(cand_ml)
+                    if not cand_norm or not _eh_link_produto_direto(cand_norm):
+                        continue
+                    if _mercadolivre_link_quebrado(cand_norm):
+                        _registrar_link_bloqueado(origem, cand_norm, "pagina_indisponivel_404")
+                        continue
+                    return cand_norm
+                if _eh_link_ml_curto_seguro(limpo):
+                    return normalizar_link_produto(limpo) or limpo
+                return ""
 
             if final and final != limpo and _eh_link_produto_direto(final):
                 return normalizar_link_produto(final)
@@ -9854,12 +9921,18 @@ def _limpar_link_para_envio(url, origem=""):
         u = "https://" + u.lstrip("/")
     direto = _resolver_link_direto_global(u, origem=origem, timeout=5.0)
     if direto:
-        direto = normalizar_link_produto(direto)
+        direto = normalizar_link_produto(direto) or direto
         if direto and _eh_link_produto_direto(direto):
             if _eh_url_mercadolivre(direto) and _mercadolivre_link_quebrado(direto):
                 _registrar_link_bloqueado(origem, direto, "pagina_indisponivel_404")
+                if _eh_link_ml_curto_seguro(u):
+                    return normalizar_link_produto(u) or u
                 return ""
             return direto
+        if _eh_link_ml_curto_seguro(direto):
+            return direto
+    if _eh_link_ml_curto_seguro(u):
+        return normalizar_link_produto(u) or u
     host_orig = _host_url(u)
     if _eh_host_encurtador_loja(host_orig):
         _registrar_link_bloqueado(origem, u, "bloqueado_link_nao_resolvido")
@@ -10166,6 +10239,8 @@ def _limpar_link_para_envio_v88_legado(url, origem=""):
     direto = _resolver_link_direto_global(u, origem=origem)
     if direto and _eh_link_produto_direto(direto):
         return normalizar_link_produto(direto)
+    if _eh_link_ml_curto_seguro(u):
+        return normalizar_link_produto(u) or u
     _registrar_link_bloqueado(origem, u, "sem_url_direta_de_loja")
     return ""
 
@@ -14018,7 +14093,9 @@ def _criar_resultado_monitoramento(titulo, preco, link, foto=None, origem="", te
         return None
     if _eh_link_produto_direto(link):
         link = normalizar_link_produto(link)
-    elif not (_eh_link_redirecionamento_portal(link) or _eh_url_portal(link)):
+    elif not (
+        _eh_link_redirecionamento_portal(link) or _eh_url_portal(link) or _eh_link_ml_curto_seguro(link)
+    ):
         return None
     nome = limpar_nome_produto(titulo or texto or "") or str(titulo or texto or "").strip()
     if not nome:

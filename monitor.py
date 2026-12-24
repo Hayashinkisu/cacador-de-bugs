@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v10.8"
+BOT_VERSION = "v10.9"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -2936,7 +2936,7 @@ _RESOLVER_URL_CACHE_MAX_MON = 1000
 
 
 def resolver_e_limpar_url(url, timeout=3.5):
-    """v10.7: resolve URL direta de loja com cache RAM (TTL 20min, max 1000) e leitura HTML."""
+    """v10.9: resolve URL real de loja (Mercado Livre sem montar /p/MLB) com cache RAM e fallback ao link original."""
     if not url or not url.startswith(("http://", "https://")):
         return ""
     chave = url.strip()
@@ -2946,6 +2946,8 @@ def resolver_e_limpar_url(url, timeout=3.5):
         if item and agora - item[0] <= _RESOLVER_URL_CACHE_TTL_MON:
             return item[1]
     resultado = ""
+    fallback_original = _limpar_params_rastreio(url) if url else ""
+    ml_original = _eh_link_ml_curto_mon(url)
     try:
         r = PAGE_SESSION.get(
             url,
@@ -2954,33 +2956,68 @@ def resolver_e_limpar_url(url, timeout=3.5):
             headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")},
         )
         final = str(getattr(r, "url", url) or url)
-        limpo = _limpar_params_rastreio(final)
-        if limpo:
-            resultado = limpo
-        try:
-            host_final = (urlparse(final).netloc or "").lower()
-            path_final = (urlparse(final).path or "").lower()
-            precisa_html = (
-                host_final.endswith("meli.la")
-                or "/sec/" in path_final
-                or path_final.startswith("/sec")
-                or host_final.endswith("mercadolivre.com.br")
-            )
-            if precisa_html or (getattr(r, "status_code", 0) == 200 and not resultado):
-                html_texto = getattr(r, "text", "") or ""
-                alternativo = _extrair_url_final_de_html(html_texto, final)
-                if alternativo and alternativo != final:
-                    cand = _limpar_params_rastreio(alternativo)
-                    host_cand = (urlparse(cand).netloc or "").lower()
-                    path_cand = (urlparse(cand).path or "").lower()
-                    if cand and host_loja_permitida(host_cand) and not host_cand.endswith("meli.la") and "/sec/" not in path_cand:
-                        resultado = cand
-        except Exception:
-            pass
+        status = int(getattr(r, "status_code", 0) or 0)
+        html_texto = getattr(r, "text", "") or ""
+        host_final = (urlparse(final).netloc or "").lower()
+        path_final = (urlparse(final).path or "").lower()
+        texto_low = (html_texto or "").lower()
+        pagina_404 = status in (404, 410) or "parece que esta pagina nao existe" in texto_low
+        ml_contexto = (
+            ml_original
+            or host_final.endswith("meli.la")
+            or "/sec/" in path_final
+            or path_final.startswith("/sec")
+            or "mercadolivre" in host_final
+            or "mercadolibre" in host_final
+        )
+        if ml_contexto:
+            candidato = ""
+            if not pagina_404 and ("mercadolivre" in host_final or "mercadolibre" in host_final):
+                if (
+                    "/social" not in path_final
+                    and "/sec" not in path_final
+                    and re.search(r"/(?:p/)?mlb-?\d+", path_final, re.IGNORECASE)
+                ):
+                    candidato = final
+            if not candidato and not pagina_404 and html_texto:
+                texto_un = html.unescape(html_texto)
+                m_id = (
+                    re.search(r'item_id["\']?\s*[:=]\s*["\']?(MLB\d{6,})', texto_un, re.IGNORECASE)
+                    or re.search(r'itemId["\']?\s*[:=]\s*["\']?(MLB\d{6,})', texto_un, re.IGNORECASE)
+                )
+                ml_id = m_id.group(1).upper() if m_id else ""
+                alt = _extrair_url_ml_produto_de_html_mon(texto_un, final or url, ml_id)
+                if alt:
+                    candidato = alt
+            if candidato:
+                resultado = _limpar_params_rastreio(candidato)
+            else:
+                resultado = fallback_original
+        else:
+            limpo = _limpar_params_rastreio(final)
+            if limpo:
+                resultado = limpo
+            try:
+                if status == 200 and not resultado:
+                    alternativo = _extrair_url_final_de_html(html_texto, final)
+                    if alternativo and alternativo != final:
+                        cand = _limpar_params_rastreio(alternativo)
+                        host_cand = (urlparse(cand).netloc or "").lower()
+                        path_cand = (urlparse(cand).path or "").lower()
+                        if (
+                            cand
+                            and host_loja_permitida(host_cand)
+                            and not host_cand.endswith("meli.la")
+                            and "/sec/" not in path_cand
+                        ):
+                            resultado = cand
+            except Exception:
+                pass
     except Exception as e:
         print(f"[AVISO] resolver_e_limpar_url {url[:80]}: {e}", file=sys.stderr)
+        resultado = fallback_original
     if not resultado:
-        resultado = _limpar_params_rastreio(url) if url else ""
+        resultado = fallback_original
     with _RESOLVER_URL_CACHE_LOCK_MON:
         if len(_RESOLVER_URL_CACHE_MON) >= _RESOLVER_URL_CACHE_MAX_MON:
             for k in sorted(_RESOLVER_URL_CACHE_MON, key=lambda x: _RESOLVER_URL_CACHE_MON[x][0])[:200]:
@@ -3190,31 +3227,126 @@ def _extrair_url_final_de_html(texto, url_atual):
     return url_atual
 
 
+def _eh_link_ml_curto_mon(url):
+    """v10.9: link curto real do Mercado Livre (meli.la ou /sec/)."""
+    try:
+        u = str(url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return False
+        p = urlparse(u)
+        host = (p.netloc or "").lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        path = (p.path or "").lower()
+        if host == "meli.la" or host.endswith(".meli.la"):
+            return True
+        if "mercadolivre" in host or "mercadolibre" in host:
+            return path == "/sec" or path.startswith("/sec/") or "/sec/" in path
+        return False
+    except Exception:
+        return False
+
+
+def _eh_host_ml_mon(url):
+    try:
+        host = (urlparse(str(url or "")).netloc or "").lower().split("@")[-1].split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        return (
+            host == "mercadolivre.com.br" or host.endswith(".mercadolivre.com.br")
+            or host == "mercadolivre.com" or host.endswith(".mercadolivre.com")
+            or host == "mercadolibre.com" or host.endswith(".mercadolibre.com")
+        )
+    except Exception:
+        return False
+
+
+def _extrair_url_ml_produto_de_html_mon(texto, base_url="", ml_id=""):
+    """v10.9: extrai URL real de produto ML do HTML (JSON/meta/links), sem montar /p/MLB."""
+    bruto = html.unescape(str(texto or ""))
+    if not bruto:
+        return ""
+    bruto = bruto.replace("\\/", "/")
+    bruto = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), bruto)
+    bruto = html.unescape(bruto)
+    alvo = re.sub(r"\D", "", str(ml_id or ""))
+    candidatos = []
+
+    def _add(valor):
+        v = str(valor or "").strip().strip("\"'")
+        if not v:
+            return
+        if v.startswith("//"):
+            v = "https:" + v
+        elif not v.lower().startswith(("http://", "https://")):
+            if re.match(r"^(?:www\.|produto\.)?mercadolivr[eo]\.com(?:\.br)?/", v, re.IGNORECASE):
+                v = "https://" + v
+            elif v.startswith("/") and base_url:
+                v = urljoin(base_url, v)
+            else:
+                return
+        if not _eh_host_ml_mon(v):
+            return
+        path = (urlparse(v).path or "").lower()
+        if not re.search(r"/(?:p/)?mlb-?\d+", path):
+            return
+        if any(x in path for x in ("/social", "/sec", "/gz", "/jm/", "/acessibilidade", "/c/")):
+            return
+        if v not in candidatos:
+            candidatos.append(v)
+
+    for m in re.finditer(r'https?://[^\s"\'<>\\]+', bruto, flags=re.IGNORECASE):
+        _add(m.group(0))
+    for m in re.finditer(r'(?:www\.|produto\.)?mercadolivr[eo]\.com(?:\.br)?/[^\s"\'<>\\]+', bruto, flags=re.IGNORECASE):
+        _add(m.group(0))
+    for m in re.finditer(r'"url"\s*:\s*"([^"]+)"', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    for m in re.finditer(r'<meta[^>]+content=["\']([^"\']+)["\']', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    for m in re.finditer(r'<link[^>]+href=["\']([^"\']+)["\']', bruto, flags=re.IGNORECASE):
+        _add(m.group(1))
+    if not candidatos:
+        return ""
+    if alvo:
+        for c in candidatos:
+            if re.search(rf"mlb-?{re.escape(alvo)}(?:\D|$)", c, flags=re.IGNORECASE):
+                return c
+        return ""
+    return candidatos[0]
+
+
 def _resolver_meli_la_ou_sec(url, timeout=5.0):
-    """Tenta resolver links meli.la ou /sec/ lendo o corpo HTML.
-    Retorna a URL final da loja ou '' se não conseguir."""
+    """v10.9: resolve meli.la ou /sec/ para URL real de produto; nunca monta /p/MLB."""
     from urllib.parse import urlparse
-    
-    host = urlparse(url).netloc.lower()
-    path = urlparse(url).path.lower()
-    
-    # Se for meli.la ou caminho com /sec/
-    if host.startswith('meli.la') or '/sec/' in path:
+
+    host = (urlparse(url).netloc or "").lower()
+    path = (urlparse(url).path or "").lower()
+
+    if _eh_link_ml_curto_mon(url) or host.endswith("meli.la") or "/sec/" in path or path.startswith("/sec"):
         try:
-            # Faz requisição permitindo redirect
             resposta = PAGE_SESSION.get(url, timeout=timeout, allow_redirects=True)
-            if resposta.status_code == 200:
-                html = resposta.text or ""
-                url_final = _extrair_url_final_de_html(html, url)
-                # Verifica se a URL extraída é de produto real da ML
-                host_final = urlparse(url_final).netloc.lower() if url_final else ''
-                if 'mercadolivre' in host_final or 'ml' in host_final:
-                    # Remove parâmetros de tracking
-                    return _limpar_params_rastreio(url_final)
+            status = int(getattr(resposta, "status_code", 0) or 0)
+            final = str(getattr(resposta, "url", url) or url)
+            corpo = getattr(resposta, "text", "") or ""
+            if status in (404, 410) or "parece que esta pagina nao existe" in corpo.lower():
+                return ""
+            path_final = (urlparse(final).path or "").lower()
+            if _eh_host_ml_mon(final) and "/social" not in path_final and "/sec" not in path_final:
+                if re.search(r"/(?:p/)?mlb-?\d+", path_final, re.IGNORECASE):
+                    return _limpar_params_rastreio(final)
+            texto_un = html.unescape(corpo)
+            m_id = (
+                re.search(r'item_id["\']?\s*[:=]\s*["\']?(MLB\d{6,})', texto_un, re.IGNORECASE)
+                or re.search(r'itemId["\']?\s*[:=]\s*["\']?(MLB\d{6,})', texto_un, re.IGNORECASE)
+            )
+            ml_id = m_id.group(1).upper() if m_id else ""
+            achado = _extrair_url_ml_produto_de_html_mon(texto_un, final or url, ml_id)
+            if achado:
+                return _limpar_params_rastreio(achado)
         except Exception as e:
             print(f"[AVISO] Falha resolvendo meli.la/: {e}", file=sys.stderr)
-        return ''
-    return ''
+        return ""
+    return ""
 
 
 def _limpar_params_rastreio(url):
@@ -3239,15 +3371,8 @@ def _limpar_params_rastreio(url):
             if m_asin:
                 return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
         if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
-            m_ml = re.search(r"/p/(MLB-?\d+)", caminho, flags=re.IGNORECASE)
-            if m_ml:
-                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
-                return f"https://www.mercadolivre.com.br/p/{mid}"
-            if re.search(r"/MLB-?\d+", caminho, flags=re.IGNORECASE):
-                limpo = re.sub(r"/+$", "", caminho) or "/"
-                if "produto." in host_sem_www:
-                    return f"https://produto.mercadolivre.com.br{limpo}"
-                return f"https://www.mercadolivre.com.br{limpo}"
+            # v10.9: preserva a URL real do Mercado Livre (nunca monta /p/MLB a mao).
+            caminho = re.sub(r"/+$", "", caminho) or "/"
         if "aliexpress" in host_sem_www:
             m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", caminho, flags=re.IGNORECASE)
             if m_ali:
@@ -3278,13 +3403,8 @@ def _limpar_params_rastreio(url):
             if m_asin:
                 return f"https://www.amazon.com.br/dp/{m_asin.group(1).upper()}"
         if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
-            m_ml = re.search(r"/p/(MLB-?\d+)", caminho, flags=re.IGNORECASE)
-            if m_ml:
-                mid = "MLB" + re.sub(r"\D", "", m_ml.group(1))
-                return f"https://www.mercadolivre.com.br/p/{mid}"
-            if re.search(r"/MLB-?\d+", caminho, flags=re.IGNORECASE):
-                limpo = re.sub(r"/+$", "", caminho) or "/"
-                return f"https://www.mercadolivre.com.br{limpo}"
+            # v10.9: preserva a URL real do Mercado Livre (nunca monta /p/MLB a mao).
+            caminho = re.sub(r"/+$", "", caminho) or "/"
         if "shopee" in host_sem_www:
             m = re.search(r"/product/(\d+)/(\d+)", caminho) or re.search(r"-i\.(\d+)\.(\d+)", caminho)
             if m:

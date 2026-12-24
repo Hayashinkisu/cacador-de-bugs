@@ -1,6 +1,6 @@
 {
   "fontes": ["promobit", "telegram", "pichau", "terabyte", "casas_bahia", "ponto", "extra", "fast_shop", "nike", "adidas", "netshoes", "centauro"],
-  "bot_version": "v10.8",
+  "bot_version": "v10.9",
   "preco_maximo": 2000,
   "preco_maximo_notebook": 5000,
   "preco_minimo": 1,
