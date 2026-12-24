@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v10.9"
+BOT_VERSION = "v11.1"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -112,7 +112,10 @@ TIMEOUT = 3.5
 PAGINA_TIMEOUT = 3.5
 
 LOCK = asyncio.Lock()
-_ENVIO_LOCK = threading.RLock()
+LOCK_ENVIO_GLOBAL = threading.RLock()
+_ENVIO_LOCK = LOCK_ENVIO_GLOBAL
+_COLA_SEGURA_RAM = {}
+QUEDA_MINIMA_PRODUTO = 5.0
 _ENVIADOS_HOJE_FILE_LOCK = threading.Lock()
 _ENVIO_RATE_LOCK = threading.Lock()
 _ENVIO_SEMAFORO = threading.Semaphore(4)
@@ -396,6 +399,29 @@ def _carregar_backup_travas_mon():
         return {}
 
 
+FILTROS_DINAMICOS_PATH_MON = BASE_DIR / "filtros_dinamicos.json"
+_FILTROS_DINAMICOS_CACHE_MON = {"mtime": None, "dados": None}
+
+
+def _carregar_filtros_dinamicos_mon():
+    """v11.0: le o mesmo filtros_dinamicos.json editado pelo painel do Telegram."""
+    try:
+        if not FILTROS_DINAMICOS_PATH_MON.exists():
+            return {}
+        mtime = FILTROS_DINAMICOS_PATH_MON.stat().st_mtime
+        if _FILTROS_DINAMICOS_CACHE_MON.get("mtime") == mtime and _FILTROS_DINAMICOS_CACHE_MON.get("dados") is not None:
+            return _FILTROS_DINAMICOS_CACHE_MON["dados"]
+        bruto = json.loads(FILTROS_DINAMICOS_PATH_MON.read_text(encoding="utf-8-sig") or "{}")
+        if not isinstance(bruto, dict):
+            bruto = {}
+        _FILTROS_DINAMICOS_CACHE_MON["mtime"] = mtime
+        _FILTROS_DINAMICOS_CACHE_MON["dados"] = bruto
+        return bruto
+    except Exception as e:
+        log.warning("Falha ao ler filtros_dinamicos.json monitor %s: %s", FILTROS_DINAMICOS_PATH_MON, e)
+        return {}
+
+
 def _limpar_sufixo_regra_trava_mon(termo):
     t = str(termo or "").strip()
     t = re.sub(r"\s*\(\s*s[oó]\s*bug\s*\)\s*$", "", t, flags=re.IGNORECASE)
@@ -407,55 +433,73 @@ def _listas_travas_unificadas_mon():
     total, ate, acima, so_bug = [], [], [], []
     vistos = set()
     dados = _carregar_backup_travas_mon()
+    dados_din = _carregar_filtros_dinamicos_mon()
 
     def _norm(t):
-        return _normalizar_para_termos(_limpar_sufixo_regra_trava_mon(t))
+        return _norm_so_bug_mon(_limpar_sufixo_regra_trava_mon(t))
+
+    liberados = set()
+    for fonte in (dados_din, dados):
+        if isinstance(fonte, dict):
+            for t in fonte.get("liberados_override") or []:
+                nt = _norm(t)
+                if nt:
+                    liberados.add(nt)
+
+    def _liberado(t):
+        nt = _norm(t)
+        return bool(nt) and nt in liberados
 
     def _add_total(t):
         t = _norm(t)
-        if t and ("total", t) not in vistos:
+        if t and ("total", t) not in vistos and t not in liberados:
             vistos.add(("total", t))
             total.append(t)
 
     def _add_limite(lista, termo, tag):
         tn = termo
         key = (tag, tn) if tn else None
-        if not tn or key in vistos:
+        if not tn or key in vistos or _liberado(tn):
             return
         vistos.add(key)
         lista.append(termo)
 
     def _add_bug(t):
         t = _norm(t)
-        if t and ("bug", t) not in vistos:
+        if t and ("bug", t) not in vistos and t not in liberados:
             vistos.add(("bug", t))
             so_bug.append(t)
 
-    # 1) backup
-    if isinstance(dados, dict):
-        for t in dados.get("bloqueados_total") or []:
+    def _consumir_fonte(origem_dados):
+        if not isinstance(origem_dados, dict):
+            return
+        for t in origem_dados.get("bloqueados_total") or []:
             _add_total(t if isinstance(t, str) else (t.get("termo") if isinstance(t, dict) else ""))
         for chave, destino in (("bloqueados_ate", ate), ("bloqueados_acima", acima)):
-            for entrada in dados.get(chave) or []:
+            for entrada in origem_dados.get(chave) or []:
                 if isinstance(entrada, dict):
                     _add_limite(destino, entrada.get("termo") or "", chave)
                 else:
                     _add_limite(destino, entrada, chave)
-        for t in dados.get("travas_so_bug") or []:
+        for t in origem_dados.get("travas_so_bug") or []:
             if isinstance(t, dict):
                 _add_bug(t.get("termo") or "")
             else:
                 _add_bug(t)
 
-    # 2) travas padrao sistema
+    # 1) mesmo arquivo do painel do Telegram + backup do repositorio
+    _consumir_fonte(dados_din)
+    _consumir_fonte(dados)
+
+    # 2) travas padrao sistema (nunca recria termo que o usuario liberou)
     for padrao in TRAVAS_SISTEMA_PADRAO:
         termo = padrao.get("termo")
+        if _liberado(termo):
+            continue
         if padrao.get("modo") == "ate":
             _add_limite(ate, termo, "ate")
         else:
             _add_bug(termo)
-
-    # 3) travas padrao sistema monitor.py ja em TRAVAS_SISTEMA_PADRAO acima; backup pode ter extras
 
     return {"total": total, "ate": ate, "acima": acima, "so_bug": so_bug}
 
@@ -913,6 +957,17 @@ def _checar_repetido_hoje_mon(chaves, preco_val, chat_id=""):
         and preco_antigo_limpo is not None and preco_antigo_limpo > 0
         and preco_val_limpo <= preco_antigo_limpo * 0.95
     )
+    # v11.0: nunca repetir a mesma oferta dentro de 60 segundos (mesmo minuto)
+    agora_ts = time.time()
+    for chave_ant in chaves_antigas:
+        reg_ant = itens_hoje.get(chave_ant) or {}
+        try:
+            ts_ant = float(reg_ant.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts_ant = 0.0
+        if ts_ant > 0 and (agora_ts - ts_ant) <= 60.0:
+            pode_reenviar = False
+            break
     if not pode_reenviar:
         return True, dados_hoje, itens_hoje, []
     msgs_antigas = []
@@ -947,6 +1002,11 @@ def _filtro_rapido_item_mon(item, chat_id=""):
     if bloq:
         return True, f"trava:{motivo}"
     link = str(item.get("permalink") or item.get("link") or "").strip()
+    if _item_eh_telegram_mon(item):
+        ok_ram, _ = _consultar_cola_segura_ram_mon(titulo, preco)
+        if not ok_ram:
+            return True, "repetido_hoje"
+        return False, ""
     chaves = _chaves_envio_monitor(titulo, link)
     bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves, preco, chat_id)
     if bloq_hoje:
@@ -1474,9 +1534,10 @@ def registrar_alertado(item, alertados):
     alertados.update(assinaturas_item(item))
 
 
-def enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+def enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados, origem="", canal=""):
     mid = enviar_oferta_blindada(
-        token, chat_id, mensagem, imagem, item=item, alertados=alertados
+        token, chat_id, mensagem, imagem, item=item, alertados=alertados,
+        origem=origem, canal=canal,
     )
     return bool(mid)
 
@@ -1988,6 +2049,150 @@ def link_valido(link):
     if host.endswith("t.me") or "telegram" in host or "telesco.pe" in host:
         return None
     return link
+
+
+def _link_telegram_copia_e_cola_mon(url):
+    u = html.unescape(str(url or "")).strip().strip("<>\"'")
+    u = u.rstrip(".,;)]}")
+    if not u.lower().startswith(("http://", "https://")):
+        return ""
+    host = (urlparse(u).netloc or "").lower().split("@")[-1].split(":")[0]
+    if not host:
+        return ""
+    if host == "t.me" or host.endswith(".t.me") or host.endswith(".telegram.me") or "telegram" in host or "telesco.pe" in host:
+        return ""
+    if "shopeemobile" in host or "trackingsdk" in host:
+        return ""
+    return u
+
+
+def _item_eh_telegram_mon(item=None, origem="", canal=""):
+    o = str(origem or "").strip().lower()
+    if o.startswith("telegram") or "telegram @" in o or "telegram web" in o:
+        return True
+    c = str(canal or "").strip().lower()
+    if c.startswith("@") and "telegram" in o:
+        return True
+    if isinstance(item, dict):
+        item_id = str(item.get("id") or "").strip().lower()
+        if item_id.startswith("telegram:"):
+            return True
+        for chave in ("origem", "store", "canal", "channel", "fonte"):
+            v = str(item.get(chave) or "").strip().lower()
+            if "telegram" in v:
+                return True
+    return False
+
+
+def _titulo_normalizado_cola_segura_mon(titulo):
+    return re.sub(r"[^a-z0-9]+", " ", normalizar(str(titulo or ""))).strip()[:160]
+
+
+def _consultar_cola_segura_ram_mon(titulo, preco):
+    chave = _titulo_normalizado_cola_segura_mon(titulo)
+    if not chave:
+        return True, None
+    try:
+        p_atual = float(preco) if preco is not None else 0.0
+    except (TypeError, ValueError):
+        p_atual = 0.0
+    with LOCK_ENVIO_GLOBAL:
+        reg = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(reg, dict):
+            return True, None
+        try:
+            p_ant = float(reg.get("preco") or 0.0)
+        except (TypeError, ValueError):
+            p_ant = 0.0
+        queda = (
+            p_atual > 0
+            and p_ant > 0
+            and p_atual <= p_ant * (1.0 - QUEDA_MINIMA_PRODUTO / 100.0) + 1e-9
+        )
+        if not queda:
+            return False, dict(reg)
+        return True, dict(reg)
+
+
+def _reservar_cola_segura_ram_mon(titulo, preco):
+    chave = _titulo_normalizado_cola_segura_mon(titulo)
+    if not chave:
+        return True, None
+    try:
+        p_atual = float(preco) if preco is not None else 0.0
+    except (TypeError, ValueError):
+        p_atual = 0.0
+    with LOCK_ENVIO_GLOBAL:
+        reg = _COLA_SEGURA_RAM.get(chave)
+        if isinstance(reg, dict):
+            try:
+                p_ant = float(reg.get("preco") or 0.0)
+            except (TypeError, ValueError):
+                p_ant = 0.0
+            queda = (
+                p_atual > 0
+                and p_ant > 0
+                and p_atual <= p_ant * (1.0 - QUEDA_MINIMA_PRODUTO / 100.0) + 1e-9
+            )
+            if not queda:
+                return False, None
+        reserva = {
+            "chave": chave,
+            "preco": p_atual,
+            "ts": time.time(),
+            "anterior": dict(reg) if isinstance(reg, dict) else None,
+        }
+        _COLA_SEGURA_RAM[chave] = {
+            "preco": p_atual,
+            "ts": reserva["ts"],
+            "status": "em_envio",
+        }
+    return True, reserva
+
+
+def _confirmar_cola_segura_ram_mon(reserva, message_id=None):
+    if not isinstance(reserva, dict):
+        return
+    chave = str(reserva.get("chave") or "")
+    if not chave:
+        return
+    with LOCK_ENVIO_GLOBAL:
+        atual = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+            return
+        try:
+            if abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) > 0.001:
+                return
+        except (TypeError, ValueError):
+            return
+        _COLA_SEGURA_RAM[chave] = {
+            "preco": float(reserva.get("preco") or 0.0),
+            "ts": time.time(),
+            "message_id": int(message_id) if message_id else None,
+            "status": "enviado",
+        }
+
+
+def _cancelar_cola_segura_ram_mon(reserva):
+    if not isinstance(reserva, dict):
+        return
+    chave = str(reserva.get("chave") or "")
+    if not chave:
+        return
+    with LOCK_ENVIO_GLOBAL:
+        atual = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+            return
+        try:
+            if abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) > 0.001:
+                return
+        except (TypeError, ValueError):
+            return
+        anterior = reserva.get("anterior")
+        if isinstance(anterior, dict):
+            _COLA_SEGURA_RAM[chave] = anterior
+        else:
+            _COLA_SEGURA_RAM.pop(chave, None)
 
 
 def sanitizar_titulo(texto):
@@ -2634,15 +2839,18 @@ def avaliar_mensagem_telegram(mensagem):
             return None
 
         loja_resumo = _extrair_loja_de_texto(texto)
-        # Limpar link (remover params de afiliado)
-        link_limpo = _limpar_params_magalu(link)
+        # Limpar link (remover params de afiliado) - Telegram copia e cola preserva link original
         canal = mensagem.get("channel", "desconhecido")
+        origem_tg = f"Telegram @{canal}"
+        link_limpo = link if _item_eh_telegram_mon({"id": mensagem.get("id"), "origem": origem_tg}) else _limpar_params_magalu(link)
 
         # Montar item sem aplicar aceitar_oferta (nao ha preco para verificar)
         item = {
             "id": mensagem["id"],
             "title": f"Cupons da Hora - {loja_resumo}",
             "store": f"Telegram @{mensagem['channel']}",
+            "origem": origem_tg,
+            "canal": f"@{canal}",
             "price": None,
             "original_price": None,
             "coupon": codigos,
@@ -2692,6 +2900,8 @@ def avaliar_mensagem_telegram(mensagem):
         "id": mensagem["id"],
         "title": nome,
         "store": loja,
+        "origem": f"Telegram @{mensagem.get('channel', 'desconhecido')}",
+        "canal": f"@{mensagem.get('channel', 'desconhecido')}",
         "price": preco,
         "original_price": original,
         "coupon": extrair_cupom_telegram(texto),
@@ -4042,7 +4252,10 @@ def montar_mensagem(item, categoria=None, desconto=None):
         codigos = cupom if isinstance(cupom, list) else []
         loja_resumo = titulo.replace("Cupons da Hora - ", "").replace("Cupons da Hora", "").strip()
         link_original = str(item.get("permalink") or "").strip()
-        link_final = _limpar_params_magalu(link_original) if link_original else ""
+        if _item_eh_telegram_mon(item):
+            link_final = _link_telegram_copia_e_cola_mon(link_original) if link_original else ""
+        else:
+            link_final = _limpar_params_magalu(link_original) if link_original else ""
         canal = item.get("channel", "desconhecido") or "desconhecido"
 
         if not codigos:
@@ -4074,7 +4287,10 @@ def montar_mensagem(item, categoria=None, desconto=None):
         preco_texto = formatar_moeda(preco)
 
     link_original = str(item.get("permalink") or "").strip()
-    link_final = resolver_link_item(item) if link_original else ""
+    if _item_eh_telegram_mon(item):
+        link_final = _link_telegram_copia_e_cola_mon(link_original) if link_original else ""
+    else:
+        link_final = resolver_link_item(item) if link_original else ""
     if not link_final or "promobit.com.br" in link_final.lower():
         print(
             f"[INFO] Descartado sem link direto da loja: {item.get('title')}",
@@ -4242,8 +4458,8 @@ def _nome_eh_destino_bot_mon(*valores):
     return False
 
 
-def enviar_telegram(token, chat_id, texto, imagem=None):
-    return bool(enviar_oferta_blindada(token, chat_id, texto, imagem))
+def enviar_telegram(token, chat_id, texto, imagem=None, origem="", canal=""):
+    return bool(enviar_oferta_blindada(token, chat_id, texto, imagem, origem=origem, canal=canal))
 
 
 def enviar_oferta_blindada(
@@ -4255,8 +4471,11 @@ def enviar_oferta_blindada(
     alertados=None,
     origem="",
     permitir_texto=False,
+    canal="",
 ):
     """v9.4: PORTao OBRIGATORIO DE ENVIO de toda promocao no monitor.py."""
+    eh_telegram = _item_eh_telegram_mon(item, origem, canal)
+    eh_teste_manual = str(origem or "").strip().lower() == "teste-manual"
     # --- FASE 1: filtros rapidos em 0ms (SEM lock e SEM HTTP) ---
     texto_norm = normalizar(limpar_html(texto))
     if "(canal: @promos)" in texto_norm or "backup_filtros_dinamicos" in texto_norm:
@@ -4304,7 +4523,7 @@ def enviar_oferta_blindada(
         _link_ml_curto = _host_lb.endswith("meli.la") or "/sec/" in _path_lb
     except Exception:
         _link_ml_curto = False
-    if preco_val is None or _link_ml_curto:
+    if (preco_val is None or _link_ml_curto) and not eh_telegram:
         _enr = _enriquecer_oferta_mon(link_bruto)
         if isinstance(_enr, dict) and _enr.get("preco") is not None:
             try:
@@ -4326,26 +4545,44 @@ def enviar_oferta_blindada(
         )
         return 0
     chaves_mon = _chaves_envio_monitor(titulo_val, link_bruto)
-    bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
-    if bloq_hoje:
-        print(
-            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
-            file=sys.stderr,
-        )
-        return 0
+    if eh_telegram:
+        _ok_ram_tg, _ = _consultar_cola_segura_ram_mon(titulo_val, preco_val)
+        if not _ok_ram_tg:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
+    else:
+        bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
+        if bloq_hoje:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
 
     # --- FASE 2: link, titulo e imagem (HTTP fora do lock) ---
-    link_direto = resolver_url_loja(link_bruto, timeout=5.0)
-    if not link_direto:
-        direto_simples = url_loja_direta(limpar_url(link_bruto))
-        if direto_simples:
-            link_direto = _limpar_params_rastreio(direto_simples)
-    if not link_direto or not eh_link_loja(link_direto):
-        link_direto = link_bruto
-    if link_direto != link_bruto:
-        escapado = escapar_html(link_direto)
-        texto = str(texto).replace(links[0], escapado)
-        texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
+    if eh_telegram:
+        link_direto = _link_telegram_copia_e_cola_mon(link_bruto)
+        if not link_direto:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: link_nao_direto",
+                file=sys.stderr,
+            )
+            return 0
+    else:
+        link_direto = resolver_url_loja(link_bruto, timeout=5.0)
+        if not link_direto:
+            direto_simples = url_loja_direta(limpar_url(link_bruto))
+            if direto_simples:
+                link_direto = _limpar_params_rastreio(direto_simples)
+        if not link_direto or not eh_link_loja(link_direto):
+            link_direto = link_bruto
+        if link_direto != link_bruto:
+            escapado = escapar_html(link_direto)
+            texto = str(texto).replace(links[0], escapado)
+            texto = str(texto).replace(escapar_html(html.unescape(links[0])), escapado)
 
     try:
         titulo_val = reagrupar_palavras_picotadas(titulo_val, link_direto or link_bruto)
@@ -4356,7 +4593,7 @@ def enviar_oferta_blindada(
     if preco_val is None:
         valores_preco = precos_texto(texto_puro)
         preco_val = min(valores_preco) if valores_preco else None
-    if preco_val is None:
+    if preco_val is None and not eh_telegram:
         _enr2 = _enriquecer_oferta_mon(link_direto or link_bruto)
         if isinstance(_enr2, dict) and _enr2.get("preco") is not None:
             try:
@@ -4378,18 +4615,28 @@ def enviar_oferta_blindada(
         )
         return 0
     chaves_mon = _chaves_envio_monitor(titulo_val, link_direto)
-    bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
-    if bloq_hoje:
-        print(
-            f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
-            file=sys.stderr,
-        )
-        return 0
+    if eh_telegram:
+        _ok_ram_tg2, _ = _consultar_cola_segura_ram_mon(titulo_val, preco_val)
+        if not _ok_ram_tg2:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
+    else:
+        bloq_hoje, _, _, _ = _checar_repetido_hoje_mon(chaves_mon, preco_val, chat_id)
+        if bloq_hoje:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Título={titulo_val[:40]}... | Status=BARRADO: repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
 
-    bloqueado_link, motivo_link = _link_quebrado_monitor(link_direto)
-    if bloqueado_link:
-        print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
-        return 0
+    if not eh_telegram:
+        bloqueado_link, motivo_link = _link_quebrado_monitor(link_direto)
+        if bloqueado_link:
+            print(f"[BLOQUEADO] monitor.py: link quebrado ({motivo_link}): {link_direto}", file=sys.stderr)
+            return 0
 
     # Cabecalho destacado para bug real >= 75% OFF
     if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
@@ -4404,7 +4651,7 @@ def enviar_oferta_blindada(
                 file=sys.stderr,
             )
 
-    if not imagem:
+    if not imagem and not eh_telegram:
         imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=3.5)
     if not imagem:
         print(
@@ -4413,8 +4660,23 @@ def enviar_oferta_blindada(
         )
         return 0
 
-    # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
-    with _ENVIO_LOCK:
+    # --- FASE 3: reserva atomica (RAM/LOCK_ENVIO_GLOBAL no modo Telegram) ---
+    reserva_cola_ram = None
+    dados_hoje = None
+    itens_hoje = {}
+    chaves_tocadas = []
+    snapshot_hoje = {}
+    msg_antigas_mon = []
+    if eh_telegram:
+        _ok_res_ram, reserva_cola_ram = _reservar_cola_segura_ram_mon(titulo_val, preco_val)
+        if not _ok_res_ram:
+            print(
+                f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: bloqueado_repetido_hoje",
+                file=sys.stderr,
+            )
+            return 0
+    else:
+      with _ENVIO_LOCK:
         dados_hoje = _carregar_enviados_hoje_mon()
         itens_hoje = dados_hoje.get("itens") or {}
         chaves_antigas_mon = [c for c in chaves_mon if c in itens_hoje]
@@ -4437,6 +4699,16 @@ def enviar_oferta_blindada(
                 and preco_antigo_limpo is not None and preco_antigo_limpo > 0
                 and preco_val_limpo <= preco_antigo_limpo * 0.95
             )
+            agora_ts = time.time()
+            for chave_ant in chaves_antigas_mon:
+                reg_ant = itens_hoje.get(chave_ant) or {}
+                try:
+                    ts_ant = float(reg_ant.get("ts") or 0)
+                except (TypeError, ValueError):
+                    ts_ant = 0.0
+                if ts_ant > 0 and (agora_ts - ts_ant) <= 60.0:
+                    pode_reenviar = False
+                    break
         if chaves_antigas_mon and not pode_reenviar:
             print(
                 f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: bloqueado_repetido_hoje",
@@ -4455,7 +4727,7 @@ def enviar_oferta_blindada(
             list(chaves_mon) + [k for k, v in itens_hoje.items() if v in [itens_hoje.get(c) for c in chaves_antigas_mon]]
         ))
         snapshot_hoje = {k: (json.loads(json.dumps(itens_hoje[k])) if k in itens_hoje else None) for k in chaves_tocadas}
-        registro_reserva = {"chat_id": str(chat_id), "preco": preco_val, "message_id": 0}
+        registro_reserva = {"chat_id": str(chat_id), "preco": preco_val, "message_id": 0, "ts": time.time()}
         for chave_res in chaves_tocadas:
             itens_hoje[chave_res] = dict(registro_reserva)
         dados_hoje["itens"] = itens_hoje
@@ -4468,6 +4740,8 @@ def enviar_oferta_blindada(
             categoria=""
         )
         if _bloq_def:
+            if eh_telegram:
+                _cancelar_cola_segura_ram_mon(reserva_cola_ram)
             print(
                 f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: defesa_trava:{_motivo_def or 'bloqueado'}",
                 file=sys.stderr,
@@ -4482,14 +4756,17 @@ def enviar_oferta_blindada(
     snapshot = None
     if alertados is not None and item is not None:
         if ja_alertado(item, alertados):
-            with _ENVIO_LOCK:
-                for chave_res in chaves_tocadas:
-                    if snapshot_hoje.get(chave_res) is None:
-                        itens_hoje.pop(chave_res, None)
-                    else:
-                        itens_hoje[chave_res] = snapshot_hoje[chave_res]
-                dados_hoje["itens"] = itens_hoje
-                _salvar_enviados_hoje_mon(dados_hoje)
+            if eh_telegram:
+                _cancelar_cola_segura_ram_mon(reserva_cola_ram)
+            else:
+                with _ENVIO_LOCK:
+                    for chave_res in chaves_tocadas:
+                        if snapshot_hoje.get(chave_res) is None:
+                            itens_hoje.pop(chave_res, None)
+                        else:
+                            itens_hoje[chave_res] = snapshot_hoje[chave_res]
+                    dados_hoje["itens"] = itens_hoje
+                    _salvar_enviados_hoje_mon(dados_hoje)
             return 0
         snapshot = set(alertados)
         registrar_alertado(item, alertados)
@@ -4502,21 +4779,27 @@ def enviar_oferta_blindada(
         _aplicar_rate_limit_envio_mon()
         mid = _enviar_telegram_impl(token, chat_id, texto, imagem, permitir_texto=permitir_texto)
 
-    with _ENVIO_LOCK:
+    if eh_telegram:
         if mid:
-            registro_final = {"chat_id": str(chat_id), "preco": preco_val, "message_id": int(mid)}
-            for chave_res in chaves_tocadas:
-                itens_hoje[chave_res] = dict(registro_final)
-            dados_hoje["itens"] = itens_hoje
-            _salvar_enviados_hoje_mon(dados_hoje)
+            _confirmar_cola_segura_ram_mon(reserva_cola_ram, mid)
         else:
-            for chave_res in chaves_tocadas:
-                if snapshot_hoje.get(chave_res) is None:
-                    itens_hoje.pop(chave_res, None)
-                else:
-                    itens_hoje[chave_res] = snapshot_hoje[chave_res]
-            dados_hoje["itens"] = itens_hoje
-            _salvar_enviados_hoje_mon(dados_hoje)
+            _cancelar_cola_segura_ram_mon(reserva_cola_ram)
+    else:
+        with _ENVIO_LOCK:
+            if mid:
+                registro_final = {"chat_id": str(chat_id), "preco": preco_val, "message_id": int(mid), "ts": time.time()}
+                for chave_res in chaves_tocadas:
+                    itens_hoje[chave_res] = dict(registro_final)
+                dados_hoje["itens"] = itens_hoje
+                _salvar_enviados_hoje_mon(dados_hoje)
+            else:
+                for chave_res in chaves_tocadas:
+                    if snapshot_hoje.get(chave_res) is None:
+                        itens_hoje.pop(chave_res, None)
+                    else:
+                        itens_hoje[chave_res] = snapshot_hoje[chave_res]
+                dados_hoje["itens"] = itens_hoje
+                _salvar_enviados_hoje_mon(dados_hoje)
 
     if not mid and snapshot is not None:
         alertados.clear()
@@ -4781,15 +5064,25 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
             )
             continue
 
-        imagem = resolver_imagem(item)
+        imagem = normalizar_imagem(item.get("image"))
+        if imagem:
+            imagem = corrigir_imagem_promobit(imagem) or imagem
         if not imagem:
-            print(f"[DESCARTADO] Sem foto valida (Lei Petrea 4): {item.get('title')}", file=sys.stderr)
+            canal_item = str(item.get("canal") or item.get("channel") or "desconhecido")
+            print(
+                f"[FLUXO] Canal={canal_item} | Titulo={str(item.get('title') or '')[:40]}... | Status=BARRADO: sem_foto_valida",
+                file=sys.stderr,
+            )
             continue
 
         mensagem = montar_mensagem_generica(item, desconto, "Canal do Telegram")
         if not mensagem:
             continue
-        if not enviar_oferta_alertada(token, chat_id, item, mensagem, imagem, alertados):
+        if not enviar_oferta_alertada(
+            token, chat_id, item, mensagem, imagem, alertados,
+            origem=str(item.get("origem") or "Telegram"),
+            canal=str(item.get("canal") or ""),
+        ):
             continue
 
         total_alertas += 1
@@ -5923,6 +6216,24 @@ def validar_travas_e_bloqueios(
         _clim_cat = _eh_climatizador_mon(texto_full)
         if _clim_cat in ("climatizador", "ar_condicionado") and p > 650.0 + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
+
+    # v11.0: override explicito do usuario no painel (trava apagada nunca recriada)
+    try:
+        _overrides_mon = []
+        for _fonte_ov in (_carregar_filtros_dinamicos_mon(), _carregar_backup_travas_mon()):
+            if isinstance(_fonte_ov, dict):
+                _overrides_mon.extend(_fonte_ov.get("liberados_override") or [])
+        if _overrides_mon:
+            for _t_ov in _overrides_mon:
+                _partes_ov = [p.strip() for p in str(_t_ov or "").split("/") if p.strip()]
+                if not _partes_ov:
+                    continue
+                for _parte_ov in _partes_ov:
+                    _tn_ov = _norm_so_bug_mon(_limpar_sufixo_regra_trava_mon(_parte_ov))
+                    if _tn_ov and len(_tn_ov) >= 4 and _tn_ov in _norm_so_bug_mon(texto_full):
+                        return False, None
+    except Exception:
+        pass
 
     # v10.7: 2 gatilhos independentes para itens SO_BUG
     ok60 = p is not None and p > 0 and (

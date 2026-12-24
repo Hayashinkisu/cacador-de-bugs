@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.9"
+BOT_VERSION = "v11.1"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,6 +61,7 @@ PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
 HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
 _ENVIADOS_HOJE = {}
+_COLA_SEGURA_RAM = {}
 LOCK_ENVIO_GLOBAL = threading.RLock()
 _ENVIADOS_HOJE_FILE_LOCK = threading.Lock()
 _ULTIMO_ENVIO_TG_TS = [0.0]
@@ -1912,6 +1913,14 @@ def validar_travas_e_bloqueios(
     if _contem_termo(texto_limpo, aliases_roupa_infantil):
         return True, "BLOQUEIO_TOTAL:Roupa Infantil"
 
+    # Override explicito do usuario no painel (nao fura anti-loop/tetos/bloqueios fixos;
+    # v11.0: aplicado antes das travas SO_BUG para trava apagada nunca ser recriada)
+    try:
+        if _filtro_em_override(texto):
+            return False, None
+    except Exception:
+        pass
+
     # 3) MODO SO_BUG: 2 gatilhos independentes (desconto >=75% OU bug de cadastro)
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
     _g2_kwargs = {"origem": origem, "canal": canal, "texto_completo": texto_full}
@@ -1959,13 +1968,6 @@ def validar_travas_e_bloqueios(
         return True, f"so_bug_sem_bug_{_cat_sb}"
     # Produtos normais sem bug60: continuam para verificacoes abaixo
     # (já passaram dos tetos universais: teto_geral_2000, TV, perfume, A/C)
-
-    # Override explicito do usuario no painel (nao fura anti-loop/tetos/bug)
-    try:
-        if _filtro_em_override(texto):
-            return False, None
-    except Exception:
-        pass
 
     try:
         unificado = _listas_travas_unificadas()
@@ -3350,6 +3352,11 @@ def _override_em_texto(texto, overrides):
         return False
     for termo in overrides or []:
         if _contem_termo(texto, [termo]):
+            return True
+        # v11.0: grupo removido no painel (ex: "Garrafa / Copo / Coqueteleira")
+        # libera qualquer termo individual do grupo
+        partes = [p.strip() for p in str(termo or "").split("/") if p.strip()]
+        if len(partes) > 1 and _contem_termo(texto, partes):
             return True
         tn = _normalizar_para_termos(termo)
         if tn in ("parfum", "perfume", "perfumes", "parfuns") and _titulo_eh_perfume(texto):
@@ -6889,6 +6896,17 @@ def _enviados_hoje_consultar(chaves, preco_num):
             and preco_anterior > 0
             and preco_atual <= preco_anterior * 0.95
         )
+        # v11.0: nunca repetir a mesma oferta dentro de 60 segundos (mesmo minuto)
+        agora_ts = time.time()
+        enviado_ha_pouco = False
+        for _, info in encontrados:
+            try:
+                ts_info = float(info.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts_info = 0.0
+            if ts_info > 0 and (agora_ts - ts_info) <= 60.0:
+                enviado_ha_pouco = True
+                break
         chaves_antigas = [k for k, _ in encontrados]
         if not queda_real:
             bloqueio_log = (chaves[0] if chaves else "?", preco_anterior, preco_atual)
@@ -6933,12 +6951,20 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
             if str(k) in busca or aliases_info.intersection(busca):
                 encontrados.append(info)
         if encontrados:
+            agora_ts = time.time()
+            ha_pouco = False
             precos = []
             for info in encontrados:
                 try:
                     precos.append(float(info.get("preco")))
                 except (TypeError, ValueError):
                     continue
+                try:
+                    ts_info = float(info.get("ts") or 0)
+                except (TypeError, ValueError):
+                    ts_info = 0.0
+                if ts_info > 0 and (agora_ts - ts_info) <= 60.0:
+                    ha_pouco = True
             preco_anterior = min(precos) if precos else 0.0
             queda_real = (
                 preco_ref > 0
@@ -6947,8 +6973,8 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
             )
             if not queda_real:
                 log.info(
-                    "TRAVA DEDUP HOJE: reserva recusada %s (anterior R$ %.2f, atual R$ %.2f)",
-                    principal, preco_anterior, preco_ref,
+                    "TRAVA DEDUP HOJE: reserva recusada %s (anterior R$ %.2f, atual R$ %.2f, mesmo_minuto=%s)",
+                    principal, preco_anterior, preco_ref, ha_pouco,
                 )
                 return False, None
         anterior = _ENVIADOS_HOJE.get(principal)
@@ -6990,6 +7016,121 @@ def _enviados_hoje_cancelar(reserva):
         alterou = True
     if alterou:
         _salvar_enviados_hoje_snapshot()
+
+
+def _titulo_normalizado_cola_segura(titulo):
+    try:
+        t = _normalizar_para_termos_so_bug(titulo)
+    except Exception:
+        t = re.sub(r"[^a-z0-9]+", " ", str(titulo or "").lower()).strip()
+    return str(t or "")[:160]
+
+
+def _consultar_cola_segura_ram(titulo, preco):
+    chave = _titulo_normalizado_cola_segura(titulo)
+    if not chave:
+        return True, None
+    try:
+        p_atual = float(preco) if preco is not None else 0.0
+    except (TypeError, ValueError):
+        p_atual = 0.0
+    with LOCK_ENVIO_GLOBAL:
+        reg = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(reg, dict):
+            return True, None
+        try:
+            p_ant = float(reg.get("preco") or 0.0)
+        except (TypeError, ValueError):
+            p_ant = 0.0
+        queda = (
+            p_atual > 0
+            and p_ant > 0
+            and p_atual <= p_ant * (1.0 - QUEDA_MINIMA_PRODUTO / 100.0) + 1e-9
+        )
+        if not queda:
+            return False, dict(reg)
+        return True, dict(reg)
+
+
+def _reservar_cola_segura_ram(titulo, preco):
+    chave = _titulo_normalizado_cola_segura(titulo)
+    if not chave:
+        return True, None
+    try:
+        p_atual = float(preco) if preco is not None else 0.0
+    except (TypeError, ValueError):
+        p_atual = 0.0
+    with LOCK_ENVIO_GLOBAL:
+        reg = _COLA_SEGURA_RAM.get(chave)
+        if isinstance(reg, dict):
+            try:
+                p_ant = float(reg.get("preco") or 0.0)
+            except (TypeError, ValueError):
+                p_ant = 0.0
+            queda = (
+                p_atual > 0
+                and p_ant > 0
+                and p_atual <= p_ant * (1.0 - QUEDA_MINIMA_PRODUTO / 100.0) + 1e-9
+            )
+            if not queda:
+                return False, None
+        reserva = {
+            "chave": chave,
+            "preco": p_atual,
+            "ts": time.time(),
+            "anterior": dict(reg) if isinstance(reg, dict) else None,
+        }
+        _COLA_SEGURA_RAM[chave] = {
+            "preco": p_atual,
+            "ts": reserva["ts"],
+            "status": "em_envio",
+        }
+    return True, reserva
+
+
+def _confirmar_cola_segura_ram(reserva, message_id=None):
+    if not isinstance(reserva, dict):
+        return
+    chave = str(reserva.get("chave") or "")
+    if not chave:
+        return
+    with LOCK_ENVIO_GLOBAL:
+        atual = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+            return
+        try:
+            if abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) > 0.001:
+                return
+        except (TypeError, ValueError):
+            return
+        _COLA_SEGURA_RAM[chave] = {
+            "preco": float(reserva.get("preco") or 0.0),
+            "ts": time.time(),
+            "message_id": int(message_id) if message_id else None,
+            "status": "enviado",
+        }
+
+
+def _cancelar_cola_segura_ram(reserva):
+    if not isinstance(reserva, dict):
+        return
+    chave = str(reserva.get("chave") or "")
+    if not chave:
+        return
+    with LOCK_ENVIO_GLOBAL:
+        atual = _COLA_SEGURA_RAM.get(chave)
+        if not isinstance(atual, dict) or atual.get("status") != "em_envio":
+            return
+        try:
+            if abs(float(atual.get("ts") or 0) - float(reserva.get("ts") or 0)) > 0.001:
+                return
+        except (TypeError, ValueError):
+            return
+        anterior = reserva.get("anterior")
+        if isinstance(anterior, dict):
+            _COLA_SEGURA_RAM[chave] = anterior
+        else:
+            _COLA_SEGURA_RAM.pop(chave, None)
 
 
 def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_chaves=None):
@@ -7256,9 +7397,11 @@ def enviar_oferta_blindada(
     except (TypeError, ValueError):
         preco_num = None
     link_eff = str(link or "").strip() or extrair_primeiro_link(conteudo_msg)
+    eh_telegram = _eh_origem_telegram_app(origem, canal)
 
     # Enriquecimento curto (3.0-3.5s, Semaphore(4)): sem preco ou link meli.la / /sec/
-    if not eh_teste_manual:
+    # Telegram (copia e cola seguro): NUNCA desencurtar/reescrever link antes do envio.
+    if not eh_teste_manual and not eh_telegram:
         _precisa_enriquecer = (preco_num is None or not (preco_num > 0))
         if not _precisa_enriquecer and link_eff:
             try:
@@ -7340,7 +7483,9 @@ def enviar_oferta_blindada(
             if _chaves_early:
                 _permitido_early, _, _ = _enviados_hoje_consultar(_chaves_early, preco_num)
                 if not _permitido_early:
-                    return _fluxo_barrar("repetido_hoje_rapido")
+                    return _fluxo_barrar(
+                        "dedup_persistente_hoje" if eh_telegram else "repetido_hoje_rapido"
+                    )
 
     # v8.9: trava global de link - somente URL direta de produto em loja oficial
     titulo_antes_link = titulo_eff
@@ -7354,18 +7499,27 @@ def enviar_oferta_blindada(
         if not _host_url(link_eff):
             _registrar_link_bloqueado(origem, link_eff, "sem_link_produto")
             return _fluxo_barrar("link_sem_host")
-        link_direto = _limpar_link_para_envio(link_eff, origem=origem)
-        if not link_direto or not (_eh_link_produto_direto(link_direto) or _eh_link_ml_curto_seguro(link_direto)):
-            return _fluxo_barrar("link_nao_direto")
-        if link_direto != link_eff:
-            conteudo_msg = _substituir_link_no_conteudo(conteudo_msg, link_eff, link_direto)
-        link_eff = link_direto
-        if _titulo_link_eh_generico(titulo_eff):
-            titulo_real = _extrair_titulo_real_do_link(link_eff)
-            if titulo_real:
-                if titulo_eff:
-                    conteudo_msg = _substituir_titulo_no_conteudo(conteudo_msg, titulo_eff, titulo_real)
-                titulo_eff = titulo_real
+        if eh_telegram:
+            link_original = _link_telegram_copia_e_cola(link_eff)
+            if not link_original:
+                _registrar_link_bloqueado(origem, link_eff, "link_telegram_bloqueado")
+                return _fluxo_barrar("link_nao_direto")
+            if link_original != link_eff:
+                conteudo_msg = _substituir_link_no_conteudo(conteudo_msg, link_eff, link_original)
+            link_eff = link_original
+        else:
+            link_direto = _limpar_link_para_envio(link_eff, origem=origem)
+            if not link_direto or not (_eh_link_produto_direto(link_direto) or _eh_link_ml_curto_seguro(link_direto)):
+                return _fluxo_barrar("link_nao_direto")
+            if link_direto != link_eff:
+                conteudo_msg = _substituir_link_no_conteudo(conteudo_msg, link_eff, link_direto)
+            link_eff = link_direto
+            if _titulo_link_eh_generico(titulo_eff):
+                titulo_real = _extrair_titulo_real_do_link(link_eff)
+                if titulo_real:
+                    if titulo_eff:
+                        conteudo_msg = _substituir_titulo_no_conteudo(conteudo_msg, titulo_eff, titulo_real)
+                    titulo_eff = titulo_real
 
     # v9.4: PRIORIDADE ABSOLUTA - TRAVA & BLOQUEIOS (funcao unica)
     # Verifica 29 travas + filtros dinamicos antes de enviar qualquer oferta
@@ -7401,7 +7555,7 @@ def enviar_oferta_blindada(
             return _fluxo_barrar(str(_motivo_saida or "filtro_dinamico"))
 
     # TRAVA OBRIGATORIA 3: Validacao online antes de disparar bug ou preco muito baixo
-    if not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
+    if not eh_teste_manual and not eh_telegram and link_eff and _eh_link_produto_direto(link_eff):
         texto_low = normalizar(conteudo_msg)
         eh_bug_ou_baixo = (
             str(tipo or "").lower() == "bug"
@@ -7473,6 +7627,15 @@ def enviar_oferta_blindada(
                 _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
             return _fluxo_barrar("repetido_hoje")
 
+    reserva_cola_ram = None
+    if eh_telegram:
+        _ok_cola_ram, reserva_cola_ram = _reservar_cola_segura_ram(titulo_eff, preco_num)
+        if not _ok_cola_ram:
+            if reserva_persistente_tg:
+                _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+            _enviados_hoje_cancelar(reserva_hoje)
+            return _fluxo_barrar("repetido_hoje")
+
     def _confirmar_dedup_envio(mid):
         if canonical_id:
             _registrar_envio_persistente_tg(
@@ -7483,10 +7646,14 @@ def enviar_oferta_blindada(
             _enviados_hoje_confirmar(
                 chaves_hoje, preco_num, mid, chat_id, remover_chaves=chaves_antigas
             )
+        if eh_telegram:
+            _confirmar_cola_segura_ram(reserva_cola_ram, mid)
 
     def _cancelar_dedup_envio():
         _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
         _enviados_hoje_cancelar(reserva_hoje)
+        if eh_telegram:
+            _cancelar_cola_segura_ram(reserva_cola_ram)
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
     foto_bytes = None
@@ -7500,7 +7667,7 @@ def enviar_oferta_blindada(
         else:
             foto_bytes = _baixar_foto_fresca(foto, referer=link_eff)
 
-    if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
+    if not foto_bytes and not eh_teste_manual and not eh_telegram and link_eff and _eh_link_produto_direto(link_eff):
         _t0_foto = time.monotonic()
         foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=3.5)
         if foto_bytes:
@@ -8001,6 +8168,24 @@ def _extrair_urls_mensagem_telethon(msg, texto=""):
     return urls
 
 
+async def _baixar_foto_nativa_telethon(client, msg):
+    try:
+        if not (getattr(msg, "photo", None) or getattr(msg, "media", None)):
+            return None
+        b = None
+        try:
+            buf = io.BytesIO()
+            await client.download_media(msg, file=buf)
+            b = buf.getvalue()
+        except Exception:
+            b = await client.download_media(msg, file=bytes)
+        if b and len(b) > 1000 and _imagem_bytes_valida(b):
+            return bytes(b)
+    except Exception as e:
+        log.debug("Sem foto no Telegram MTProto: %s", e)
+    return None
+
+
 async def _id_conta_logada(client):
     global _CONTA_LOGADA_ID
     if _CONTA_LOGADA_ID is not None:
@@ -8132,24 +8317,11 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         link_prod = ""
         link_envio = ""
         for cand in candidatos_url:
-            try:
-                limpo = await asyncio.to_thread(_limpar_link_para_envio, cand, origem=origem)
-            except Exception:
-                limpo = ""
-            if limpo and _eh_link_produto_direto(limpo):
+            limpo = _link_telegram_copia_e_cola(cand)
+            if limpo:
                 link_prod = cand
                 link_envio = limpo
                 break
-        if not link_envio and candidatos_url:
-            try:
-                fallback_link = await asyncio.to_thread(
-                    _link_fallback_oferta, candidatos_url[0], {"link": candidatos_url[0]}
-                )
-            except Exception:
-                fallback_link = ""
-            if fallback_link and _eh_link_produto_direto(fallback_link):
-                link_prod = candidatos_url[0]
-                link_envio = fallback_link
         if not link_envio:
             if not candidatos_url:
                 _registrar_link_bloqueado(origem, texto[:180], "sem_link_produto")
@@ -8161,8 +8333,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
 
         if _preco_invalido(preco):
             try:
-                _enr_tg = await asyncio.to_thread(_enriquecer_oferta_curta, texto, link_envio)
-                preco_pagina = _enr_tg.get("preco") if isinstance(_enr_tg, dict) else None
+                preco_pagina = await asyncio.to_thread(_extrair_preco_pagina, link_envio, 3.2)
             except Exception:
                 preco_pagina = None
             if preco_pagina is not None and not _preco_invalido(preco_pagina):
@@ -8211,15 +8382,9 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         foto = foto_bytes
         if foto is None:
             try:
-                if getattr(msg, "photo", None) or getattr(msg, "media", None):
-                    try:
-                        buf = io.BytesIO()
-                        await client.download_media(msg, file=buf)
-                        b = buf.getvalue()
-                    except Exception:
-                        b = await client.download_media(msg, file=bytes)
-                    if b and len(b) > 1000:
-                        foto = b
+                async with _telethon_io_guard(timeout=20) as _ok_foto_tg:
+                    if _ok_foto_tg:
+                        foto = await _baixar_foto_nativa_telethon(client, msg)
             except Exception as e:
                 log.debug("Sem foto no Telegram MTProto: %s", e)
                 foto = None
@@ -8368,13 +8533,21 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 link_cupom = extrair_link_cupom(texto)
                 if link_cupom and _eh_url_telegram(link_cupom):
                     link_cupom = ""
+                foto_msg = None
+                if getattr(msg, "photo", None) or getattr(msg, "media", None):
+                    try:
+                        async with _telethon_io_guard(timeout=20) as _ok_foto_scan:
+                            if _ok_foto_scan:
+                                foto_msg = await _baixar_foto_nativa_telethon(client, msg)
+                    except Exception:
+                        foto_msg = None
                 out.append({
                     "texto": texto,
                     "link": link,
                     "link_msg": link_msg,
                     "link_cupom": link_cupom,
                     "cupom": extrair_cupom(texto),
-                    "foto": None,
+                    "foto": foto_msg,
                     "origem": origem,
                     "canal": canal,
                     "msg_id": getattr(msg, "id", None),
@@ -9952,6 +10125,35 @@ def _registrar_link_bloqueado(origem, link, motivo=""):
         str(link or "sem_link")[:260],
         f" motivo={motivo}" if motivo else "",
     )
+
+
+def _eh_origem_telegram_app(origem="", canal=""):
+    o = str(origem or "").strip().lower()
+    if o.startswith("telegram"):
+        return True
+    c = str(canal or "").strip()
+    if o.startswith("canal:") and ("telegram" in o or c.startswith("@")):
+        return True
+    return False
+
+
+def _link_telegram_copia_e_cola(url):
+    """Modo copia e cola seguro (Telegram): link original intacto; bloqueia so lixo obvio."""
+    try:
+        u = str(url or "").strip().strip("<>\"'")
+        u = u.rstrip(".,;)]}")
+        if not u.lower().startswith(("http://", "https://")):
+            return ""
+        host = _host_url(u)
+        if not host:
+            return ""
+        if host in HOSTS_TELEGRAM_BLOQUEADOS or host.endswith(".t.me") or host.endswith(".telegram.me"):
+            return ""
+        if "shopeemobile" in host or "trackingsdk" in host:
+            return ""
+        return u
+    except Exception:
+        return ""
 
 
 def _limpar_link_para_envio(url, origem=""):
@@ -12458,7 +12660,7 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
             link_bruto_item = item.get("link") or extrair_primeiro_link(texto)
             if link_bruto_item:
                 try:
-                    link_limpo_item = _limpar_link_para_envio(link_bruto_item, origem=item.get("origem") or "Canais Telegram")
+                    link_limpo_item = _link_telegram_copia_e_cola(link_bruto_item)
                     preco_pagina_item = _extrair_preco_pagina(link_limpo_item, timeout=4) if link_limpo_item else None
                     if preco_pagina_item is not None and float(preco_pagina_item) > 0:
                         preco_item_f = float(preco_pagina_item)
@@ -12570,20 +12772,34 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                     desfazer_reserva_produto(assinatura_prod, reserva_prod)
                     bloqueada_historico = True
                     continue
-                if resolvido is nao_resolvido:
-                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
-                link_destino, cupom_pagina = resolvido
-                link_destino = _limpar_link_para_envio(link_destino, origem=origem)
-                if not link_destino or not _eh_link_produto_direto(link_destino):
-                    fallback_link = _link_fallback_oferta(link_prod, item)
-                    if fallback_link:
-                        link_destino = fallback_link
-                        log.info("Varredura: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
-                    else:
-                        log.info("Varredura: oferta sem URL direta de loja (%s): %s", origem, link_prod)
+                eh_item_telegram = (
+                    frente == "Canais Telegram"
+                    or _eh_origem_telegram_app(origem, canal)
+                    or str(item.get("origem") or "").strip().lower().startswith("telegram")
+                )
+                if eh_item_telegram:
+                    link_destino = _link_telegram_copia_e_cola(link_prod)
+                    cupom_pagina = ""
+                    if not link_destino:
+                        log.info("Varredura: oferta Telegram sem link original valido (%s): %s", origem, link_prod)
                         desfazer_reserva_produto(assinatura_prod, reserva_prod)
                         falhou_link = True
                         continue
+                else:
+                    if resolvido is nao_resolvido:
+                        resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
+                    link_destino, cupom_pagina = resolvido
+                    link_destino = _limpar_link_para_envio(link_destino, origem=origem)
+                    if not link_destino or not _eh_link_produto_direto(link_destino):
+                        fallback_link = _link_fallback_oferta(link_prod, item)
+                        if fallback_link:
+                            link_destino = fallback_link
+                            log.info("Varredura: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
+                        else:
+                            log.info("Varredura: oferta sem URL direta de loja (%s): %s", origem, link_prod)
+                            desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                            falhou_link = True
+                            continue
                 cupom = cupom_pagina or item.get("cupom") or ""
                 alerta = formatar_alerta_telegram(
                     texto, link_destino, preco, origem, tipo=tipo,
@@ -13195,8 +13411,8 @@ def extrair_itens_ml_html(html, origem_url=""):
                             break
                     link = str(d.get("permalink") or d.get("url") or d.get("link") or "").strip()
                     ml_id = str(d.get("id") or d.get("item_id") or "").strip()
-                    if not link and ml_id.upper().startswith("MLB"):
-                        link = f"https://produto.mercadolivre.com.br/{ml_id}"
+                    if not link:
+                        continue
                     if not titulo or preco is None or not link:
                         continue
                     if "mercadolivre" not in link and "mercadolibre" not in link and not ml_id.upper().startswith("MLB"):
@@ -13358,9 +13574,10 @@ def processar_e_enviar_ml(itens, limite_envio=None, origem_label="Busca manual /
     for _, _, item, titulo, resultados, original in avaliados:
         try:
             item_id = str(item.get("id") or "")
-            permalink = str(item.get("permalink") or "")
-            if not permalink and item_id:
-                permalink = f"https://produto.mercadolivre.com.br/{item_id}"
+            permalink = str(item.get("permalink") or "").strip()
+            if not permalink:
+                log.info("Oferta ML descartada sem permalink real (nao montar link manual): id=%s", item_id)
+                continue
             link_envio = _limpar_link_para_envio(permalink, origem="Mercado Livre")
             if not link_envio or not _eh_link_produto_direto(link_envio):
                 log.info("Oferta ML descartada sem URL direta de produto: %s", permalink)
@@ -13532,7 +13749,7 @@ def processar_e_enviar_tg_web(itens, limite_envio=None):
             chave = chave_dedup(texto, link)
             origem = f"Telegram web @{canal}"
             preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
-            link_envio = _limpar_link_para_envio(link, origem=origem)
+            link_envio = _link_telegram_copia_e_cola(link)
             if not link_envio:
                 log.info("Oferta TG web descartada sem link valido de loja (%s): %s", origem, link)
                 continue
