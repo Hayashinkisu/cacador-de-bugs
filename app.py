@@ -778,6 +778,8 @@ SINONIMOS_AR_CONDICIONADO_SO_BUG = {
 }
 
 SINONIMOS_BRINQUEDO_SO_BUG = {
+    "miniatura", "miniaturas", "diecast", "die cast", "1 43", "1:43", "carrinho",
+    "race formula", "infantil",
     "brinquedo", "brinquedos", "mini moto", "moto eletrica infantil",
     "triciclo infantil", "carrinho eletrico", "boneco", "boneca", "lego",
     "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia",
@@ -820,7 +822,7 @@ SINONIMOS_GRILL_SO_BUG = {
 
 # v10.8: grupos SO_BUG Garrafa/Copo/Coqueteleira e Fechadura
 SINONIMOS_GARRAFA_COPO_SO_BUG = {
-    "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+    "garrafinha", "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
     "copo termico", "copo térmico", "caneca termica", "caneca térmica",
     "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
 }
@@ -6909,26 +6911,59 @@ def _enviados_hoje_consultar(chaves, preco_num):
 
 
 def _enviados_hoje_reservar(chaves, preco_num, chat_id):
+    """Reserva atomica: recusa duplicata diaria sem queda real >= 5% sob o lock."""
     if not chaves:
-        return None
+        return True, None
     principal = str(chaves[0])
     aliases = [str(c) for c in chaves[1:] if c and str(c) != principal]
     preco_ref = float(preco_num) if preco_num is not None and float(preco_num) > 0 else 0.0
+    busca = {str(c) for c in chaves if str(c or "").strip()}
+    hoje = _dia_br_de_ts()
     reserva = {"chave": principal, "ts": time.time(), "anterior": None}
     with LOCK_ENVIO_GLOBAL:
+        for k in list(_ENVIADOS_HOJE.keys()):
+            info = _ENVIADOS_HOJE.get(k)
+            if not isinstance(info, dict) or info.get("dia") != hoje:
+                _ENVIADOS_HOJE.pop(k, None)
+        encontrados = []
+        for k, info in _ENVIADOS_HOJE.items():
+            if not isinstance(info, dict):
+                continue
+            aliases_info = {str(a) for a in (info.get("aliases") or []) if a}
+            if str(k) in busca or aliases_info.intersection(busca):
+                encontrados.append(info)
+        if encontrados:
+            precos = []
+            for info in encontrados:
+                try:
+                    precos.append(float(info.get("preco")))
+                except (TypeError, ValueError):
+                    continue
+            preco_anterior = min(precos) if precos else 0.0
+            queda_real = (
+                preco_ref > 0
+                and preco_anterior > 0
+                and preco_ref <= preco_anterior * 0.95
+            )
+            if not queda_real:
+                log.info(
+                    "TRAVA DEDUP HOJE: reserva recusada %s (anterior R$ %.2f, atual R$ %.2f)",
+                    principal, preco_anterior, preco_ref,
+                )
+                return False, None
         anterior = _ENVIADOS_HOJE.get(principal)
         reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
         _ENVIADOS_HOJE[principal] = {
             "preco": preco_ref,
             "message_id": None,
             "chat_id": str(chat_id or "").strip(),
-            "dia": _dia_br_de_ts(),
+            "dia": hoje,
             "ts": reserva["ts"],
             "aliases": aliases,
             "status": "em_envio",
         }
     _salvar_enviados_hoje_snapshot()
-    return reserva
+    return True, reserva
 
 
 def _enviados_hoje_cancelar(reserva):
@@ -7386,30 +7421,6 @@ def enviar_oferta_blindada(
                 )
                 return _fluxo_barrar("online:" + str(online_motivo))
 
-    # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
-    foto_bytes = None
-    if foto:
-        if isinstance(foto, (bytes, bytearray)):
-            dados = bytes(foto)
-            if _imagem_bytes_valida(dados):
-                foto_bytes = dados
-            else:
-                log.debug("Foto bytes ignorada por formato invalido (%s)", origem)
-        else:
-            foto_bytes = _baixar_foto_fresca(foto, referer=link_eff)
-
-    if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
-        _t0_foto = time.monotonic()
-        foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=3.5)
-        if foto_bytes:
-            log.info("Foto externa recuperada em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
-        else:
-            log.info("Foto externa abortada/ausente em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
-    # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
-    if not foto_bytes:
-        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
-        return _fluxo_barrar("sem_foto_valida")
-
     # TRAVA OBRIGATORIA 2: Deduplicacao persistente (catalogo + dicionario diario global)
     canonical_id = ""
     old_msg_ids = []
@@ -7456,7 +7467,11 @@ def enviar_oferta_blindada(
             chat_id, canonical_id, preco_num, aliases=aliases_dedup
         )
     if chaves_hoje:
-        reserva_hoje = _enviados_hoje_reservar(chaves_hoje, preco_num, chat_id)
+        _ok_reserva_hoje, reserva_hoje = _enviados_hoje_reservar(chaves_hoje, preco_num, chat_id)
+        if not _ok_reserva_hoje:
+            if reserva_persistente_tg:
+                _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
+            return _fluxo_barrar("repetido_hoje")
 
     def _confirmar_dedup_envio(mid):
         if canonical_id:
@@ -7473,23 +7488,51 @@ def enviar_oferta_blindada(
         _cancelar_reserva_envio_persistente_tg(reserva_persistente_tg)
         _enviados_hoje_cancelar(reserva_hoje)
 
+    # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
+    foto_bytes = None
+    if foto:
+        if isinstance(foto, (bytes, bytearray)):
+            dados = bytes(foto)
+            if _imagem_bytes_valida(dados):
+                foto_bytes = dados
+            else:
+                log.debug("Foto bytes ignorada por formato invalido (%s)", origem)
+        else:
+            foto_bytes = _baixar_foto_fresca(foto, referer=link_eff)
+
+    if not foto_bytes and not eh_teste_manual and link_eff and _eh_link_produto_direto(link_eff):
+        _t0_foto = time.monotonic()
+        foto_bytes = _capturar_foto_externa_com_limite(link_eff, limite=3.5)
+        if foto_bytes:
+            log.info("Foto externa recuperada em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
+        else:
+            log.info("Foto externa abortada/ausente em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
+    # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
+    if not foto_bytes:
+        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
+        _cancelar_dedup_envio()
+        return _fluxo_barrar("sem_foto_valida")
+
     # --- DEFENSIVE CHECK: validacao final de travas antes do envio real no Telegram ---
     if not eh_teste_manual:
         _pc_def, _po_def = extrair_preco_atual_e_antigo(conteudo_msg or titulo_eff)
         _bloq_def, _motivo_def = validar_travas_e_bloqueios(
-            titulo_eff, preco_num, _po_def, link=link_eff, categoria=""
+            titulo_eff, preco_num, _po_def, link=link_eff, origem=origem, canal=canal,
+            texto_completo=conteudo_msg, categoria=""
         )
         if _bloq_def:
             log.info(
                 "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: defesa_trava:%s",
                 _canal_log, _titulo_log, _motivo_def or "bloqueado",
             )
+            _cancelar_dedup_envio()
             return _fluxo_barrar("trava_defensiva:" + str(_motivo_def or "bloqueado"))
     # ----------------------------------------------------------------
 
     # v10.8: foto 100% obrigatoria - PROIBIDO fallback para sendMessage sem foto.
     if not foto_bytes:
         log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
+        _cancelar_dedup_envio()
         return _fluxo_barrar("sem_foto_valida")
 
     envio_confirmado = False
@@ -11929,7 +11972,8 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                 tipo = resultado.get("tipo")
                 _preco_trava_portal = preco if preco is not None else preco_atual_q
                 _bloq_portal, _motivo_portal = validar_travas_e_bloqueios(
-                    texto, _preco_trava_portal, preco_antigo_q, link=link_prod
+                    texto, _preco_trava_portal, preco_antigo_q, link=link_prod,
+                    origem=origem, canal=canal,
                 )
                 if _bloq_portal:
                     log.info(
@@ -12505,7 +12549,8 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                 tipo = resultado.get("tipo")
                 _preco_trava = preco if preco is not None else preco_atual_q
                 _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(
-                    texto, _preco_trava, preco_antigo_q, link=link_prod
+                    texto, _preco_trava, preco_antigo_q, link=link_prod,
+                    origem=origem, canal=canal,
                 )
                 if _bloq_travas:
                     log.info("TRAVA v9.4 (Varredura): bloqueado (%s) origem=%s", _motivo_travas, origem)

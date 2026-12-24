@@ -5487,7 +5487,7 @@ _SO_BUG_MON_TERMOS_GRILL = (
     "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
 )
 _SO_BUG_MON_TERMOS_GARRAFA_COPO = (
-    "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+    "garrafinha", "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
     "copo termico", "copo térmico", "caneca termica", "caneca térmica",
     "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
 )
@@ -5707,7 +5707,9 @@ def _categoria_so_bug_ampliada_mon(texto):
         return "porta_joias_vidro_cristal"
     if _eh_airsoft_armas_replicas_mon(texto):
         return "airsoft_armas_replicas"
-    if _so_bug_contem_mon(tn, ("brinquedo", "boneca", "boneco", "lego", "hot wheels", "nerf",
+    if _so_bug_contem_mon(tn, ("miniatura", "miniaturas", "diecast", "die cast", "1 43", "1:43",
+                               "carrinho", "race formula", "infantil",
+                               "brinquedo", "boneca", "boneco", "lego", "hot wheels", "nerf",
                                "pelucia", "pelúcia", "skatenet", "patinete", "skate",
                                "patins", "roller", "bicicleta infantil", "hoverboard",
                                "infantil", "bebe", "bebê", "mordedor", "carrinho de bebe",
