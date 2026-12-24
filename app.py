@@ -43,7 +43,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v10.7"
+BOT_VERSION = "v10.8"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -818,6 +818,19 @@ SINONIMOS_GRILL_SO_BUG = {
     "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
 }
 
+# v10.8: grupos SO_BUG Garrafa/Copo/Coqueteleira e Fechadura
+SINONIMOS_GARRAFA_COPO_SO_BUG = {
+    "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+    "copo termico", "copo térmico", "caneca termica", "caneca térmica",
+    "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
+}
+
+SINONIMOS_FECHADURA_SO_BUG = {
+    "fechadura", "fechadura digital", "fechadura eletronica", "fechadura eletrônica",
+    "fechadura biometrica", "fechadura biométrica", "fechadura inteligente",
+    "fechadura smart", "fechadura wifi", "fechadura wi-fi",
+}
+
 # v10.7: 2 gatilhos independentes para itens SO_BUG
 PISO_ERRO_OBVIO_RELOGIO = 30.0
 PISO_ERRO_OBVIO_NOTEBOOK = 800.0
@@ -900,7 +913,7 @@ def _gatilho2_bug_cadastro(texto, preco, preco_original=None, categoria=None, or
 
 
 def _categoria_novas_travas_so_bug(texto):
-    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar e Grill."""
+    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar, Grill, Garrafa/Copo/Coqueteleira e Fechadura."""
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return None
@@ -908,6 +921,8 @@ def _categoria_novas_travas_so_bug(texto):
         ("Sanduicheira", SINONIMOS_SANDUICHEIRA_SO_BUG),
         ("Ferro de Passar", SINONIMOS_FERRO_PASSAR_SO_BUG),
         ("Grill", SINONIMOS_GRILL_SO_BUG),
+        ("Garrafa / Copo / Coqueteleira", SINONIMOS_GARRAFA_COPO_SO_BUG),
+        ("Fechadura", SINONIMOS_FECHADURA_SO_BUG),
     ):
         for sinonimo in sinonimos:
             tn = _normalizar_para_termos_so_bug(sinonimo)
@@ -975,11 +990,13 @@ def _categoria_para_so_bug(texto):
         if tn and tn in t:
             return "filamento_3d", sinonimo
 
-    # Verificar Sanduicheira / Ferro de Passar / Grill (SO_BUG >= 75% OFF)
+    # Verificar Sanduicheira / Ferro de Passar / Grill / Garrafa / Fechadura (SO_BUG >= 75% OFF)
     for categoria_grupo, sinonimos_grupo in (
         ("sanduicheira", SINONIMOS_SANDUICHEIRA_SO_BUG),
         ("ferro_passar", SINONIMOS_FERRO_PASSAR_SO_BUG),
         ("grill", SINONIMOS_GRILL_SO_BUG),
+        ("garrafa_copo_coqueteleira", SINONIMOS_GARRAFA_COPO_SO_BUG),
+        ("fechadura", SINONIMOS_FECHADURA_SO_BUG),
     ):
         for sinonimo in sinonimos_grupo:
             tn = _normalizar_para_termos_so_bug(sinonimo)
@@ -1126,7 +1143,21 @@ _SINONIMOS_TRAVAS_SISTEMA = {
     "gabinete": ("gabinete", "gabinetes", "gabinete gamer"),
     "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
     "iphone": ("iphone", "iphones"),
-    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
+    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras",
+                          "fechadura eletronica", "fechadura eletrônica",
+                          "fechadura biometrica", "fechadura biométrica",
+                          "fechadura inteligente", "fechadura smart",
+                          "fechadura wifi", "fechadura wi-fi"),
+    "fechadura": ("fechadura", "fechaduras", "fechadura digital",
+                  "fechadura eletronica", "fechadura eletrônica",
+                  "fechadura biometrica", "fechadura biométrica",
+                  "fechadura inteligente", "fechadura smart",
+                  "fechadura wifi", "fechadura wi-fi"),
+    "garrafa / copo / coqueteleira": (
+        "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+        "copo termico", "copo térmico", "caneca termica", "caneca térmica",
+        "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
+    ),
     "sanduicheira": ("sanduicheira", "sanduicheiras", "grill sanduicheira", "sanduicheira grill"),
     "ferro de passar": ("ferro de passar", "ferro de passar roupa", "ferro a vapor", "ferro seco", "passadeira a vapor"),
     "grill": ("grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman"),
@@ -1550,6 +1581,39 @@ def _eh_cafe_consumivel_so_bug(texto):
     return False
 
 
+_CAFE_TERMOS_BLOQUEIO_TOTAL = (
+    "cafe", "coffee", "supercoffee", "caffeine", "cappuccino", "espresso",
+    "expresso", "cafeteira", "capsula", "soluvel", "torrado", "moido",
+    "nescafe", "pilao", "melitta", "3 coracoes", "tres coracoes", "dolce gusto",
+)
+_CAFE_TERMOS_ALIMENTO_BEBIDA = (
+    "leite", "arroz", "feijao", "chocolate", "achocolatado", "biscoito", "bolacha",
+    "bebida", "bebidas", "alimento", "alimentos", "acucar", "refrigerante", "suco",
+    "cerveja", "vinho", "grao", "graos", "sache", "saches", "po", "cha",
+)
+
+
+def _eh_cafe_bloqueio_total(texto):
+    """v10.8: BLOQUEIO_TOTAL de cafe para todas as fontes, com excecao unica de cor cafe em moda/casa."""
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return False
+    # Excecao unica: cor cafe em roupa/calcado/bolsa/movel sem termo de alimento/bebida.
+    padrao_cor = re.compile(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])")
+    padrao_cafe_leite = re.compile(r"(?<![a-z0-9])cafe\s+com\s+leite(?![a-z0-9])")
+    tem_cor_cafe = padrao_cor.search(t) is not None or padrao_cafe_leite.search(t) is not None
+    if tem_cor_cafe and _so_bug_contem(t, _SO_BUG_TERMOS_ROUPA_CALCADO_BOLSA_MOVEL):
+        resto = padrao_cafe_leite.sub(" ", t)
+        resto = padrao_cor.sub(" ", resto)
+        resto = re.sub(r"\s+", " ", resto).strip()
+        tem_alimento_bebida = any(termo in resto for termo in _CAFE_TERMOS_BLOQUEIO_TOTAL)
+        if not tem_alimento_bebida:
+            tem_alimento_bebida = _so_bug_contem(resto, _CAFE_TERMOS_ALIMENTO_BEBIDA)
+        if not tem_alimento_bebida:
+            return False
+    return any(termo in t for termo in _CAFE_TERMOS_BLOQUEIO_TOTAL)
+
+
 def _eh_pet_so_bug(texto):
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
@@ -1781,6 +1845,10 @@ def validar_travas_e_bloqueios(
                     return True, "BLOQUEIO_TOTAL:livro_isbn"
         except Exception:
             pass
+
+    # BLOQUEIO TOTAL: Cafe e derivados - 100% das fontes (Telethon e agregadores)
+    if _eh_cafe_bloqueio_total(texto_limpo):
+        return True, "BLOQUEIO_TOTAL:cafe"
 
     preco_para_travas = None
     try:
@@ -2223,7 +2291,7 @@ def health_check():
         travas_ativas_total = len(_TRAVAS_SISTEMA_PADRAO)
     return {
         "ok": motores_ok,
-        "status": "live" if motores_ok else "degradado",
+        "status": "503" if not motores_ok else "live",
         "versao": BOT_VERSION,
         "uptime_seg": int(time.time() - BOOT_TIME.timestamp()) if hasattr(BOOT_TIME, 'timestamp') else 0,
         "rss_mb": _rss_mb_atual(),
@@ -2280,6 +2348,9 @@ def _ping_keepalive_render_sync():
 
 
 async def _loop_keepalive_render():
+    base = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if not base:
+        log.warning("RENDER_EXTERNAL_URL nao configurada; keep-alive usando fallback 127.0.0.1")
     log.info(
         "Keep-alive Render async ATIVO (auto-ping anti-sleep a cada %ss).",
         RENDER_KEEPALIVE_INTERVALO_SEGUNDOS,
@@ -2634,6 +2705,8 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Sanduicheira", "modo": "bug"},
     {"termo": "Ferro de Passar", "modo": "bug"},
     {"termo": "Grill", "modo": "bug"},
+    {"termo": "Garrafa / Copo / Coqueteleira", "modo": "bug"},
+    {"termo": "Fechadura", "modo": "bug"},
     {"termo": "Peças Auto / Moto / Caminhão", "modo": "bug"},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
@@ -5140,6 +5213,10 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     nome_limpo = limpar_nome_produto(texto)
     _registrar_oferta_analisada_telemetria(nome_limpo or str(texto)[:95])
     t_norm = normalizar(t)
+    # v10.8: BLOQUEIO_TOTAL de cafe vale tambem na avaliacao base (todas as fontes)
+    if _eh_cafe_bloqueio_total(f"{texto} {nome_limpo}"):
+        log.info("BLOQUEIO_TOTAL:cafe detectado em '%s'", str(texto or "")[:100])
+        return False, preco, "BLOQUEIO_TOTAL:cafe", None
     # ---- BLOQUEIO PRIORITARIO FIXO E DINAMICO ----
     # 1. Headset: bloqueia se preco > 30, salvo override ou bug signal
     if "headset" in t_norm:
@@ -6234,11 +6311,21 @@ def _validar_url_online_disponivel_impl(url, timeout=6.0):
     except Exception as e:
         return True, f"anti_bot_ou_timeout:{type(e).__name__}"
     if r.status_code in (404, 410):
+        if _eh_url_mercadolivre(u):
+            return False, "pagina_indisponivel_404"
         return False, f"http_{r.status_code}"
     if r.status_code in (401, 403, 429, 500, 502, 503, 504):
         # v10.7: 403/500/timeout nao descartam oferta boa do Telegram
         return True, f"http_{r.status_code}_sem_bloqueio"
     corpo = (r.text or "")[:120000].lower()
+    if _eh_url_mercadolivre(u):
+        corpo_norm = _normalizar_para_termos_so_bug(corpo)
+        if (
+            "parece que esta pagina nao existe" in corpo_norm
+            or "pagina nao existe" in corpo_norm
+            or "pagina nao encontrada" in corpo_norm
+        ):
+            return False, "pagina_indisponivel_404"
     if re.search(r"p[aá]gina\s+n[aã]o\s+existe", corpo):
         return False, "pagina_indisponivel:pagina_nao_existe"
     return True, f"http_{r.status_code}"
@@ -7409,79 +7496,50 @@ def enviar_oferta_blindada(
             return _fluxo_barrar("trava_defensiva:" + str(_motivo_def or "bloqueado"))
     # ----------------------------------------------------------------
 
+    # v10.8: foto 100% obrigatoria - PROIBIDO fallback para sendMessage sem foto.
+    if not foto_bytes:
+        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
+        return _fluxo_barrar("sem_foto_valida")
+
     envio_confirmado = False
-    if foto_bytes:
-        url = f"https://api.telegram.org/bot{token}/sendPhoto"
-        mime, ext = _formato_imagem_bytes(foto_bytes) or ("image/jpeg", ".jpg")
-        try:
-            files = {"photo": (f"foto{ext}", foto_bytes, mime)}
-            data = {
-                "chat_id": chat_id,
-                "caption": conteudo_msg[:1024],
-                "parse_mode": "HTML",
-            }
-            with _ENVIO_SEMAFORO:
-                _aplicar_rate_limit_envio_global()
-                r = requests.post(url, data=data, files=files, timeout=4.0)
-            resp_json = r.json() if r.status_code == 200 else {}
-            if r.status_code == 200 and resp_json.get("ok"):
-                envio_confirmado = True
-                new_mid = (resp_json.get("result") or {}).get("message_id")
-                log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
-                _confirmar_dedup_envio(new_mid)
-                _registrar_oferta_postada_telemetria(conteudo_msg)
-                log.info(
-                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s",
-                    _canal_log, _titulo_log, new_mid,
-                )
-                return True
-            log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
-        except Exception as e:
-            if envio_confirmado:
-                log.warning("Erro pos-envio sendPhoto (%s): %s", origem, e)
-                log.info(
-                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=confirmado",
-                    _canal_log, _titulo_log,
-                )
-                return True
-            log.warning("Erro sendPhoto upload (%s): %s", origem, e)
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    mime, ext = _formato_imagem_bytes(foto_bytes) or ("image/jpeg", ".jpg")
+    try:
+        files = {"photo": (f"foto{ext}", foto_bytes, mime)}
+        data = {
+            "chat_id": chat_id,
+            "caption": conteudo_msg[:1024],
+            "parse_mode": "HTML",
+        }
+        with _ENVIO_SEMAFORO:
+            _aplicar_rate_limit_envio_global()
+            r = requests.post(url, data=data, files=files, timeout=4.0)
+        resp_json = r.json() if r.status_code == 200 else {}
+        if r.status_code == 200 and resp_json.get("ok"):
+            envio_confirmado = True
+            new_mid = (resp_json.get("result") or {}).get("message_id")
+            log.info("Alerta enviado com foto fresca (%s) msg_id=%s", origem, new_mid)
+            _confirmar_dedup_envio(new_mid)
+            _registrar_oferta_postada_telemetria(conteudo_msg)
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s",
+                _canal_log, _titulo_log, new_mid,
+            )
+            return True
+        log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
+    except Exception as e:
+        if envio_confirmado:
+            log.warning("Erro pos-envio sendPhoto (%s): %s", origem, e)
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=confirmado",
+                _canal_log, _titulo_log,
+            )
+            return True
+        log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
-    # v10.4: fallback send_message (texto HTML) somente se o envio com foto falhar
-    if not envio_confirmado:
-        url_texto = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            with _ENVIO_SEMAFORO:
-                _aplicar_rate_limit_envio_global()
-                rt = requests.post(
-                    url_texto,
-                    data={
-                        "chat_id": chat_id,
-                        "text": conteudo_msg,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": True,
-                    },
-                    timeout=4.0,
-                )
-            resp_txt = rt.json() if rt.status_code == 200 else {}
-            if isinstance(resp_txt, dict) and resp_txt.get("error_code") == 429:
-                _registrar_retry_after_telegram(resp_txt)
-            if rt.status_code == 200 and isinstance(resp_txt, dict) and resp_txt.get("ok"):
-                new_mid = (resp_txt.get("result") or {}).get("message_id")
-                log.info("Alerta enviado em texto fallback (%s) msg_id=%s", origem, new_mid)
-                _confirmar_dedup_envio(new_mid)
-                _registrar_oferta_postada_telemetria(conteudo_msg)
-                log.info(
-                    "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s fallback_texto",
-                    _canal_log, _titulo_log, new_mid,
-                )
-                return True
-            log.warning("sendMessage fallback falhou (%s): %s", origem, (getattr(rt, "text", "") or "")[:200])
-        except Exception as e_fb:
-            log.warning("Erro sendMessage fallback (%s): %s", origem, e_fb)
-
-    # v9.8: sem fallback de texto puro (Lei Petrea 4); se a foto falhar, cancela e descarta.
+    # v10.8: upload de foto falhou -> cancela reserva e descarta (sem fallback de texto).
     _cancelar_dedup_envio()
-    return _fluxo_barrar("falha_envio_telegram")
+    return _fluxo_barrar("sem_foto_valida")
 
 
 def formatar_preco(preco):
@@ -8981,8 +9039,9 @@ def _eh_url_mercadolivre(url):
 
 
 def _mercadolivre_link_quebrado(url, timeout=3):
-    """v10.6: validacao direta ML DESLIGADA (sem API/HTML direto)."""
-    return False
+    """v10.8: HTML do ML com HTTP 404 ou 'Parece que esta pagina nao existe' => pagina_indisponivel_404.
+    HTTP 403 / anti-bot / timeout da API NUNCA descartam a oferta.
+    """
     if not _eh_url_mercadolivre(url):
         return False
     chave = url_limpa_dedup(url) or str(url)
@@ -8996,45 +9055,24 @@ def _mercadolivre_link_quebrado(url, timeout=3):
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
     }
-    m = re.search(r"MLB-?(\d{6,})", str(url), flags=re.IGNORECASE)
-    mlb = "MLB" + m.group(1) if m else ""
-    resultado = None
-    if mlb:
-        api_404 = 0
-        for api in (
-            f"https://api.mercadolibre.com/items/{mlb}",
-            f"https://api.mercadolibre.com/products/{mlb}",
-        ):
-            try:
-                r = requests.get(api, timeout=timeout, headers=headers)
-            except Exception:
-                continue
-            if getattr(r, "status_code", 0) == 200:
-                resultado = False
-                break
-            if getattr(r, "status_code", 0) == 404:
-                api_404 += 1
-        if resultado is None and api_404 >= 2:
+    resultado = False
+    try:
+        r = requests.get(str(url), timeout=timeout, allow_redirects=True, headers=headers)
+        status = int(getattr(r, "status_code", 0) or 0)
+        if status in (404, 410):
             resultado = True
-    if resultado is None:
-        try:
-            r = requests.get(str(url), timeout=timeout, allow_redirects=True, headers=headers)
-        except Exception:
-            return False
-        status = getattr(r, "status_code", 0)
-        texto = normalizar(getattr(r, "text", "") or "").lower()
-        if status == 404:
-            resultado = True
-        elif status == 200 and (
-            "parece que esta pagina nao existe" in texto
-            or "pagina nao encontrada" in texto
-            or "página não encontrada" in str(getattr(r, "text", "") or "").lower()
-        ):
-            resultado = True
-        elif status in (200, 301, 302):
-            resultado = False
-    if resultado is None:
-        return False
+        elif status == 200:
+            texto_norm = _normalizar_para_termos_so_bug(getattr(r, "text", "") or "")[:200000]
+            if (
+                "parece que esta pagina nao existe" in texto_norm
+                or "pagina nao existe" in texto_norm
+                or "pagina nao encontrada" in texto_norm
+                or "nao encontramos a pagina" in texto_norm
+            ):
+                resultado = True
+        # 403, 429, 5xx, timeout ou anti-bot: NUNCA descarta a oferta
+    except Exception:
+        resultado = False
     with _ML_VALIDACAO_CACHE_LOCK:
         if len(_ML_VALIDACAO_CACHE) > 2000:
             for k in sorted(_ML_VALIDACAO_CACHE, key=lambda x: _ML_VALIDACAO_CACHE[x][0])[:400]:
@@ -9623,7 +9661,7 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
         limpo = normalizar_link_produto(bruto) or bruto
         if _eh_link_produto_direto(limpo):
             if _eh_url_mercadolivre(limpo) and _mercadolivre_link_quebrado(limpo):
-                _registrar_link_bloqueado(origem, limpo, "mercadolivre_pagina_inexistente")
+                _registrar_link_bloqueado(origem, limpo, "pagina_indisponivel_404")
                 return ""
             return limpo
 
@@ -9713,13 +9751,13 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
                     final_norm = normalizar_link_produto(final)
                     if final_norm and not _mercadolivre_link_quebrado(final_norm):
                         return final_norm
-                    _registrar_link_bloqueado(origem, final_norm or final, "mercadolivre_pagina_inexistente")
+                    _registrar_link_bloqueado(origem, final_norm or final, "pagina_indisponivel_404")
                     return ""
                 ml_id = _extrair_ml_id_de_texto(html_texto) or _extrair_ml_id_de_texto(final)
                 if ml_id:
                     candidato_ml = f"https://www.mercadolivre.com.br/p/{ml_id}"
                     if _mercadolivre_link_quebrado(candidato_ml):
-                        _registrar_link_bloqueado(origem, candidato_ml, "mercadolivre_pagina_inexistente")
+                        _registrar_link_bloqueado(origem, candidato_ml, "pagina_indisponivel_404")
                         return ""
                     return candidato_ml
 
@@ -9819,7 +9857,7 @@ def _limpar_link_para_envio(url, origem=""):
         direto = normalizar_link_produto(direto)
         if direto and _eh_link_produto_direto(direto):
             if _eh_url_mercadolivre(direto) and _mercadolivre_link_quebrado(direto):
-                _registrar_link_bloqueado(origem, direto, "mercadolivre_pagina_inexistente")
+                _registrar_link_bloqueado(origem, direto, "pagina_indisponivel_404")
                 return ""
             return direto
     host_orig = _host_url(u)

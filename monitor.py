@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v10.7"
+BOT_VERSION = "v10.8"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -342,6 +342,8 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Sanduicheira", "modo": "bug"},
     {"termo": "Ferro de Passar", "modo": "bug"},
     {"termo": "Grill", "modo": "bug"},
+    {"termo": "Garrafa / Copo / Coqueteleira", "modo": "bug"},
+    {"termo": "Fechadura", "modo": "bug"},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},
@@ -3889,9 +3891,15 @@ def _link_quebrado_monitor(url, timeout=2.5):
     try:
         r = PAGE_SESSION.get(link, timeout=timeout, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
         status = int(getattr(r, "status_code", 0) or 0)
-        if status == 404:
-            return True, "http_404"
+        host_link = (urlparse(link).netloc or "").lower()
+        eh_ml = "mercadolivre" in host_link or "mercadolibre" in host_link
+        if status == 404 or (eh_ml and status == 410):
+            return True, "pagina_indisponivel_404" if eh_ml else "http_404"
+        if status == 403:
+            return False, ""
         texto = (getattr(r, "text", "") or "")[:8000].lower()
+        if eh_ml and ("parece que esta p" in texto or "página não existe" in texto or "pagina nao existe" in texto):
+            return True, "pagina_indisponivel_404"
         sinais = ["parece que esta p", "página não encontrada", "pagina nao encontrada", "página não existe", "pagina nao existe", "não encontramos a página", "nao encontramos a pagina", "this page could not be found"]
         if any(s in texto for s in sinais):
             return True, "pagina_nao_existe"
@@ -4279,9 +4287,11 @@ def enviar_oferta_blindada(
     if not imagem:
         imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=3.5)
     if not imagem:
-        print(f"[INFO] monitor.py: oferta sem imagem propria; fallback para send_message: {titulo_val[:80]}", file=sys.stderr)
-        # Fallback: tentar envio via sendMessage (texto) em _enviar_telegram_impl
-        # O semaforo e locks ja estao dispostos para este cenario
+        print(
+            f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: sem_foto_valida",
+            file=sys.stderr,
+        )
+        return 0
 
     # --- FASE 3: reserva atomica da chave em enviados_hoje (curta, sem HTTP) ---
     with _ENVIO_LOCK:
@@ -4410,98 +4420,29 @@ def enviar_oferta_blindada(
 
 
 def _enviar_telegram_impl(token, chat_id, texto, imagem=None, permitir_texto=False):
-    def _enviar_com_foto():
-        """v10.4: envia foto; se falhar, tenta upload e por fim fallback sendMessage HTML."""
-        mid = enviar_telegram_api(
-            token,
-            "sendPhoto",
-            {
-                "chat_id": chat_id,
-                "photo": imagem,
-                "caption": texto,
-                "parse_mode": "HTML",
-            },
-        )
-        if mid:
-            return mid
-        # Se falhou, tenta upload dos bytes da imagem (evita bloqueio de URL direta)
-        baixada = baixar_imagem(imagem)
-        if baixada:
-            conteudo, nome = baixada
-            mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
-            if mid:
-                return mid
-        # v10.4: fallback send_message se o envio com foto falhar
-        return enviar_telegram_api(
-            token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": texto,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
-
-    def _enviar_somente_texto():
-        """Envia apenas texto via sendMessage (fallback quando nao ha imagem)."""
-        return enviar_telegram_api(
-            token,
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": texto,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
-
-    if imagem:
-        mid = _enviar_com_foto()
-        if mid:
-            return mid
-        # Se chegou aqui, o envio com foto falhou completamente; tentar sendMessage apenas
-        mid = _enviar_somente_texto()
-        if mid:
-            print("[INFO] monitor.py: foto falhou, enviado via sendMessage (fallback).", file=sys.stderr)
-            return mid
-        print("[INFO] monitor.py: foto e sendMessage falharam.", file=sys.stderr)
+    """v10.8: envia SOMENTE com foto; PROIBIDO fallback para sendMessage sem foto."""
+    if not imagem:
         return None
-    else:
-        # Sem imagem: tentar sendMessage direto (fallback rapido)
-        mid = _enviar_somente_texto()
-        if mid:
-            print("[INFO] monitor.py: enviando sem foto (sendMessage fallback).", file=sys.stderr)
-            return mid
-        print("[INFO] monitor.py: sendMessage também falhou sem foto.", file=sys.stderr)
-        return None
-
-    # Retry real para HTTP 429 / retry_after do Telegram
-    for tentativa in range(3):
-        _FLOOD_TLS.retry_after = None
-        mid = _enviar_simples()
-        if mid:
-            return mid
-        retry_after = getattr(_FLOOD_TLS, "retry_after", None)
-        if tentativa >= 2:
-            break
-        if retry_after is not None:
-            espera = min(retry_after + 0.5, 30.0)
-            print(
-                f"[FLOOD] Telegram HTTP 429: retry_after={retry_after:.1f}s; "
-                f"aguardando {espera:.1f}s (tentativa {tentativa + 1}/3)",
-                file=sys.stderr,
-            )
-            time.sleep(espera)
-        else:
-            time.sleep(1.0)
-
-    # Se ainda falhar após tentativas, retorna 0
-    print(
-        "[FLUXO] Falha persistente no envio após 3 tentativas",
-        file=sys.stderr,
+    mid = enviar_telegram_api(
+        token,
+        "sendPhoto",
+        {
+            "chat_id": chat_id,
+            "photo": imagem,
+            "caption": texto,
+            "parse_mode": "HTML",
+        },
     )
-    return 0
+    if mid:
+        return mid
+    # Se falhou, tenta upload dos bytes da imagem (evita bloqueio de URL direta)
+    baixada = baixar_imagem(imagem)
+    if baixada:
+        conteudo, nome = baixada
+        mid = enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome)
+        if mid:
+            return mid
+    return None
 
 
 def monitorar_promobit(token, chat_id, config, alertados, limite_alertas):
@@ -5232,7 +5173,21 @@ _SINONIMOS_TRAVAS_MONITOR = {
     "gabinete": ("gabinete", "gabinetes", "gabinete gamer"),
     "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
     "iphone": ("iphone", "iphones"),
-    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras"),
+    "fechadura digital": ("fechadura digital", "fechadura", "fechaduras",
+                          "fechadura eletronica", "fechadura eletrônica",
+                          "fechadura biometrica", "fechadura biométrica",
+                          "fechadura inteligente", "fechadura smart",
+                          "fechadura wifi", "fechadura wi-fi"),
+    "fechadura": ("fechadura", "fechaduras", "fechadura digital",
+                  "fechadura eletronica", "fechadura eletrônica",
+                  "fechadura biometrica", "fechadura biométrica",
+                  "fechadura inteligente", "fechadura smart",
+                  "fechadura wifi", "fechadura wi-fi"),
+    "garrafa / copo / coqueteleira": (
+        "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+        "copo termico", "copo térmico", "caneca termica", "caneca térmica",
+        "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
+    ),
     "cafeteira": ("cafeteira", "cafeteiras", "nespresso", "dolce gusto", "tres coracoes"),
     "livro": ("livro", "livros", "hq", "manga", "capa dura", "capa comum", "editora", "isbn", "loja kindle", "kindle", "audiobook", "ubook"),
     "brinquedo": ("brinquedo", "brinquedos", "boneco", "boneca", "lego", "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia", "action figure", "mini moto", "moto eletrica infantil", "triciclo infantil", "triciclo", "carrinho eletrico", "playmobil", "pista infantil", "jogo de tabuleiro", "infantil", "skatenet", "patinete", "skate", "patins", "roller", "bicicleta infantil", "hoverboard", "velocipede", "gangorra", "escorregador", "piscina infantil", "barraca infantil"),
@@ -5411,10 +5366,20 @@ _SO_BUG_MON_TERMOS_FERRO_PASSAR = (
 _SO_BUG_MON_TERMOS_GRILL = (
     "grill", "grill eletrico", "grill elétrico", "churrasqueira grill", "george foreman",
 )
+_SO_BUG_MON_TERMOS_GARRAFA_COPO = (
+    "garrafa", "garrafa termica", "garrafa térmica", "squeeze", "copo",
+    "copo termico", "copo térmico", "caneca termica", "caneca térmica",
+    "coqueteleira", "shaker", "stanley", "hiddra", "cantil",
+)
+_SO_BUG_MON_TERMOS_FECHADURA = (
+    "fechadura", "fechadura digital", "fechadura eletronica", "fechadura eletrônica",
+    "fechadura biometrica", "fechadura biométrica", "fechadura inteligente",
+    "fechadura smart", "fechadura wifi", "fechadura wi-fi",
+)
 
 
 def _categoria_novas_travas_so_bug_mon(texto):
-    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar e Grill."""
+    """Detecta grupos SO_BUG: Sanduicheira, Ferro de Passar, Grill, Garrafa/Copo/Coqueteleira e Fechadura."""
     tn = _norm_so_bug_mon(texto)
     if not tn:
         return None
@@ -5424,6 +5389,10 @@ def _categoria_novas_travas_so_bug_mon(texto):
         return "Ferro de Passar"
     if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_GRILL):
         return "Grill"
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_GARRAFA_COPO):
+        return "Garrafa / Copo / Coqueteleira"
+    if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_FECHADURA):
+        return "Fechadura"
     return None
 
 
@@ -5454,6 +5423,38 @@ def _eh_cafe_consumivel_mon(texto):
     if _so_bug_contem_mon(tn, ("cafe", "cafes")):
         return True
     return False
+
+
+_CAFE_MON_TERMOS_BLOQUEIO_TOTAL = (
+    "cafe", "coffee", "supercoffee", "caffeine", "cappuccino", "espresso",
+    "expresso", "cafeteira", "capsula", "soluvel", "torrado", "moido",
+    "nescafe", "pilao", "melitta", "3 coracoes", "tres coracoes", "dolce gusto",
+)
+_CAFE_MON_TERMOS_ALIMENTO_BEBIDA = (
+    "leite", "arroz", "feijao", "chocolate", "achocolatado", "biscoito", "bolacha",
+    "bebida", "bebidas", "alimento", "alimentos", "acucar", "refrigerante", "suco",
+    "cerveja", "vinho", "grao", "graos", "sache", "saches", "po", "cha",
+)
+
+
+def _eh_cafe_bloqueio_total_mon(texto):
+    """v10.8: BLOQUEIO_TOTAL de cafe para todas as fontes, com excecao unica de cor cafe em moda/casa."""
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    padrao_cor = re.compile(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])")
+    padrao_cafe_leite = re.compile(r"(?<![a-z0-9])cafe\s+com\s+leite(?![a-z0-9])")
+    tem_cor_cafe = padrao_cor.search(tn) is not None or padrao_cafe_leite.search(tn) is not None
+    if tem_cor_cafe and _so_bug_contem_mon(tn, _SO_BUG_MON_ROUPA_CALCADO_BOLSA_MOVEL):
+        resto = padrao_cafe_leite.sub(" ", tn)
+        resto = padrao_cor.sub(" ", resto)
+        resto = re.sub(r"\s+", " ", resto).strip()
+        tem_alimento_bebida = any(termo in resto for termo in _CAFE_MON_TERMOS_BLOQUEIO_TOTAL)
+        if not tem_alimento_bebida:
+            tem_alimento_bebida = _so_bug_contem_mon(resto, _CAFE_MON_TERMOS_ALIMENTO_BEBIDA)
+        if not tem_alimento_bebida:
+            return False
+    return any(termo in tn for termo in _CAFE_MON_TERMOS_BLOQUEIO_TOTAL)
 
 
 def _eh_pet_mon(texto):
@@ -5778,6 +5779,10 @@ def validar_travas_e_bloqueios(
     if bloq_loop:
         return True, motivo_loop or "anti_loop"
 
+    # v10.8: BLOQUEIO TOTAL de cafe e derivados para todas as fontes
+    if _eh_cafe_bloqueio_total_mon(texto_full):
+        return True, "BLOQUEIO_TOTAL:cafe"
+
     p = para_numero(preco)
     eh_notebook = _eh_notebook_ou_computador_mon(texto_full)
     _sem_teto_so_bug_mon = _eh_relogio_smartwatch_so_bug_mon(texto_full) or _eh_pecas_auto_moto_so_bug_mon(texto_full)
@@ -5879,6 +5884,8 @@ def _kabum_passa_travas(item):
     preco = para_numero(item.get("price"))
     if not titulo or preco is None or preco <= 0:
         return False, "sem_preco"
+    if _eh_cafe_bloqueio_total_mon(titulo):
+        return False, "BLOQUEIO_TOTAL:cafe"
     if titulo_ignorado(titulo) or titulo_generico(titulo):
         return False, "titulo_ignorado"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
