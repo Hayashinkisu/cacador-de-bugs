@@ -62,6 +62,8 @@ HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
 _ENVIADOS_HOJE = {}
 _COLA_SEGURA_RAM = {}
+_COLA_SEGURA_RAM_MAX = 300
+_COLA_SEGURA_RAM_TTL = 300  # segundos, aprox. 5 min
 LOCK_ENVIO_GLOBAL = threading.RLock()
 _ENVIADOS_HOJE_FILE_LOCK = threading.Lock()
 _ULTIMO_ENVIO_TG_TS = [0.0]
@@ -6952,15 +6954,186 @@ def _chaves_dedup_hoje(titulo, link="", canonical_id=""):
     return chaves
 
 
+def _normalizar_palavras_chave(texto):
+    """Normaliza titulo para comparacao de palavras-chave da Regra C.
+    Remove acentos, pontuacao, emojis, percentuais, letras soltas (o, c) e stopwords/chamadas.
+    Mantem tokens >= 2 chars ou numeros (16, 453g, 12v, 1tb).
+    """
+    if not texto:
+        return set()
+    t = str(texto).lower()
+    # remove acentos
+    rep = str.maketrans("áàâãéêíóôõúüç", "aaaaeeiooouuc")
+    t = t.translate(rep)
+    t = "".join(c for c in __import__('unicodedata').normalize("NFKD", t) if not __import__('unicodedata').combining(c))
+    # remove emojis (mantem apenas ASCII alfanumerico e espacos)
+    t = re.sub(r"[^\x20-\x7E]", " ", t)
+    # remove percentuais (-24%, 20% etc)
+    t = re.sub(r"\d+%", " ", t)
+    # remove letras soltas isoladas (o, c) - apenas se isoladas, nao parte de palavras >= 2 chars
+    t = re.sub(r"\b(o|c)\b", " ", t)
+    # remove pontuacao
+    t = re.sub(r"[^\w\s]", " ", t)
+    # remove stopwords/chamadas e frases de dedup
+    stop = {
+        "de", "da", "do", "para", "com", "ou", "agr", "devolve", "potes", "que",
+        "tu", "pegou", "sua", "pele", "seca", "linho", "confortavel", "cabelo",
+        "liso", "wap", "tem", "qualidade", "corre", "imperdivel",
+    }
+    tokens = []
+    for tok in t.split():
+        # remove tokens que sao apenas a palavra stop
+        if tok in stop:
+            continue
+        # mantem tokens >= 2 chars ou numeros puros
+        if len(tok) >= 2 or tok.isdigit():
+            tokens.append(tok)
+    return set(tokens)
+
+
+def _regras_dedup(titulo_novo, link_novo, preco_novo, canonical_id_novo,
+                  titulo_antigo, link_antigo, preco_antigo, canonical_id_antigo):
+    """Verifica Regras A, B, C para dedup_persistente_hoje.
+    Retorna True se alguma regra bater (deve bloquear).
+    """
+    import re as _re
+
+    # Regra A: mesmo ID canônico ou URL limpa
+    if canonical_id_novo and canonical_id_novo == (canonical_id_antigo or ""):
+        return True
+    url_nova_limpa = url_limpa_dedup(link_novo) if link_novo else ""
+    url_antiga_limpa = url_limpa_dedup(link_antigo) if link_antigo else ""
+    if url_nova_limpa and url_nova_limpa == url_antiga_limpa:
+        return True
+
+    # Sub-regra A2: mesmo ASIN da Amazon (diferentes URLs, mesmo produto)
+    def _extrair_asin(link):
+        try:
+            if "amazon." in link.lower():
+                m = _re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})", link)
+                if m:
+                    return m.group(1).upper()
+        except Exception:
+            pass
+        return ""
+
+    asin_novo = _extrair_asin(link_novo)
+    asin_antigo = _extrair_asin(link_antigo)
+    if asin_novo and asin_antigo and asin_novo == asin_antigo:
+        return True
+
+    # Regra B: mesmo preço (tolerância R$ 0,05) + mesma foto (hash MD5)
+    if preco_antigo is not None and preco_novo is not None:
+        if abs(float(preco_novo) - float(preco_antigo)) <= 0.05:
+            # Verificar mesma foto - para links amazon/meli/amzlink
+            link_n = str(link_novo or "")
+            link_a = str(link_antigo or "")
+            has_foto_n = ("amazon." in link_n.lower() or "meli.la" in link_n.lower() or "amzlink" in link_n.lower())
+            has_foto_a = ("amazon." in link_a.lower() or "meli.la" in link_a.lower() or "amzlink" in link_a.lower())
+            if has_foto_n and has_foto_a:
+                try:
+                    import hashlib, requests as _r
+                    resp_n = _r.get(link_n, timeout=3)
+                    resp_a = _r.get(link_a, timeout=3)
+                    if resp_n.status_code == 200 and resp_a.status_code == 200:
+                        hash_n = hashlib.md5(resp_n.content[:32]).hexdigest()[:16]
+                        hash_a = hashlib.md5(resp_a.content[:32]).hexdigest()[:16]
+                        if hash_n == hash_a:
+                            return True
+                except Exception:
+                    pass
+
+    # Regra C: interseccao de palavras-chave (inddependente da ordem e foto)
+    # So barra se preco for igual (tolerancia R$ 0,05)
+    if preco_antigo is not None and preco_novo is not None:
+        if abs(float(preco_novo) - float(preco_antigo)) <= 0.05:
+            kw_n = _normalizar_palavras_chave(titulo_novo)
+            kw_a = _normalizar_palavras_chave(titulo_antigo)
+            comum = kw_n.intersection(kw_a)
+            if len(comum) >= 4:
+                return True
+            # ou >= 65% das palavras do titulo menor presente no maior
+            if len(kw_n) > 0 and len(kw_a) > 0:
+                menor = kw_n if len(kw_n) <= len(kw_a) else kw_a
+                maior = kw_a if len(kw_n) <= len(kw_a) else kw_n
+                perc = len([t for t in menor if t in maior]) / len(menor) if len(menor) > 0 else 0
+                if perc >= 0.65:
+                    return True
+
+    return False
+
+
 def validar_dedup_diaria_3_chaves(titulo, link="", preco=None, canonical_id=""):
     """Consulta diaria em LOCK_ENVIO_GLOBAL (<1ms), fuso America/Sao_Paulo.
 
-    Excecao unica: queda real >= 5% (o fluxo apaga a mensagem anterior).
+    Regra nova: barra se queda < 5% E bater Regra A/B/C.
+    Excecao unica: queda real >= 5% (preco_atual <= preco_anterior * 0.95).
     """
     t0 = time.perf_counter()
     chaves = _chaves_dedup_hoje(titulo, link, canonical_id)
     with LOCK_ENVIO_GLOBAL:
         permitido, msgs_antigas, chaves_antigas = _enviados_hoje_consultar(chaves, preco)
+
+    # Busca preco anterior do mesmo produto (por preco proximo) para comparacao
+    # Necessario para dedup de listings com titulos diferentes mas mesmo preco
+    preco_anterior = 0.0
+    titulo_eff = (titulo or "").strip()
+    link_eff = (link or "").strip()
+    for k, info in _ENVIADOS_HOJE.items():
+        if isinstance(info, dict) and info.get("dia") == _dia_br_de_ts():
+            try:
+                p = float(info.get("preco") or 0)
+                t = str(info.get("titulo") or "").strip()
+                l = str(info.get("link") or "").strip()
+                # Match by price proximity (same price within R$ 0.05) rather than exact title
+                # This handles listings with different titles but same product/price
+                if abs(p - float(preco)) <= 0.05 and p > 0:
+                    preco_anterior = p if preco_anterior == 0 else min(preco_anterior, p)
+                    # Also store the title/link for later rule comparison
+                    melhor_titulo = t
+                    melhor_link = l
+            except (TypeError, ValueError):
+                pass
+            except (TypeError, ValueError):
+                pass
+
+    # Se nao ha preco anterior, dedup normal (ja foi enviado sem precos comparaveis)
+    if preco_anterior <= 0:
+        ms = (time.perf_counter() - t0) * 1000.0
+        if ms > 1.0:
+            log.warning("DEDUP DIARIA lenta: %.2fms chaves=%s", ms, chaves[:3])
+        return permitido, msgs_antigas, chaves_antigas, chaves, ms
+
+    # Nova verificacao: Regras A/B/C se queda < 5%
+    preco_atual = float(preco) if preco is not None else 0.0
+    queda_livre = preco_atual > 0 and preco_anterior > 0 and preco_atual <= preco_anterior * 0.95
+
+    if queda_livre:
+        # Queda >= 5%: excecao - permite (nova preco mais baixo)
+        ms = (time.perf_counter() - t0) * 1000.0
+        if ms > 1.0:
+            log.warning("DEDUP DIARIA lenta: %.2fms chaves=%s", ms, chaves[:3])
+        return permitido, msgs_antigas, chaves_antigas, chaves, ms
+
+    # Queda < 5%: verificar Regras A/B/C para bloquear
+    preco_novo = preco_atual
+    # Usa o titulo/link anterior encontrado por proximidade de preco
+    if _regras_dedup(titulo, link, preco_novo, canonical_id,
+                    titulo_antigo, link_antigo, preco_anterior, canonical_id):
+        # Barra como dedup_persistente_hoje
+        with LOCK_ENVIO_GLOBAL:
+            _ENVIADOS_HOJE[str(time.time())] = {
+                "preco": preco_novo,
+                "titulo": titulo,
+                "link": link,
+                "canonical_id": canonical_id or str(time.time()),
+                "aliases": chaves,
+            }
+        permitido = False
+    else:
+        # Nao bloqueou por regras A/B/C, permite
+        pass
+
     ms = (time.perf_counter() - t0) * 1000.0
     if ms > 1.0:
         log.warning("DEDUP DIARIA lenta: %.2fms chaves=%s", ms, chaves[:3])
@@ -7177,6 +7350,11 @@ def _consultar_cola_segura_ram(titulo, preco):
     except (TypeError, ValueError):
         p_atual = 0.0
     with LOCK_ENVIO_GLOBAL:
+        # enforce FIFO max 300 items
+        if len(_COLA_SEGURA_RAM) >= _COLA_SEGURA_RAM_MAX:
+            keys_to_remove = list(_COLA_SEGURA_RAM.keys())[:-_COLA_SEGURA_RAM_MAX//2]
+            for k in keys_to_remove:
+                _COLA_SEGURA_RAM.pop(k, None)
         reg = _COLA_SEGURA_RAM.get(chave)
         if not isinstance(reg, dict):
             return True, None
@@ -7184,6 +7362,11 @@ def _consultar_cola_segura_ram(titulo, preco):
             p_ant = float(reg.get("preco") or 0.0)
         except (TypeError, ValueError):
             p_ant = 0.0
+        # verificar TTL
+        reg_ts = reg.get("ts")
+        if reg_ts and time.time() - float(reg_ts) > _COLA_SEGURA_RAM_TTL:
+            _COLA_SEGURA_RAM.pop(chave, None)
+            return True, None
         queda = (
             p_atual > 0
             and p_ant > 0
@@ -7203,6 +7386,15 @@ def _reservar_cola_segura_ram(titulo, preco):
     except (TypeError, ValueError):
         p_atual = 0.0
     with LOCK_ENVIO_GLOBAL:
+        # enforce FIFO max 300 items
+        if len(_COLA_SEGURA_RAM) >= _COLA_SEGURA_RAM_MAX:
+            keys_to_remove = list(_COLA_SEGURA_RAM.keys())[:_COLA_SEGURA_RAM_MAX//10]
+            for k in keys_to_remove:
+                _COLA_SEGURA_RAM.pop(k, None)
+        # verificar TTL
+        reg_ts = _COLA_SEGURA_RAM.get(chave, {}).get("ts")
+        if reg_ts and time.time() - float(reg_ts) > _COLA_SEGURA_RAM_TTL:
+            _COLA_SEGURA_RAM.pop(chave, None)
         reg = _COLA_SEGURA_RAM.get(chave)
         if isinstance(reg, dict):
             try:
@@ -7220,13 +7412,14 @@ def _reservar_cola_segura_ram(titulo, preco):
             "chave": chave,
             "preco": p_atual,
             "ts": time.time(),
-            "anterior": dict(reg) if isinstance(reg, dict) else None,
-        }
-        _COLA_SEGURA_RAM[chave] = {
-            "preco": p_atual,
-            "ts": reserva["ts"],
             "status": "em_envio",
         }
+        # manter maximo 300 itens - remove mais antigo se necessario
+        if len(_COLA_SEGURA_RAM) >= _COLA_SEGURA_RAM_MAX:
+            keys_to_remove = list(_COLA_SEGURA_RAM.keys())[:_COLA_SEGURA_RAM_MAX//10]
+            for k in keys_to_remove:
+                _COLA_SEGURA_RAM.pop(k, None)
+        _COLA_SEGURA_RAM[chave] = reserva
     return True, reserva
 
 
@@ -9015,10 +9208,12 @@ async def motor_telegram():
                     try:
                         await asyncio.sleep(30)
                         await asyncio.to_thread(_executar_varredura_unificada_automatica)
+                        gc.collect()
                     except asyncio.CancelledError:
                         raise
                     except Exception as e_scan:
                         log.warning("Erro no ciclo automatico unificado 30s (isolado): %s", e_scan)
+                        gc.collect()
 
             reiniciadores = {
                 "scanner": lambda: _loop_automatico_unificado_30s(),

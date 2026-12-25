@@ -897,6 +897,89 @@ def _hash_foto_primeiros_bytes_mon(link, n=32):
         pass
     return ""
 
+def _normalizar_palavras_chave_mon(texto):
+    """Normaliza titulo para comparacao de palavras-chave da Regra C.
+    Remove acentos, pontuacao, emojis, percentuais, letras soltas (o, c) e stopwords/chamadas.
+    Mantem tokens >= 2 chars ou numeros (16, 453g, 12v, 1tb).
+    """
+    if not texto:
+        return set()
+    t = str(texto).lower()
+    # remove acentos
+    rep = str.maketrans("áàâãéêíóôõúüç", "aaaaeeiooouuc")
+    t = t.translate(rep)
+    t = "".join(c for c in __import__('unicodedata').normalize("NFKD", t) if not __import__('unicodedata').combining(c))
+    # remove emojis (mantem apenas ASCII alfanumerico e espacos)
+    t = re.sub(r"[^\x20-\x7E]", " ", t)
+    # remove percentuais (-24%, 20% etc)
+    t = re.sub(r"\d+%", " ", t)
+    # remove letras soltas isoladas (o, c)
+    t = re.sub(r"\b(o|c)\b", " ", t)
+    # remove pontuacao
+    t = re.sub(r"[^\w\s]", " ", t)
+    # remove stopwords/chamadas e frases de dedup
+    stop = {
+        "de", "da", "do", "para", "com", "ou", "agr", "devolve", "potes", "que",
+        "tu", "pegou", "sua", "pele", "seca", "linho", "confortavel", "cabelo",
+        "liso", "wap", "tem", "qualidade", "corre", "imperdivel",
+    }
+    tokens = []
+    for tok in t.split():
+        if tok in stop:
+            continue
+        if len(tok) >= 2 or tok.isdigit():
+            tokens.append(tok)
+    return set(tokens)
+
+
+def _regras_dedup_mon(titulo_novo, link_novo, preco_novo, titulo_antigo, link_antigo, preco_antigo):
+    """Verifica Regras A, B, C para dedup_persistente_hoje no monitor.
+    Retorna True se alguma regra bater (deve bloquear).
+    """
+    # Regra A: mesmo ID canônico ou URL limpa
+    url_nova = url_limpa_dedup_mon(link_novo) if link_novo else ""
+    url_ant = url_limpa_dedup_mon(link_antigo) if link_antigo else ""
+    if url_nova and url_ant and url_nova == url_ant:
+        return True
+
+    # Regra B: mesmo preço (tolerância R$ 0,05) + mesma foto
+    if preco_antigo is not None and preco_novo is not None:
+        if abs(float(preco_novo) - float(preco_antigo)) <= 0.05:
+            link_n = str(link_novo or "")
+            link_a = str(link_antigo or "")
+            has_foto_n = ("amazon." in link_n.lower() or "meli.la" in link_n.lower() or "amzlink" in link_n.lower())
+            has_foto_a = ("amazon." in link_a.lower() or "meli.la" in link_a.lower() or "amzlink" in link_a.lower())
+            if has_foto_n and has_foto_a:
+                try:
+                    import hashlib, requests as _r
+                    resp_n = _r.get(link_n, timeout=3)
+                    resp_a = _r.get(link_a, timeout=3)
+                    if resp_n.status_code == 200 and resp_a.status_code == 200:
+                        hash_n = hashlib.md5(resp_n.content[:32]).hexdigest()[:16]
+                        hash_a = hashlib.md5(resp_a.content[:32]).hexdigest()[:16]
+                        if hash_n == hash_a:
+                            return True
+                except Exception:
+                    pass
+
+    # Regra C: interseccao de palavras-chave
+    if preco_antigo is not None and preco_novo is not None:
+        if abs(float(preco_novo) - float(preco_antigo)) <= 0.05:
+            kw_n = _normalizar_palavras_chave_mon(titulo_novo)
+            kw_a = _normalizar_palavras_chave_mon(titulo_antigo)
+            comum = kw_n.intersection(kw_a)
+            if len(comum) >= 4:
+                return True
+            if len(kw_n) > 0 and len(kw_a) > 0:
+                menor = kw_n if len(kw_n) <= len(kw_a) else kw_a
+                maior = kw_a if len(kw_n) <= len(kw_a) else kw_n
+                perc = len([t for t in menor if t in maior]) / len(menor) if len(menor) > 0 else 0
+                if perc >= 0.65:
+                    return True
+
+    return False
+
+
 def _chaves_dedup_mon(link, titulo=""):
     """Gera chaves de deduplicacao compatíveis com o sistema: amazon:<ASIN>, url:..., titulo:...".
     Retorna lista de chaves para verificar repeticao diaria.
@@ -4746,35 +4829,41 @@ def enviar_oferta_blindada(
         dados_hoje = _carregar_enviados_hoje_mon()
         itens_hoje = dados_hoje.get("itens") or {}
         chaves_antigas_mon = [c for c in chaves_mon if c in itens_hoje]
-        pode_reenviar = True
-        if chaves_antigas_mon:
-            registro_antigo = itens_hoje.get(chaves_antigas_mon[0]) or {}
-            preco_antigo = registro_antigo.get("preco")
-            try:
-                preco_antigo_num = float(preco_antigo) if preco_antigo is not None else None
-            except (TypeError, ValueError):
-                preco_antigo_num = None
-            try:
-                preco_atual_num = float(preco_val) if preco_val is not None else None
-            except (TypeError, ValueError):
-                preco_atual_num = None
-            preco_val_limpo = preco_atual_num if preco_atual_num is None or preco_atual_num >= 50 else None
-            preco_antigo_limpo = preco_antigo_num if preco_antigo_num is None or preco_antigo_num >= 50 else None
-            pode_reenviar = (
-                preco_val_limpo is not None and preco_val_limpo > 0
-                and preco_antigo_limpo is not None and preco_antigo_limpo > 0
-                and preco_val_limpo <= preco_antigo_limpo * 0.95
-            )
-            agora_ts = time.time()
-            for chave_ant in chaves_antigas_mon:
-                reg_ant = itens_hoje.get(chave_ant) or {}
-                try:
-                    ts_ant = float(reg_ant.get("ts") or 0)
-                except (TypeError, ValueError):
-                    ts_ant = 0.0
-                if ts_ant > 0 and (agora_ts - ts_ant) <= 60.0:
-                    pode_reenviar = False
+        preco_antigo = None
+        preco_atual_num = float(preco_val) if preco_val is not None else None
+        # Busca preco anterior pelo titulo/link para comparacao de regras A/B/C
+        for k, info in itens_hoje.items():
+            if isinstance(info, dict):
+                t = str(info.get("titulo") or "").strip()
+                l = str(info.get("link") or "").strip()
+                if (t == str(titulo_val).strip() or l == str(link_val or "").strip()) and info.get("preco") is not None:
+                    preco_antigo = float(info.get("preco"))
                     break
+        # Verifica queda >= 5% (excecao)
+        queda_5pct = (
+            preco_atual_num is not None and preco_antigo is not None
+            and preco_atual_num <= preco_antigo * 0.95
+        )
+        if chaves_antigas_mon and not queda_5pct:
+            # Aplicar Regras A/B/C para bloquear
+            titulo_antigo = str(itens_hoje.get(chaves_antigas_mon[0], {}).get("titulo") or "") if chaves_antigas_mon else ""
+            link_antigo = str(itens_hoje.get(chaves_antigas_mon[0], {}).get("link") or "") if chaves_antigas_mon else ""
+            regras_batem = _regras_dedup_mon(
+                str(titulo_val), str(link_val or ""), preco_atual_num,
+                titulo_antigo, link_antigo, preco_antigo
+            )
+            if regras_batem:
+                # Barra como dedup_persistente_hoje
+                print(
+                    f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: dedup_persistente_hoje",
+                    file=sys.stderr,
+                )
+                chaves_antigas_mon = []
+                pode_reenviar = False
+            else:
+                pode_reenviar = True
+        else:
+            pode_reenviar = True
         if chaves_antigas_mon and not pode_reenviar:
             print(
                 f"[FLUXO] Canal=@desconhecido | Titulo={titulo_val[:40]}... | Status=BARRADO: bloqueado_repetido_hoje",
@@ -5073,6 +5162,7 @@ def _monitorar_feed_simples(token, chat_id, config, alertados, limite_alertas, i
         total_alertas += 1
         print(f"[ALERTA] {item['id']} {item['title']}")
         time.sleep(PAUSA_TELEGRAM)
+    gc.collect()
     return total_alertas
 
 
