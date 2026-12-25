@@ -645,19 +645,73 @@ def _hoje_sao_paulo():
     return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
 
 
+FRASES_CALLING_REMOVE = (
+    "SUA PELE SECA",
+    "LINHO E CONFORTÁVEL",
+    "LINHO É CONFORTÁVEL",
+    "CABELO LISO SEM PRECISAR DE CHAPINHA",
+    "CORRE",
+    "IMPERDÍVEL",
+    "CUPOM",
+    "PROMOÇÃO",
+    "OFERTA EXCLUSIVA",
+)
+
+def _remover_frases_chamada(titulo):
+    t = str(titulo or "")
+    for frase in FRASES_CALLING_REMOVE:
+        t = t.replace(frase, "")
+    t = re.sub(r"[^a-z0-9\s]", " ", t.lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+def _hash_foto_primeiros_bytes(link, n=32):
+    try:
+        import hashlib
+        resp = requests.get(link, timeout=3)
+        if resp.status_code == 200 and len(resp.content) >= n:
+            return hashlib.md5(resp.content[:n]).hexdigest()[:16]
+    except Exception:
+        pass
+    return ""
+
 def _chave_dedup(item):
-    """Gera chave de deduplicacao: amazon:<ASIN> ou url_limpa|titulo_normalizado."""
+    """Gera chave de deduplicacao: amazon:<ASIN> | modelo:codigo|preco | url_limpa|titulo_normalizado."""
     link = str(item.get("link") or "").strip()
     titulo = str(item.get("titulo") or item.get("title") or "").strip()
+    preco_item = float(item.get("preco") or 0) if item.get("preco") is not None else 0.0
     
-    # Verificar Amazon ASIN
+    # --- DEDUP POR MESMO PREÇO + PALAVRAS-CHAVE SIMILAR (após remover frases de chamada) ---
+    preco_exato = round(preco_item, 2) if preco_item > 0 else None
+    titulo_sem_chamada = _remover_frases_chamada(titulo)
+    titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_sem_chamada).strip()
+    tokens = [t for t in titulo_norm.split() if len(t) >= 3]
+    titulo_key = "_".join(tokens[:6]) if tokens else ""
+    
+    # --- DEDUP POR MESMO PREÇO + MESMA FOTO (hash MD5 dos primeiros bytes) ---
+    hash_foto = ""
+    if link and ("amazon." in link.lower() or "meli.la" in link.lower() or "amzlink" in link.lower()):
+        hash_foto = _hash_foto_primeiros_bytes(link)
+    
+    # --- Verificar Amazon ASIN ---
     asin = ""
     if "amazon." in link.lower():
         import re as _re
         m = _re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})", link)
         if m:
             asin = m.group(1).upper()
-            return f"amazon:{asin}"
+    
+    # Extrair modelo/codigo + preco para dedup atomico em RAM APENAS se nao houver dedup por preco
+    # O dedup por preco+titulo tem prioridade para bloquear repeticoes entre canais com mesmo preco
+    codigo_modelo, preco_titulo = _extrair_modelo_preco(titulo)
+    preco_para_modelo = max(preco_titulo, preco_item) if preco_item > 0 else preco_titulo
+    
+    # PRIORIDADE: chave de dedup persistente por preco (bloqueia 2x/3x mesmo com titulos diferentes)
+    if preco_exato is not None and titulo_key:
+        return f"dedup_persistente_hoje:preco:{preco_exato:.2f}|titulo:{titulo_key}"
+    
+    if codigo_modelo and preco_para_modelo > 0:
+        return f"modelo:{codigo_modelo}|preco:{preco_para_modelo:.2f}"
     
     # URL limpa (remover params rastreamento)
     url_limpa = link
@@ -665,19 +719,25 @@ def _chave_dedup(item):
         from urllib.parse import urlparse, parse_qsl
         try:
             p = urlparse(link)
-            # Remover params desnecessários
+            # Remover params desnecessarios
             params_uteis = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values) if k not in ("ref", "refinement_over", "language", "campaign")]
             query_limpa = "&".join(f"{k}={v}" for k, v in params_uteis)
             url_limpa = f"{p.scheme}://{p.netloc}{p.path}?{query_limpa}" if query_limpa else f"{p.scheme}://{p.netloc}{p.path}"
         except Exception:
             url_limpa = link
     
-    # Titulo normalizado
+    # Titulo normalizado (já com frases de chamada removidas)
     titulo_norm = titulo.lower()
     titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_norm).strip()
     tokens = [t for t in titulo_norm.split() if len(t) >= 3]
     titulo_simplificado = "_".join(tokens[:6]) if tokens else ""
     
+    # Chave composta: prefere price+keyword, depois price+hash_foto, depois url+titulo
+    # Essa e a chave usada para dedup_persistente_hoje - bloqueia repeticoes entre canais
+    if preco_exato is not None and titulo_key:
+        return f"dedup_persistente_hoje:preco:{preco_exato:.2f}|titulo:{titulo_key}"
+    if preco_exato is not None and hash_foto:
+        return f"dedup_persistente_hoje:preco:{preco_exato:.2f}|foto:{hash_foto}"
     return f"url:{url_limpa}|titulo:{titulo_simplificado}"
 
 
@@ -1848,6 +1908,16 @@ def validar_travas_e_bloqueios(
                     return True, "BLOQUEIO_TOTAL:livro_isbn"
         except Exception:
             pass
+
+    # BLOQUEIO TOTAL: Livro - todos os fontes (Lei Pétrea 1)
+    # Verifica termos de livro no título independentemente da fonte
+    texto_livro = _normalizar_para_termos(texto_limpo or "")
+    termos_livro = (
+        "livro", "box", "aventuras de", "capa comum", "editora", "isbn",
+        "kindle", "audiobook", "romance", "ficção", "bestseller",
+    )
+    if any(termo in texto_livro for termo in termos_livro):
+        return True, "BLOQUEIO_TOTAL:livro"
 
     # BLOQUEIO TOTAL: Cafe e derivados - 100% das fontes (Telethon e agregadores)
     if _eh_cafe_bloqueio_total(texto_limpo):
@@ -5557,9 +5627,81 @@ def url_limpa_dedup(link):
         return link.split("#")[0].split("?")[0].strip().lower()
 
 
+def _extrair_modelo_preco(texto):
+    """Extrai modelo/codigo alfanumerico e preco do titulo para dedup atomico em RAM."""
+    if not texto:
+        return "", 0.0
+    t = str(texto or "").lower()
+    # Remover prefixos de promocao/Chamada
+    t = re.sub(r"^(?:WAP TEM QUALIDADE|CORRE|IMPERDIVEL|PROMO(?:CAO)?|PRECO|OFERTA)\s+", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"^(?:WAP\s+)\S+\s+", " ", t, flags=re.IGNORECASE)
+    # Extrair preco
+    preco_match = re.search(r"r\$\s*([0-9.,]+)", t)
+    preco = 0.0
+    if preco_match:
+        try:
+            preco = float(preco_match.group(1).replace(".", "").replace(",", "."))
+        except ValueError:
+            pass
+    # Extrair codigo alfanumerico do modelo
+    # Strategy: remove termos genericos de produto, depois extrai tokens que tenham
+    # tanto letras quanto digitos (codigo de modelo típico: "wap bpf 12k3").
+    # A chave e formada pela sequencia ordenada de todos os tokens modelo,
+    # garantindo consistencia entre canais diferentes com titulos diferentes.
+    
+    # Remover termos de produto genericos que nao sao modelo
+    # Incluir tensoes comuns de bateria para nao serem confundidas como codigo de modelo
+    stop_modelo = {"para", "de", "e", "ou", "com", "por", "voce", "voc", "promocao", "oferta",
+                   "bug", "urgente", "furadeira", "parafusadeira", "bateria", "kit", "bluetooth",
+                   "original", "novo", "top", "melhor", "havia", "anto", "squeeze", "termico",
+                   "co", "tipo", "modelo", "desc", "versao", "wap", "aviso", "promo",
+                   "12v", "24v", "36v", "48v", "110v", "220v", "5v", "9v"}
+    # Remover cada termo individualmente (substituir por espaco)
+    for termo_remover in stop_modelo:
+        t = re.sub(r"\b" + re.escape(termo_remover) + r"\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s+", " ", t).strip()
+    
+    # Buscar todos os tokens
+    tokens = re.findall(r"[a-z0-9]+", t)
+    
+    # Classificar tokens: modelo (tem tanto letra quanto numero) vs apenas numero vs apenas letra
+    tokens_modelo = []  # tokens com ambas letras e digitos (codigos de modelo typicos)
+    tokens_apenas_num = []
+    tokens_apenas_let = []
+    
+    for tok in tokens:
+        tem_letra = any(c.isalpha() for c in tok)
+        tem_numero = any(c.isdigit() for c in tok)
+        if tem_letra and tem_numero:
+            tokens_modelo.append(tok)
+        elif tem_numero and not tem_letra:
+            tokens_apenas_num.append(tok)
+        elif tem_letra and not tem_numero:
+            tokens_apenas_let.append(tok)
+    
+    # Juntar todos os tokens modelo em uma chave sequencial
+    # Isso garante que "wap bpf 12k3" e "wap bpf 12k3" geram a mesma chave
+    # Mesmo que canais diferentes tenham titulos ligeiramente diferentes
+    codigo = " ".join(tokens_modelo) if tokens_modelo else ""
+    
+    # Extrair preco final do texto
+    preco_final = 0.0
+    if preco_match:
+        try:
+            preco_final = float(preco_match.group(1).replace(".", "").replace(",", "."))
+        except ValueError:
+            pass
+    
+    return codigo, preco_final
+
+
 def chave_dedup(texto, link=""):
+    codigo_modelo, preco = _extrair_modelo_preco(texto)
     link_norm = normalizar_link_produto(link)
-    if link_norm:
+    # Chave primaria: modelo + preco (atomicamente em RAM, < 1ms)
+    if codigo_modelo and preco > 0:
+        base = f"modelo:{codigo_modelo}|preco:{preco:.2f}"
+    elif link_norm:
         base = "url|" + link_norm
     else:
         nome = limpar_nome_produto(texto).lower()

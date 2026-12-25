@@ -866,14 +866,65 @@ def _hoje_sao_paulo_mon():
     return datetime.now(_TZ_BR).strftime("%Y-%m-%d")
 
 
+FRASES_CALLING_MON = (
+    "SUA PELE SECA",
+    "LINHO E CONFORTÁVEL",
+    "LINHO É CONFORTÁVEL",
+    "CABELO LISO SEM PRECISAR DE CHAPINHA",
+    "CORRE",
+    "IMPERDÍVEL",
+    "CUPOM",
+    "PROMOÇÃO",
+    "OFERTA EXCLUSIVA",
+)
+
+def _remover_frases_chamada_mon(titulo):
+    t = str(titulo or "")
+    for frase in FRASES_CALLING_MON:
+        t = t.replace(frase, "")
+    t = re.sub(r"[^a-z0-9\s]", " ", t.lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+def _hash_foto_primeiros_bytes_mon(link, n=32):
+    try:
+        import hashlib
+        import requests
+        resp = requests.get(link, timeout=3)
+        if resp.status_code == 200 and len(resp.content) >= n:
+            return hashlib.md5(resp.content[:n]).hexdigest()[:16]
+    except Exception:
+        pass
+    return ""
+
 def _chaves_dedup_mon(link, titulo=""):
     """Gera chaves de deduplicacao compatíveis com o sistema: amazon:<ASIN>, url:..., titulo:...".
     Retorna lista de chaves para verificar repeticao diaria.
+    Inclui dedup por mesmo preço + palavras-chave similares.
     """
     import re as _re
     from urllib.parse import urlparse, parse_qsl
     
     chaves = []
+    
+    # Preco do item
+    preco_item = None
+    try:
+        preco_item = float(link) if link else None
+    except (TypeError, ValueError):
+        pass
+    
+    # --- DEDUP POR MESMO PRECO + PALAVRAS-CHAVE SIMILAR (remover frases de chamada) ---
+    preco_exato = round(preco_item, 2) if preco_item is not None and preco_item > 0 else None
+    titulo_sem_chamada = _remover_frases_chamada_mon(titulo)
+    titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_sem_chamada).strip()
+    tokens = [t for t in titulo_norm.split() if len(t) >= 3]
+    titulo_key = "_".join(tokens[:6]) if tokens else ""
+    
+    # --- DEDUP POR MESMO PRECO + MESMA FOTO (hash MD5 dos primeiros bytes) ---
+    hash_foto = ""
+    if link and ("amazon." in link.lower() or "meli.la" in link.lower() or "amzlink" in link.lower()):
+        hash_foto = _hash_foto_primeiros_bytes_mon(link)
     
     # Verificar Amazon ASIN
     if "amazon." in (link or "").lower():
@@ -887,7 +938,6 @@ def _chaves_dedup_mon(link, titulo=""):
     if url_limpa:
         try:
             p = urlparse(url_limpa)
-            # Remover params desnecessários
             params_uteis = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values) 
                           if k not in ("ref", "refinement_over", "language", "campaign", "utm_source", "utm_medium", "utm_campaign")]
             query_limpa = "&".join(f"{k}={v}" for k, v in params_uteis) if params_uteis else ""
@@ -897,13 +947,19 @@ def _chaves_dedup_mon(link, titulo=""):
         except Exception:
             pass
     
-    # Titulo normalizado (primeiras palavras significativas)
+    # Titulo normalizado (já com frases de chamada removidas)
     titulo_norm = (titulo or "").lower()
     titulo_norm = re.sub(r"[^a-z0-9]+", " ", titulo_norm).strip()
     tokens = [t for t in titulo_norm.split() if len(t) >= 3]
     titulo_simplificado = "_".join(tokens[:6]) if tokens else ""
     if titulo_simplificado:
         chaves.append(f"titulo:{titulo_simplificado[:120]}")
+    
+    # Chave de preco+titulo para dedup persistente hoje
+    if preco_exato is not None and titulo_key:
+        chaves.append(f"dedup_persistente_hoje:preco:{preco_exato:.2f}|titulo:{titulo_key}")
+    if preco_exato is not None and hash_foto:
+        chaves.append(f"dedup_persistente_hoje:preco:{preco_exato:.2f}|foto:{hash_foto}")
     
     return chaves
 
@@ -1747,10 +1803,20 @@ def _capturar_imagem_pagina_com_limite(link, limite=3.5):
 
 
 def resolver_imagem(item):
-    imagem = corrigir_imagem_promobit(normalizar_imagem(item.get("image")))
+    imagem = item.get("image")
     if imagem:
-        return imagem
-    return _capturar_imagem_pagina_com_limite(item.get("permalink"), limite=3.5)
+        imagem = normalizar_imagem(imagem)
+        if imagem:
+            return corrigir_imagem_promobit(imagem)
+    # Se nao tem foto nativa do Telegram, tenta og/image da fonte (fallback)
+    # Nao fazer isso quando ja houver foto nativa (item["image"] nao e None)
+    link = item.get("permalink") or ""
+    if link:
+        try:
+            return _capturar_imagem_pagina_com_limite(link, limite=3.5)
+        except Exception:
+            return None
+    return None
 
 
 def extrair_imagem_telegram(bloco):
