@@ -753,8 +753,8 @@ def _chave_dedup(item):
     
     # PRIORIDADE 2: chave de dedup persistente por preco (bloqueia 2x/3x mesmo com titulos diferentes)
     # So usado quando nao ha modelo identificavel extraido
-    if preco_exato is not None and titulo_key:
-        return f"dedup_persistente_hoje:preco:{preco_exato:.2f}|titulo:{titulo_key}"
+    if titulo_key:
+        return f"dedup_persistente_hoje:titulo:{titulo_key}"
     
     # URL limpa (remover params rastreamento)
     url_limpa = link
@@ -1690,10 +1690,10 @@ def _eh_cafe_consumivel_so_bug(texto):
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return False
-    if _so_bug_contem(t, _SO_BUG_TERMOS_CAFE_NAO_CONSUMIVEL):
-        return False
     tem_medida = re.search(r"(?<![a-z0-9])\d+(?:[,.]\d+)?\s*(?:g|kg|gramas?|ml|litros?)(?![a-z0-9])", t) is not None
     tem_forte = _so_bug_contem(t, _SO_BUG_TERMOS_CAFE_FORTES) or tem_medida
+    if not tem_forte and _so_bug_contem(t, _SO_BUG_TERMOS_CAFE_NAO_CONSUMIVEL):
+        return False
     if re.search(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])", t) and not tem_forte:
         return False
     if _so_bug_contem(t, _SO_BUG_TERMOS_ROUPA_CALCADO_BOLSA_MOVEL) and not tem_forte:
@@ -1707,7 +1707,7 @@ def _eh_cafe_consumivel_so_bug(texto):
     if _so_bug_contem(t, ("coffee",)) and not _so_bug_contem(t, ("coffee maker", "coffee machine")):
         return True
     if _so_bug_contem(t, ("capsula", "capsulas", "grao", "graos", "po", "soluvel", "moido", "torrado")) and _so_bug_contem(
-        t, ("cafe", "cafes", "nespresso", "dolce gusto", "tres coracoes", "coffee")
+        t, ("cafe", "cafes", "nespresso", "dolce gusto", "tres coracoes", "coffee", "cafeteira", "cafetes")
     ):
         return True
     if _so_bug_contem(t, ("cafe", "cafes")):
@@ -1852,7 +1852,7 @@ def _categoria_so_bug_ampliada(texto):
     if nome_grupo_novo:
         return nome_grupo_novo.lower().replace(" ", "_")
     if _eh_cafe_consumivel_so_bug(texto):
-        return "cafe_consumivel"
+        return "Cafeteira"
     if _eh_pet_so_bug(texto):
         return "pet"
     if _eh_dispositivo_optica_so_bug(texto):
@@ -2105,6 +2105,8 @@ def _validar_travas_e_bloqueios_impl(
         # Categorias SO_BUG sem bug real >= 60% sao bloqueadas (fail-closed)
         if _cat_sb == "brinquedo":
             return True, "SO_BUG:Brinquedos / Infantil"
+        if _cat_sb == "Cafeteira":
+            return True, "SO_BUG:Cafeteira"
         return True, f"so_bug_sem_bug_{_cat_sb}"
     # Produtos normais sem bug60: continuam para verificacoes abaixo
     # (já passaram dos tetos universais: teto_geral_4000, TV, perfume, A/C)
@@ -5172,19 +5174,20 @@ def reagrupar_palavras_picotadas(titulo, link=None):
 
 
 def sanitizar_titulo(texto):
-	t = str(texto or "")
-	t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
-	t = re.sub(r"\(\s*-\s*\d{1,3}\s*%\s*\)", "", t)
-	for _ in range(3):
-		t = re.sub(r"\(\s*\)", "", t)
-	t = re.sub(r"\[\s*\]", "", t)
-	t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
-	t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t)
-	t = re.sub(r"(?i)\s+DE\s+[\d.,]+\s*$", "", t)
-	t = re.sub(r"(?i)\s+POR\s+[\d.,]+\s*$", "", t)
-	t = re.sub(r"^(?:COR NOVA DO BAIXA PACE, no precinho )?", "", t)
-	t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
-	return t
+    t = str(texto or "")
+    t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
+    t = re.sub(r"\(\s*-\s*\d+%\s*\)", "", t)
+    for _ in range(3):
+        t = re.sub(r"\(\s*\)", "", t)
+        t = re.sub(r"\[\s*\]", "", t)
+        t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+        t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t.strip())
+        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    t = re.sub(r"\b(DE|POR)\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+    t = re.sub(r"^[A-ZÀ-Ú][^,]*,\s*no\s+precinho\s+", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+    return t
+
 
 
 def limpar_nome_produto(texto):
@@ -5482,7 +5485,31 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
         return True
     if _preco_simbolico_bug_valido(texto_original, preco):
         return True
-    return _desconto_real_bug_percentual(texto_original, preco, preco_antigo=preco_antigo) >= 80.0
+    pct = _desconto_real_bug_percentual(texto_original, preco, preco_antigo=preco_antigo)
+    if pct + 1e-9 >= 85.0:
+        try:
+            _atual_q, _orig_q = extrair_preco_atual_e_antigo(texto_original)
+        except Exception:
+            _atual_q, _orig_q = None, None
+        if _orig_q is not None and _atual_q is not None and (_orig_q - _atual_q) >= 150.0:
+            return True
+    if preco is not None and preco_antigo is not None:
+        try:
+            if float(preco_antigo) > float(preco):
+                drop = (float(preco_antigo) - float(preco)) / float(preco_antigo) * 100.0
+                if drop + 1e-9 >= 65.0:
+                    return True
+        except (TypeError, ValueError):
+            pass
+    try:
+        _atual_q2, _orig_q2 = extrair_preco_atual_e_antigo(texto_original)
+        if _atual_q2 is not None and _atual_q2 <= 0:
+            return True
+        if _orig_q2 is not None and _orig_q2 <= 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _promocao_geral_livre_ok(preco, preco_antigo):

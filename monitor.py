@@ -2319,18 +2319,20 @@ def sanitizar_titulo(texto):
 	t = str(texto or "")
 	for _ in range(3):
 		t = re.sub(r"\(\s*\)", "", t)
-	t = re.sub(r"\[\s*\]", "", t)
-	t = re.sub(r"(?i)\br\$\s*[0-9][0-9.,]*", " ", t)
-	t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
-	t = re.sub(r"(?i)(?:\s+|^)ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
-	t = re.sub(r"(?i)(?:\s+|^)ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\b\s*$", "", t).strip()
-	t = re.sub(r"(?i)\b(?:programe\s+e\s+poupe|cancele\s+quando+quiser|no\s+pix)\b.*$", "", t).strip()
-	t = re.sub(r"(?i)\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
-	t = re.sub(r"(?i)\s+DE\s+[\d.,]+\s*$", "", t)
-	t = re.sub(r"(?i)\s+POR\s+[\d.,]+\s*$", "", t)
-	t = re.sub(r"^(?:COR NOVA DO BAIXA PACE, no precinho )?", "", t)
+		t = re.sub(r"\[\s*\]", "", t)
+		t = re.sub(r"(?i)\br\$\s*[0-9][0-9.,]*", " ", t)
+		t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
+		t = re.sub(r"\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
+		t = re.sub(r"\b(?:ou\s+em\s+at[eé]|ou\s+em|em\s+at[eé])\b\s*$", "", t).strip()
+		t = re.sub(r"\b(?:programe\s+e\s+poupe|cancele\s+quando\s+quiser|no\s+pix)\b.*$", "", t).strip()
+		t = re.sub(r"\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
+		t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+	t = re.sub(r"\b(DE|POR)\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+	t = re.sub(r"\(\s*-\s*\d+%\s*\)", "", t)
+	t = re.sub(r"^[A-ZÀ-Ú][^,]*,\s*no\s+precinho\s+", "", t)
 	t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
 	return t
+
 
 def _linha_titulo_teaser_mon(linha):
     t = sanitizar_titulo(linha)
@@ -5922,10 +5924,10 @@ def _eh_cafe_consumivel_mon(texto):
     tn = _norm_so_bug_mon(texto)
     if not tn:
         return False
-    if _so_bug_contem_mon(tn, _SO_BUG_MON_CAFE_NAO_CONSUMIVEL):
-        return False
     tem_medida = re.search(r"(?<![a-z0-9])\d+(?:[,.]\d+)?\s*(?:g|kg|gramas?|ml|litros?)(?![a-z0-9])", tn) is not None
     tem_forte = _so_bug_contem_mon(tn, _SO_BUG_MON_CAFE_FORTES) or tem_medida
+    if not tem_forte and _so_bug_contem_mon(tn, _SO_BUG_MON_CAFE_NAO_CONSUMIVEL):
+        return False
     if re.search(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])", tn) and not tem_forte:
         return False
     if _so_bug_contem_mon(tn, _SO_BUG_MON_ROUPA_CALCADO_BOLSA_MOVEL) and not tem_forte:
@@ -5939,7 +5941,7 @@ def _eh_cafe_consumivel_mon(texto):
     if _so_bug_contem_mon(tn, ("coffee",)) and not _so_bug_contem_mon(tn, ("coffee maker", "coffee machine")):
         return True
     if _so_bug_contem_mon(tn, ("capsula", "capsulas", "grao", "graos", "po", "soluvel", "moido", "torrado")) and _so_bug_contem_mon(
-        tn, ("cafe", "cafes", "nespresso", "dolce gusto", "tres coracoes", "coffee")
+        tn, ("cafe", "cafes", "nespresso", "dolce gusto", "tres coracoes", "coffee", "cafeteira", "cafetes")
     ):
         return True
     if _so_bug_contem_mon(tn, ("cafe", "cafes")):
@@ -6109,7 +6111,7 @@ def _categoria_so_bug_ampliada_mon(texto):
     if _so_bug_contem_mon(tn, ("oculos", "óculos", "ray-ban", "gafes")):
         return "oculos"
     if _eh_cafe_consumivel_mon(texto):
-        return "cafe_consumivel"
+        return "Cafeteira"
     if _eh_pet_mon(texto):
         return "pet"
     if _eh_dispositivo_optica_mon(texto):
