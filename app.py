@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.9"
+BOT_VERSION = "v11.10"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -11660,7 +11660,20 @@ def _limpar_link_para_envio(url, origem=""):
                 _registrar_link_bloqueado(origem, direto, "pagina_indisponivel_404")
                 return ""
             return direto
-    host_orig = _host_url(u)
+    # Fallback: URL ja limpa/normalizada pode ser produto direto (ex.: Amazon com ?tag=...)
+    u_norm = normalizar_link_produto(u) or u
+    if u_norm and _eh_link_produto_direto(u_norm):
+        if _eh_url_mercadolivre(u_norm) and _mercadolivre_link_quebrado(u_norm):
+            _registrar_link_bloqueado(origem, u_norm, "pagina_indisponivel_404")
+            return ""
+        return u_norm
+    host_orig = _host_url(u_norm or u)
+    encurtadores_oficiais_preservar = {
+        "meli.la", "s.shopee.com.br", "amzn.to", "a.co", "shope.ee", "shp.ee",
+    }
+    if host_orig in encurtadores_oficiais_preservar or (host_orig and host_orig.endswith(".meli.la")):
+        # Copia e Cola Seguro: sem redirect resolvido, preserva link curto oficial original
+        return u_norm or u
     if _eh_host_encurtador_loja(host_orig):
         _registrar_link_bloqueado(origem, u, "bloqueado_link_nao_resolvido")
     elif (
