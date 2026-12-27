@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.10"
+BOT_VERSION = "v11.11"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -871,6 +871,40 @@ PRECO_MAX_PLACA_MAE = 220.0
 PRECO_MAX_RELOGIO_BUG = 350.0
 LIMIAR_DESCONTO_SO_BUG = 60.0
 
+# v11.11: aliases SO_BUG / MAX_PRECO solicitados (match por palavra/fronteira)
+SINONIMOS_LIQUIDIFICADOR_SO_BUG = (
+    "liquidificador", "liquidificadores", "blender", "copo de liquidificador",
+)
+SINONIMOS_PET_SO_BUG = (
+    "pet", "pets", "racao", "ração", "petisco", "caes", "cães", "cao", "cão",
+    "cachorro", "cachorros", "gato", "gatos", "felino", "canino",
+    "veterinario", "veterinário", "antiparasitario", "antiparasitário",
+    "antipulgas", "antipulga", "carrapaticida", "vermifugo", "vermífugo",
+    "nexgard", "bravecto", "simparic", "frontline", "advocate", "drontal",
+    "coleira", "arranhador", "areia higienica", "areia higiênica",
+    "tapete higienico", "tapete higiênico", "comedouro", "bebedouro pet",
+    "caminha pet", "shampoo pet", "biscoito cachorro", "osso cachorro",
+    "focinheira", "tablete mastigavel", "tablete mastigável",
+)
+SINONIMOS_JOIAS_MAX_PRECO = (
+    "joia", "joias", "semijoia", "semijoias", "semi-joia", "semi joia",
+    "bijuteria", "bijuterias", "pulseira", "bracelete", "colar", "gargantilha",
+    "pingente", "berloque", "brinco", "brincos", "anel", "aneis", "anéis",
+    "alianca", "aliança", "tornozeleira", "broche", "pandora", "vivara",
+    "rommanel", "swarovski", "monte carlo", "prata 925", "ouro 18k",
+    "banhado a ouro", "folheado a ouro",
+)
+MAX_PRECO_JOIAS_AFIN = 100.0
+
+def _eh_liquidificador_so_bug(texto):
+    return _so_bug_contem(_normalizar_para_termos_so_bug(texto), SINONIMOS_LIQUIDIFICADOR_SO_BUG)
+
+def _eh_pet_v11_so_bug(texto):
+    return _so_bug_contem(_normalizar_para_termos_so_bug(texto), SINONIMOS_PET_SO_BUG)
+
+def _eh_joias_afins_max_preco(texto):
+    return _so_bug_contem(_normalizar_para_termos_so_bug(texto), SINONIMOS_JOIAS_MAX_PRECO)
+
 # Sinônimos para categorias restritas em modo Só Bug (sem acentos/minúsculas)
 SINONIMOS_PLACA_MAE_SO_BUG = {
     "placa mae", "motherboard", "b450", "b550", "b650", "b850", "a520",
@@ -1478,7 +1512,8 @@ def _validar_anti_loop(texto="", origem="", canal="", titulo="", msg=None):
 
 
 def _desconto_bug_comprovado(texto, preco, preco_original=None):
-    """Retorna (eh_bug_60, pct, original, atual) com preco original e atual numericos validos."""
+    """Retorna (eh_bug_60, pct, original, atual) com preco original e atual numericos validos.
+    Regra: NAO confia em "De/Por" inflado do anuncio para confirmar bug; usa apenas preco_original estruturado/confirmado."""
     atual = None
     original = None
     try:
@@ -1492,30 +1527,21 @@ def _desconto_bug_comprovado(texto, preco, preco_original=None):
     except (TypeError, ValueError):
         original = None
     texto = str(texto or "")
-    if (atual is None or original is None) and texto:
+    # Sem preco original estruturado/confirmado, nao confirma bug por texto do anuncio.
+    if original is None:
+        if atual is None and texto:
+            try:
+                pc, _po = extrair_preco_atual_e_antigo(texto)
+                if pc is not None:
+                    atual = float(pc)
+            except Exception:
+                pass
+        return False, 0.0, original, atual
+    if atual is None and texto:
         try:
-            pc, po = extrair_preco_atual_e_antigo(texto)
-            if atual is None and pc is not None:
+            pc, _po = extrair_preco_atual_e_antigo(texto)
+            if pc is not None:
                 atual = float(pc)
-            if po is not None and (original is None or float(po) > original):
-                original = float(po)
-        except Exception:
-            pass
-    if texto and (original is None or atual is None):
-        try:
-            m = re.search(
-                r"de\s*:?\s*r\$\s*([0-9.,]+).{0,80}?(?:por|sai por|agora|caiu para)\s*:?\s*r\$\s*([0-9.,]+)",
-                texto,
-                re.IGNORECASE | re.DOTALL,
-            )
-            if m:
-                orig_m = _parse_brl(m.group(1))
-                atual_m = _parse_brl(m.group(2))
-                if orig_m and atual_m and orig_m > atual_m:
-                    if original is None or orig_m > original:
-                        original = float(orig_m)
-                    if atual is None:
-                        atual = float(atual_m)
         except Exception:
             pass
     if original is None or atual is None or original <= 0 or atual <= 0 or original <= atual:
@@ -2082,6 +2108,24 @@ def _validar_travas_e_bloqueios_impl(
             return False, None
     except Exception:
         pass
+
+    # v11.11: Joias e Afins - MAX_PRECO R$100 (precedencia: barra mesmo com desconto/BUG do anuncio)
+    if _eh_joias_afins_max_preco(texto_limpo):
+        if preco_para_travas is None or preco_para_travas > MAX_PRECO_JOIAS_AFIN + 1e-9:
+            return True, "ACIMA_TETO:Joias e Afins"
+        return False, "APROVADO_TETO:Joias e Afins"
+
+    # v11.11: Liquidificador - SO_BUG (substitui teto antigo)
+    if _eh_liquidificador_so_bug(texto_limpo):
+        if bug60 and preco_para_travas is not None and preco_para_travas > 0:
+            return False, "APROVADO_BUG:Liquidificador"
+        return True, "SO_BUG:Liquidificador"
+
+    # v11.11: Itens de Pet - SO_BUG (substitui bloqueio total antigo)
+    if _eh_pet_v11_so_bug(texto_limpo):
+        if bug60 and preco_para_travas is not None and preco_para_travas > 0:
+            return False, "APROVADO_BUG:Itens de Pet"
+        return True, "SO_BUG:Itens de Pet"
 
     # 3) MODO SO_BUG: exige bug real comprovado >= 60% (sem piso por preco baixo)
     # Produtos normais (fora de SO_Bug categories) ja passaram pelos tetos universais acima
@@ -2874,6 +2918,9 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Garrafa / Copo / Coqueteleira", "modo": "bug"},
     {"termo": "Fechadura", "modo": "bug"},
     {"termo": "Peças Auto / Moto / Caminhão", "modo": "bug"},
+    {"termo": "Liquidificador", "modo": "bug"},
+    {"termo": "Itens de Pet", "modo": "bug"},
+    {"termo": "Joias e Afins", "modo": "ate", "valor": 100.0},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},
@@ -5434,7 +5481,7 @@ def _eh_anuncio_multiopcao(texto):
 
 
 def _desconto_real_bug_percentual(texto, preco, preco_antigo=None):
-    """Condicao C: desconto real comprovado por preco antigo/atual do post."""
+    """Condicao C: desconto real comprovado APENAS por preco antigo confirmado/estruturado (nao por 'De:' do anuncio)."""
     if preco is None or _eh_anuncio_multiopcao(texto):
         return 0.0
     try:
@@ -5451,22 +5498,7 @@ def _desconto_real_bug_percentual(texto, preco, preco_antigo=None):
                 referencias.append(v)
         except (TypeError, ValueError):
             pass
-    try:
-        _atual_q, antigo_q = extrair_preco_atual_e_antigo(texto)
-        if antigo_q is not None:
-            v = float(antigo_q)
-            if v > p:
-                referencias.append(v)
-    except Exception:
-        pass
-    if not referencias:
-        try:
-            for _pos, v in _extrair_todos_precos(texto):
-                v = float(v)
-                if v > p:
-                    referencias.append(v)
-        except Exception:
-            pass
+    # Nao extrai referencia de "De/Por" do texto/anuncio (evita falso bug por preco inflado).
     if not referencias:
         return 0.0
     ref = max(referencias)

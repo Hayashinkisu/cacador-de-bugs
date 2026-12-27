@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.10"
+BOT_VERSION = "v11.11"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -393,6 +393,9 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Garrafa / Copo / Coqueteleira", "modo": "bug"},
     {"termo": "Fechadura", "modo": "bug"},
     {"termo": "Peças Auto / Moto / Caminhão", "modo": "bug"},
+    {"termo": "Liquidificador", "modo": "bug"},
+    {"termo": "Itens de Pet", "modo": "bug"},
+    {"termo": "Joias e Afins", "modo": "ate", "valor": 100.0},
     {"termo": "livro", "modo": "ate", "valor": 0.0},
     {"termo": "livros", "modo": "ate", "valor": 0.0},
     {"termo": "ebook", "modo": "ate", "valor": 0.0},
@@ -5758,6 +5761,28 @@ def _kabum_termo_combina(termo, texto_norm):
 
 LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
 PRECO_MAX_RELOGIO_BUG_MON = 350.0
+# v11.11
+MAX_PRECO_JOIAS_AFIN_MON = 100.0
+SINONIMOS_LIQUIDIFICADOR_SO_BUG_MON = ("liquidificador","liquidificadores","blender","copo de liquidificador")
+SINONIMOS_PET_SO_BUG_MON = (
+    "pet","pets","racao","ração","petisco","caes","cães","cao","cão","cachorro","cachorros","gato","gatos","felino","canino",
+    "veterinario","veterinário","antiparasitario","antiparasitário","antipulgas","antipulga","carrapaticida","vermifugo","vermífugo",
+    "nexgard","bravecto","simparic","frontline","advocate","drontal","coleira","arranhador","areia higienica","areia higiênica",
+    "tapete higienico","tapete higiênico","comedouro","bebedouro pet","caminha pet","shampoo pet","biscoito cachorro","osso cachorro",
+    "focinheira","tablete mastigavel","tablete mastigável",
+)
+SINONIMOS_JOIAS_MAX_PRECO_MON = (
+    "joia","joias","semijoia","semijoias","semi-joia","semi joia","bijuteria","bijuterias","pulseira","bracelete","colar","gargantilha",
+    "pingente","berloque","brinco","brincos","anel","aneis","anéis","alianca","aliança","tornozeleira","broche","pandora","vivara",
+    "rommanel","swarovski","monte carlo","prata 925","ouro 18k","banhado a ouro","folheado a ouro",
+)
+def _eh_liquidificador_so_bug_mon(texto):
+    return _so_bug_contem_mon(_norm_so_bug_mon(texto), SINONIMOS_LIQUIDIFICADOR_SO_BUG_MON)
+def _eh_pet_so_bug_mon(texto):
+    return _so_bug_contem_mon(_norm_so_bug_mon(texto), SINONIMOS_PET_SO_BUG_MON)
+def _eh_joias_afins_max_preco_mon(texto):
+    return _so_bug_contem_mon(_norm_so_bug_mon(texto), SINONIMOS_JOIAS_MAX_PRECO_MON)
+
 
 # v10.7: 2 gatilhos independentes para itens SO_BUG
 PISO_ERRO_OBVIO_RELOGIO_MON = 30.0
@@ -6189,18 +6214,18 @@ def _categoria_so_bug_ampliada_mon(texto):
 
 
 def _desconto_bug_comprovado_mon(titulo, preco, preco_original=None):
-    """Retorna percentual de desconto apenas com preco original e atual numericos validos."""
+    """Retorna percentual de desconto apenas com preco original e atual numericos validos.
+    Regra: NAO confia em "De/Por" inflado do anuncio para confirmar bug; usa apenas preco_original estruturado/confirmado."""
     p = para_numero(preco)
     orig = para_numero(preco_original)
-    if orig is None and titulo:
+    if p is None and titulo:
         try:
             _pc, _po = preco_e_original(str(titulo))
-            if _po is not None and para_numero(_po) is not None:
-                orig = float(para_numero(_po))
             if (p is None or p <= 0) and _pc is not None and para_numero(_pc) is not None:
                 p = float(para_numero(_pc))
         except Exception:
             pass
+    # Sem preco original estruturado/confirmado, nao confirma bug por texto do anuncio.
     if p is None or orig is None or p <= 0 or orig <= 0 or orig <= p:
         return 0.0
     return ((orig - p) / orig) * 100.0
@@ -6478,6 +6503,26 @@ def _validar_travas_e_bloqueios_legado_mon(
                         return False, None
     except Exception:
         pass
+
+    # v11.11: Joias e Afins - MAX_PRECO R$100 (precedencia sobre desconto/BUG do anuncio)
+    if _eh_joias_afins_max_preco_mon(texto_full):
+        if p is None or p > MAX_PRECO_JOIAS_AFIN_MON + 1e-9:
+            return True, "ACIMA_TETO:Joias e Afins"
+        return False, "APROVADO_TETO:Joias e Afins"
+
+    # v11.11: Liquidificador - SO_BUG
+    if _eh_liquidificador_so_bug_mon(texto_full):
+        _ok_g2_liq_mon, _ = _gatilho2_bug_cadastro_mon(texto_full, p, preco_original, categoria="liquidificador", **_g2_kwargs_mon)
+        if ok60 or _ok_g2_liq_mon:
+            return False, "APROVADO_BUG:Liquidificador"
+        return True, "SO_BUG:Liquidificador"
+
+    # v11.11: Itens de Pet - SO_BUG
+    if _eh_pet_so_bug_mon(texto_full):
+        _ok_g2_pet_mon, _ = _gatilho2_bug_cadastro_mon(texto_full, p, preco_original, categoria="pet", **_g2_kwargs_mon)
+        if ok60 or _ok_g2_pet_mon:
+            return False, "APROVADO_BUG:Itens de Pet"
+        return True, "SO_BUG:Itens de Pet"
 
     # v10.7: 2 gatilhos independentes para itens SO_BUG
     ok60 = p is not None and p > 0 and (
