@@ -1,7 +1,13 @@
 {
+  "fontes": ["promobit", "telegram", "pichau", "terabyte", "casas_bahia", "ponto", "extra", "fast_shop", "nike", "adidas", "netshoes", "centauro"],
+  "bot_version": "v11.6",
   "preco_maximo": 4000,
+  "preco_maximo_notebook": 5000,
   "preco_minimo": 1,
-  "preco_maximo_loq": 4300,
+  "desconto_minimo_percentual": 0,
+  "preco_original_minimo": 0,
+  "preco_minimo_seguranca": 10,
+  "preco_maximo_loq": 5000,
   "bug_extremo_preco_min": 0.0,
   "bug_extremo_preco_max": 150,
   "bug_extremo_ml_preco_max": 120,
@@ -22,15 +28,15 @@
   "palavras_bug": [
     "bug",
     "bugou",
-    "erro de pre?o",
+    "erro de preço",
     "erro de preco",
     "erro no site",
-    "pre?o errado",
+    "preço errado",
     "preco errado",
     "surreal",
-    "de gra?a",
+    "de graça",
     "de graca",
-    "imperd?vel",
+    "imperdível",
     "imperdivel"
   ],
   "palavras_alto_valor": [
@@ -46,16 +52,16 @@
     "smartphone",
     "celular",
     "geladeira",
-    "fog?o",
+    "fogão",
     "fogao",
     "lavadora",
-    "m?quina de lavar",
+    "máquina de lavar",
     "maquina de lavar",
     "ar condicionado",
     "sofa",
-    "sof?",
+    "sofá",
     "cama",
-    "colch?o",
+    "colchão",
     "colchao",
     "mesa",
     "cadeira gamer",
@@ -65,18 +71,29 @@
     "air fryer",
     "micro-ondas",
     "microondas",
-    "placa de v?deo",
+    "placa de vídeo",
     "placa de video",
     "processador",
     "ssd 1tb",
     "ssd 2tb",
     "tablet",
-    "ipad"
+    "ipad",
+    "discos de vinil",
+    "vinil",
+    "lp",
+    "filamento 3d",
+    "filamento pla",
+    "filamento abs",
+    "filamento petg",
+    "filamento tpu",
+    "filamento 1,75mm",
+    "filamento 1.75mm",
+    "voolt3d"
   ],
   "palavras_proibidas": [
     "capa",
     "capinha",
-    "pel?cula",
+    "película",
     "pelicula",
     "adesivo",
     "cabo",
@@ -89,7 +106,7 @@
     "suporte",
     "teclado",
     "mouse",
-    "mem?ria",
+    "memória",
     "memoria",
     "ssd",
     "bateria",
@@ -98,19 +115,19 @@
     "usado",
     "cooler",
     "puxador",
-    "dobradi?a",
+    "dobradiça",
     "dobradica",
-    "rod?zio",
+    "rodízio",
     "rodizio",
     "borracha",
     "filtro",
-    "pe?a",
+    "peça",
     "peca"
   ],
   "palavras_proibidas_bug_extremo": [
     "capa",
     "capinha",
-    "pel?cula",
+    "película",
     "pelicula",
     "adesivo",
     "cabo",
@@ -118,21 +135,42 @@
     "controle remoto",
     "parafuso",
     "puxador",
-    "dobradi?a",
+    "dobradiça",
     "dobradica",
-    "rod?zio",
+    "rodízio",
     "rodizio",
     "borracha",
     "filtro"
   ],
-  "canais_telegram": [
+"canais_telegram": [
+    "souzzatechpromos",
+    "PoisonPromos",
+    "lobaopromo",
+    "promocoes para pobres",
+    "xetdaspromocoes",
+    "ofertasbenevides",
+    "uaiquepromo",
+    "Ofertas Gerais",
+    "DAN TECH - Promocoes",
+    "laPromotion",
+    "ofertaperfeita",
+    "PromosDay - Promocoes",
+    "SamuelF3lipePromo",
+    "cuponscombenevides",
+    "PROMO TECH CHAT",
+    "PROMO - Tech Exclusivas BR",
+    "cpromos",
+    "PC do Rafa - Ofertas",
+    "Santostecpromo",
+    "paradoxopromos",
+    "[CANAL] PromoTop",
+    "cupomdashopee",
+    "cuponsdasho",
     "bugsepromos",
     "leedpromocoes",
     "sharkdaspromo",
-    "ofertaperfeita",
-    "alertashark_bot",
     "https://t.me/+Dr5KrI3MH4g1ZmVh"
-  ],
+],
   "ml_categorias_bug": [
     "MLB1574",
     "MLB1652",
@@ -140,5 +178,74 @@
     "MLB1002",
     "MLB1055",
     "MLB5726"
-  ]
+  ],
+  "ml_categorias_cobertura": [
+    {
+      "id": "MLB1000",
+      "nome": "Eletrônicos"
+    },
+    {
+      "id": "MLB1648",
+      "nome": "Informática/Hardware"
+    },
+    {
+      "id": "MLB1051",
+      "nome": "Celulares"
+    },
+    {
+      "id": "MLB5726",
+      "nome": "Eletrodomésticos"
+    },
+    {
+      "id": "MLB1574",
+      "nome": "Casa/Decoração"
+    },
+    {
+      "id": "MLB1367",
+      "nome": "Ferramentas/Construção"
+    },
+    {
+      "id": "MLB1144",
+      "nome": "Games"
+    },
+    {
+      "id": "MLB1276",
+      "nome": "Esportes"
+    }
+  ],
+  "ml_ofertas_filtro": "10-100",
+  "ml_offset_max": 1000,
+  "kabum_categorias_cobertura": [
+    {
+      "nome": "Hardware",
+      "slug": "hardware"
+    },
+    {
+      "nome": "Periféricos",
+      "slug": "perifericos"
+    },
+    {
+      "nome": "Monitores",
+      "slug": "computadores/monitores"
+    },
+    {
+      "nome": "Gamer",
+      "slug": "espaco-gamer"
+    },
+    {
+      "nome": "Smart Home",
+      "slug": "smart-home"
+    },
+    {
+      "nome": "Open Box",
+      "slug": "hardware",
+      "open_box": true,
+      "facet_filters": "eyJoYXNfb3Blbl9ib3giOlsidHJ1ZSJdfQ%3D%3D"
+    }
+  ],
+  "kabum_categorias_por_ciclo": 2,
+  "kabum_page_size": 20,
+  "kabum_pagina_max": 6,
+  "queda_original_price_ratio_min": 1.15
 }
+
