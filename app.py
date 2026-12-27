@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.8"
+BOT_VERSION = "v11.9"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -5473,7 +5473,7 @@ def _desconto_real_bug_percentual(texto, preco, preco_antigo=None):
     return ((ref - p) / ref) * 100.0 if ref > 0 else 0.0
 
 
-def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
+def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None, preco_antigo_confirmado=False):
     """Unico criterio para o selo de BUG: condicao A, B ou C, nunca palavras soltas."""
     texto_original = str(texto or "")
     if preco is None:
@@ -5493,7 +5493,7 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
             _atual_q, _orig_q = None, None
         if _orig_q is not None and _atual_q is not None and (_orig_q - _atual_q) >= 150.0:
             return True
-    if preco is not None and preco_antigo is not None:
+    if preco_antigo_confirmado and preco is not None and preco_antigo is not None:
         try:
             if float(preco_antigo) > float(preco):
                 drop = (float(preco_antigo) - float(preco)) / float(preco_antigo) * 100.0
@@ -5506,6 +5506,18 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None):
         if _atual_q2 is not None and _atual_q2 <= 0:
             return True
         if _orig_q2 is not None and _orig_q2 <= 0:
+            return True
+        # Preco absurdo: produto de alto valor com preco claramente errado
+        _p_abs = float(preco) if preco is not None else (_atual_q2 if _atual_q2 is not None else None)
+        _t_abs = _normalizar_para_termos(texto_original)
+        _cats_alto = ("notebook", "laptop", "pc gamer", "computador", "desktop",
+                      "tv", "televisao", "smart tv", "geladeira", "refrigerador", "freezer",
+                      "celular", "smartphone", "iphone", "console", "playstation", "ps5", "ps4",
+                      "xbox", "nintendo switch", "ar condicionado", "ar-condicionado")
+        _eh_alto_valor = any(c in _t_abs for c in _cats_alto)
+        if _p_abs is not None and _eh_alto_valor and 0 < _p_abs <= 300.0:
+            return True
+        if _p_abs is not None and _orig_q2 is not None and _orig_q2 >= 150.0 and 0 < _p_abs <= 15.0:
             return True
     except Exception:
         pass
@@ -9218,8 +9230,11 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
     canal_nome = _nome_canal(canal, origem)
     rotulo_origem = "Fonte" if str(canal_nome).lower().startswith("fonte:") else "Canal"
 
+    _preco_hist = preco_anterior_produto if (preco_anterior_produto is not None and preco is not None and preco_anterior_produto > preco) else None
     eh_alerta_bug = (not vip_notebook) and _eh_bug_real_para_titulo(
-        texto_original, preco, preco_antigo=preco_antigo
+        texto_original, preco,
+        preco_antigo=_preco_hist if _preco_hist is not None else preco_antigo,
+        preco_antigo_confirmado=(_preco_hist is not None),
     )
     bug60, desconto_pct, preco_orig_bug, preco_atual_bug = _desconto_bug_comprovado(
         texto_original, preco, preco_antigo if preco_antigo is not None else preco_anterior_produto
