@@ -1732,6 +1732,8 @@ def _eh_cafe_bloqueio_total(texto):
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return False
+    if "cafeteira" in t:
+        return False
     # Excecao unica: cor cafe em roupa/calcado/bolsa/movel sem termo de alimento/bebida.
     padrao_cor = re.compile(r"(?<![a-z0-9])(?:cor(?:\s+de)?|marrom|tom)\s+cafe(?![a-z0-9])")
     tem_cor_cafe = padrao_cor.search(t) is not None
@@ -4107,8 +4109,19 @@ def _num_br_valido(bruto, tem_rs=False):
     return True
 
 
+def _limpar_linhas_nao_preco(texto):
+    linhas_ok = []
+    kw_ignorar = ("cupom", "ative o cupom", "off", "%", "frete", "1a compra", "1ª compra", "primeira compra", "parcel", "10x", "12x", "juros")
+    for linha in str(texto or "").splitlines():
+        ll = linha.lower()
+        if any(k in ll for k in kw_ignorar):
+            continue
+        linhas_ok.append(linha)
+    return "\n".join(linhas_ok)
+
+
 def _extrair_todos_precos(texto):
-    t = _remover_ruido_preco(texto)
+    t = _remover_ruido_preco(_limpar_linhas_nao_preco(texto))
     precos = []
     vistos = set()
 
@@ -4124,43 +4137,26 @@ def _extrair_todos_precos(texto):
         if not _num_br_valido(bruto, tem_rs=True):
             continue
         _add(m.start(1), _parse_brl(bruto))
-    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{1,2}|[0-9]+"
-    for m in re.finditer(
-        rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de|valor|pre[cç]o|no\s+pix)\s*:?\s*({num_sem_rs})",
-        t,
-    ):
-        antes = t[max(0, m.start()-15):m.start()].lower()
-        if re.search(r"\d+\s*x\s*$", antes):
-            continue
-        bruto = m.group(1)
-        if not _num_br_valido(bruto, tem_rs=False):
-            continue
-        _add(m.start(1), _parse_brl(bruto))
-    for m in re.finditer(rf"(?i)(?<![\d.,])({num_sem_rs})\s*(?:à|a)\s*vista", t):
-        bruto = m.group(1)
-        if not _num_br_valido(bruto, tem_rs=False):
-            continue
-        _add(m.start(1), _parse_brl(bruto))
     precos.sort(key=lambda x: x[0])
     return precos
 
 
 def extrair_preco_atual_e_antigo(texto):
-    """Retorna (atual, antigo) apenas quando houver comparacao explicita de preco."""
-    t = _remover_ruido_preco(texto)
+    """Retorna (atual, antigo) apenas quando houver comparacao explicita com R$."""
+    t = _remover_ruido_preco(_limpar_linhas_nao_preco(texto))
     num = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{1,2}|[0-9]+"
     orig_val = None
     orig_pos = None
-    m_orig = re.search(rf"(?i)\b(?:de|era|antes|original|riscado)\s*:?\s*(?:r\$\s*)?({num})", t)
-    if m_orig and _num_br_valido(m_orig.group(1), tem_rs=False):
+    m_orig = re.search(rf"(?i)\b(?:de|era|antes|original|riscado)\s*:?\s*(?:R\$|BRL)\s*({num})", t)
+    if m_orig and _num_br_valido(m_orig.group(1), tem_rs=True):
         orig_val = _parse_brl(m_orig.group(1))
         orig_pos = m_orig.start(1)
     cur_val = None
     m_cur = re.search(
-        rf"(?i)\b(?:por|sai\s+por|fica\s+por|agora|caiu\s+para|apenas|no\s+pix|à\s*vista|a\s*vista|valor|pre[cç]o)\s*:?\s*(?:r\$\s*)?({num})",
+        rf"(?i)\b(?:por|sai\s+por|fica\s+por|agora|caiu\s+para|apenas|no\s+pix|à\s*vista|a\s*vista|valor|pre[cç]o)\s*:?\s*(?:R\$|BRL)\s*({num})",
         t,
     )
-    if m_cur and _num_br_valido(m_cur.group(1), tem_rs=False):
+    if m_cur and _num_br_valido(m_cur.group(1), tem_rs=True):
         cur_val = _parse_brl(m_cur.group(1))
     if orig_val is not None and cur_val is not None and orig_val > cur_val:
         return cur_val, orig_val
@@ -5167,6 +5163,8 @@ def reagrupar_palavras_picotadas(titulo, link=None):
 
 def sanitizar_titulo(texto):
     t = str(texto or "")
+    t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
+    t = re.sub(r"\(\s*-\s*\d{1,3}\s*%\s*\)", "", t)
     for _ in range(3):
         t = re.sub(r"\(\s*\)", "", t)
         t = re.sub(r"\[\s*\]", "", t)
@@ -5808,8 +5806,10 @@ def normalizar_link_produto(link):
             path = path_amz
             host_sem_www = "amazon.com.br"
         if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
-            # v10.9: preserva a URL real do Mercado Livre (nunca monta /p/MLB a mao).
+            # v11.8: remove 100% da query string (?searchVariation=...) e fragmentos (#).
             path = re.sub(r"/+$", "", path) or "/"
+            scheme = (parts.scheme or "https").lower()
+            return urlunsplit((scheme, host_sem_www, path, "", ""))
         if "aliexpress" in host_sem_www:
             m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", path, flags=re.IGNORECASE)
             if m_ali:
@@ -6599,7 +6599,7 @@ def _dedup_fmt_preco(valor):
 
 def aplicar_tag_baixou_preco(legenda, preco_anterior, preco_atual):
     corpo = str(legenda or "")
-    if "BAIXOU DE PREÇO HEIMM" in corpo:
+    if "BAIXOU DE PREÇO HEIMM" in corpo or "ALERTA DE BUG ENCONTRADO" in corpo or "OFERTA ENCONTRADA" in corpo:
         return corpo
     topo = TAG_BAIXOU_PRECO
     try:
@@ -10625,7 +10625,9 @@ def _eh_link_produto_direto(url):
         if _eh_link_social_intermediario(url):
             return False
         host = _host_url(url)
-        if not host or _dominio_ignorado_oferta(host) or not _host_loja_permitida(host):
+        if not host or _dominio_ignorado_oferta(host):
+            return False
+        if not (_host_loja_permitida(host) or host == "eudora.com.br" or host.endswith(".eudora.com.br")):
             return False
         if "shopeemobile" in host or "trackingsdk" in host:
             return False
@@ -10642,9 +10644,9 @@ def _eh_link_produto_direto(url):
         if host.endswith("mercadolivre.com.br") or host == "mercadolivre.com" or host.endswith(".mercadolivre.com"):
             if host.startswith("produto.") and "mlb" in path:
                 return True
-            if path.startswith("/p/") or "/p/mlb" in path:
+            if path.startswith("/p/") or "/p/mlb" in path or path.startswith("/up/"):
                 return True
-            return re.search(r"/mlb-?\d+", path) is not None
+            return re.search(r"/(?:up/)?mlbu?-?\d+", path) is not None
         if host.endswith("amazon.com.br") or host == "amazon.com" or host.endswith(".amazon.com"):
             return re.search(r"/(?:dp|gp/product|gp/aw/d)/[a-z0-9]{10}(?:/|$)", path) is not None
         if host.endswith("shopee.com.br"):
@@ -12754,8 +12756,16 @@ def _extrair_itens_hardmob_rss(xml_texto, max_items=40):
     return itens
 
 
+_HARDMOB_BACKOFF = {"until": 0.0, "step": 0}
+_HARDMOB_BACKOFF_STEPS = (300, 900, 1800, 3600)
+
+
 def buscar_hardmob(max_items=40):
+    agora = time.time()
+    if agora < _HARDMOB_BACKOFF["until"]:
+        return []
     itens = []
+    teve_403 = False
     for url_hardmob in (
         "https://www.hardmob.com.br/forums/407-Promocoes",
         "https://www.hardmob.com.br/forums/407-Promo%C3%A7%C3%B5es",
@@ -12771,8 +12781,12 @@ def buscar_hardmob(max_items=40):
                     _texto_html_resposta_v6(r), "https://www.hardmob.com.br", max_items=max_items
                 )
                 if itens:
+                    _HARDMOB_BACKOFF["until"] = 0.0
+                    _HARDMOB_BACKOFF["step"] = 0
                     break
             else:
+                if getattr(r, "status_code", 0) == 403:
+                    teve_403 = True
                 log.warning("Hardmob HTTP %s (%s)", getattr(r, "status_code", "?"), url_hardmob)
         except Exception as e:
             log.warning("Falha Hardmob: %s", e)
@@ -12789,12 +12803,21 @@ def buscar_hardmob(max_items=40):
             if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
                 itens = _extrair_itens_hardmob_rss(_texto_html_resposta_v6(r), max_items=max_items)
                 if itens:
+                    _HARDMOB_BACKOFF["until"] = 0.0
+                    _HARDMOB_BACKOFF["step"] = 0
                     log.info("Hardmob RSS fallback: %d item(ns) extraido(s)", len(itens))
             else:
+                if getattr(r, "status_code", 0) == 403:
+                    teve_403 = True
                 log.warning("Hardmob RSS HTTP %s", getattr(r, "status_code", "?"))
         except Exception as e:
             log.warning("Falha Hardmob RSS: %s", e)
-    log.info("Hardmob: %d item(ns) extraido(s)", len(itens))
+    if teve_403 and not itens:
+        idx = min(_HARDMOB_BACKOFF["step"], len(_HARDMOB_BACKOFF_STEPS) - 1)
+        espera = _HARDMOB_BACKOFF_STEPS[idx]
+        _HARDMOB_BACKOFF["until"] = time.time() + espera
+        _HARDMOB_BACKOFF["step"] = min(idx + 1, len(_HARDMOB_BACKOFF_STEPS) - 1)
+        log.warning("Hardmob backoff 403 ativo por %ds.", espera)
     return itens
 
 

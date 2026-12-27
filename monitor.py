@@ -2075,6 +2075,17 @@ def _remover_preco_unitario(texto):
     return t
 
 
+def _limpar_linhas_nao_preco_mon(texto):
+    linhas_ok = []
+    kw_ignorar = ("cupom", "ative o cupom", "off", "%", "frete", "1a compra", "1ª compra", "primeira compra", "parcel", "10x", "12x", "juros")
+    for linha in str(texto or "").splitlines():
+        ll = linha.lower()
+        if any(k in ll for k in kw_ignorar):
+            continue
+        linhas_ok.append(linha)
+    return "\n".join(linhas_ok)
+
+
 def precos_texto(texto):
     mod = _MOD_DEDUP_UNICO
     if hasattr(mod, "_extrair_todos_precos"):
@@ -2082,20 +2093,11 @@ def precos_texto(texto):
             return [v for _, v in mod._extrair_todos_precos(texto) if v is not None and v > 0]
         except Exception:
             pass
-    normal = _remover_preco_unitario(normalizar(texto))
+    normal = _remover_preco_unitario(normalizar(_limpar_linhas_nao_preco_mon(texto)))
     achados = re.findall(
         r"(?:r\$|brl)\s*([0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+(?:,[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)",
         normal,
     )
-    num_sem_rs = r"[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|[0-9]+,[0-9]{1,2}|[0-9]+"
-    for m in re.finditer(
-        rf"(?i)(?<![a-z0-9])(?:por|sai\s+por|fica\s+por|apenas|a\s*vista|à\s*vista|agora|caiu\s+para|de|valor|pre[cç]o|no\s+pix)\s*:?\s*({num_sem_rs})",
-        normal,
-    ):
-        antes = normal[max(0, m.start()-15):m.start()]
-        if re.search(r"\d+\s*x\s*$", antes):
-            continue
-        achados.append(m.group(1))
     valores = []
     vistos = set()
     for achado in achados:
@@ -2116,9 +2118,9 @@ def preco_e_original(texto):
             return mod.extrair_preco(texto), original
         except Exception:
             pass
-    normal = _remover_preco_unitario(normalizar(texto))
+    normal = _remover_preco_unitario(normalizar(_limpar_linhas_nao_preco_mon(texto)))
     encontrado = re.search(
-        r"de\s*:?\s*r?\$?\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*r?\$?\s*([0-9.,]+)",
+        r"de\s*:?\s*(?:r\$|brl)\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*(?:r\$|brl)\s*([0-9.,]+)",
         normal,
         re.DOTALL,
     )
