@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.7"
+BOT_VERSION = "v11.8"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -4206,6 +4206,11 @@ def extrair_preco_atual_e_antigo(texto):
         atual = _parse_brl(m6.group(2))
         if antigo is not None and atual is not None and antigo > atual:
             return atual, antigo
+    if cur_val is not None:
+        return (cur_val, None)
+    todos_f = _extrair_todos_precos(t)
+    if todos_f:
+        return (todos_f[0][1], None)
     return (None, None)
 
 
@@ -12787,10 +12792,12 @@ def buscar_hardmob(max_items=40):
             else:
                 if getattr(r, "status_code", 0) == 403:
                     teve_403 = True
+                    log.warning("Hardmob HTTP %s (%s)", getattr(r, "status_code", "?"), url_hardmob)
+                    break
                 log.warning("Hardmob HTTP %s (%s)", getattr(r, "status_code", "?"), url_hardmob)
         except Exception as e:
             log.warning("Falha Hardmob: %s", e)
-    if not itens:
+    if not itens and not teve_403:
         try:
             r = requests.get(
                 "https://www.hardmob.com.br/forums/external.php?type=RSS2&forumids=407",
