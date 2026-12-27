@@ -2129,10 +2129,13 @@ def preco_e_original(texto):
         preco = converter_preco_br(encontrado.group(2))
         if original is not None and preco is not None and original > preco:
             return preco, original
+    m_price = re.search(r"(?i)\br\$\s*([0-9.,]+)", normal)
+    if m_price and preco is None:
+        preco = converter_preco_br(m_price.group(1))
     valores = precos_texto(texto)
     if valores:
         return valores[0], None
-    return None, None
+    return preco, None
 
 
 def desconto_de_texto(texto):
@@ -2313,18 +2316,21 @@ def _cancelar_cola_segura_ram_mon(reserva):
 
 
 def sanitizar_titulo(texto):
-    t = str(texto or "")
-    for _ in range(3):
-        t = re.sub(r"\(\s*\)", "", t)
-        t = re.sub(r"\[\s*\]", "", t)
-        t = re.sub(r"(?i)\br\$\s*[0-9][0-9.,]*", " ", t)
-        t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
-        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
-        t = re.sub(r"(?i)\b(?:ou\s+em\s+at[eé]|ou\s+em|em\s+at[eé])\b\s*$", "", t).strip()
-        t = re.sub(r"(?i)\b(?:programe\s+e\s+poupe|cancele\s+quando\s+quiser|no\s+pix)\b.*$", "", t).strip()
-        t = re.sub(r"(?i)\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
-        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
-    return t
+	t = str(texto or "")
+	for _ in range(3):
+		t = re.sub(r"\(\s*\)", "", t)
+	t = re.sub(r"\[\s*\]", "", t)
+	t = re.sub(r"(?i)\br\$\s*[0-9][0-9.,]*", " ", t)
+	t = re.sub(r"(?i)\bfrete\s+gr[ao]tis\s*$", "", t.strip())
+	t = re.sub(r"(?i)(?:\s+|^)ou\s+em\s+at[eé]\s*(?:\d+\s*x)?|ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\s*(?:\d+\s*x)?|em\s+at[eé]|ou\s+em)\b.*$", "", t).strip()
+	t = re.sub(r"(?i)(?:\s+|^)ou\s+em\s*(?:\d+\s*x)?|em\s+at[eé]\b\s*$", "", t).strip()
+	t = re.sub(r"(?i)\b(?:programe\s+e\s+poupe|cancele\s+quando+quiser|no\s+pix)\b.*$", "", t).strip()
+	t = re.sub(r"(?i)\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
+	t = re.sub(r"(?i)\s+DE\s+[\d.,]+\s*$", "", t)
+	t = re.sub(r"(?i)\s+POR\s+[\d.,]+\s*$", "", t)
+	t = re.sub(r"^(?:COR NOVA DO BAIXA PACE, no precinho )?", "", t)
+	t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+	return t
 
 def _linha_titulo_teaser_mon(linha):
     t = sanitizar_titulo(linha)

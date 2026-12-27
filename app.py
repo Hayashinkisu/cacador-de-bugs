@@ -4208,6 +4208,11 @@ def extrair_preco_atual_e_antigo(texto):
             return atual, antigo
     if cur_val is not None:
         return (cur_val, None)
+    m_price = re.search(rf"(?i)\bR\$\s*({num})", t)
+    if m_price and cur_val is None:
+        cur_val = _parse_brl(m_price.group(1))
+    if cur_val is not None:
+        return (cur_val, None)
     todos_f = _extrair_todos_precos(t)
     if todos_f:
         return (todos_f[0][1], None)
@@ -5167,16 +5172,19 @@ def reagrupar_palavras_picotadas(titulo, link=None):
 
 
 def sanitizar_titulo(texto):
-    t = str(texto or "")
-    t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
-    t = re.sub(r"\(\s*-\s*\d{1,3}\s*%\s*\)", "", t)
-    for _ in range(3):
-        t = re.sub(r"\(\s*\)", "", t)
-        t = re.sub(r"\[\s*\]", "", t)
-        t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
-        t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t)
-        t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
-    return t
+	t = str(texto or "")
+	t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
+	t = re.sub(r"\(\s*-\s*\d{1,3}\s*%\s*\)", "", t)
+	for _ in range(3):
+		t = re.sub(r"\(\s*\)", "", t)
+	t = re.sub(r"\[\s*\]", "", t)
+	t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
+	t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t)
+	t = re.sub(r"(?i)\s+DE\s+[\d.,]+\s*$", "", t)
+	t = re.sub(r"(?i)\s+POR\s+[\d.,]+\s*$", "", t)
+	t = re.sub(r"^(?:COR NOVA DO BAIXA PACE, no precinho )?", "", t)
+	t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
+	return t
 
 
 def limpar_nome_produto(texto):
