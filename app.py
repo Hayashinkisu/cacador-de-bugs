@@ -190,6 +190,29 @@ def _esta_canal_banido(*valores):
     return False
 
 
+def _normalizar_chave_canal_tg(valor):
+    s = unicodedata.normalize("NFKD", str(valor or "").strip().lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"https?://t\.me/(?:s/)?", "", s)
+    s = s.replace("@", "")
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def _info_canal_notebooks_obrigatorio(valor):
+    chave = _normalizar_chave_canal_tg(valor)
+    if not chave:
+        return None
+    for info in CANAIS_NOTEBOOKS_OBRIGATORIOS:
+        aliases = {
+            _normalizar_chave_canal_tg(info.get("titulo")),
+            _normalizar_chave_canal_tg(info.get("username")),
+            str(info.get("id") or ""),
+        }
+        if chave in aliases:
+            return info
+    return None
+
+
 TERMOS_PAGINA_INDISPONIVEL = (
     "indisponível",
     "indisponivel",
@@ -227,6 +250,11 @@ _PALAVRAS_GENERICAS_ASSINATURA = {
 }
 _PRODUTOS_ASYNC_LOCK = None
 TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO = "-5394310388"
+CANAIS_NOTEBOOKS_OBRIGATORIOS = (
+    {"titulo": "JP TECH OFERTAS GERAIS", "username": "jptechofertasgerais", "id": 1524651263},
+    {"titulo": "Leed Promoções", "username": "leedpromocoes", "id": 2265351121},
+    {"titulo": "JP TECH OFERTAS - (NOTEBOOKS)", "username": "jptechnotebooks", "id": 2342314894},
+)
 HISTORICO_MENSAGENS_TG = collections.deque(maxlen=2000)
 HISTORICO_TG_LOCK = threading.Lock()
 _BACKUP_LOCK = threading.Lock()
@@ -377,6 +405,9 @@ def montar_status_v6():
 
 
 def chat_id_notebooks_vip():
+    admin = os.getenv("ADMIN_USER_ID", "").strip()
+    if admin:
+        return admin
     return os.getenv("TELEGRAM_CHAT_ID_NOTEBOOKS", "").strip() or TELEGRAM_CHAT_ID_NOTEBOOKS_PADRAO
 
 
@@ -2758,9 +2789,22 @@ def carregar_config():
     # TRAVA v7.2: jamais permitir @EconoMister em nenhum canal configurado
     canais_cfg = padrao.get("canais_telegram")
     if isinstance(canais_cfg, list):
-        padrao["canais_telegram"] = [c for c in canais_cfg if not _esta_canal_banido(c)]
+        canais_limpos = [c for c in canais_cfg if not _esta_canal_banido(c)]
     else:
-        padrao["canais_telegram"] = []
+        canais_limpos = []
+    chaves_existentes = {_normalizar_chave_canal_tg(c) for c in canais_limpos}
+    for info in CANAIS_NOTEBOOKS_OBRIGATORIOS:
+        aliases = {
+            _normalizar_chave_canal_tg(info.get("titulo")),
+            _normalizar_chave_canal_tg(info.get("username")),
+            str(info.get("id") or ""),
+        }
+        if not (aliases & chaves_existentes):
+            titulo_canal = str(info.get("titulo") or info.get("username") or "").strip()
+            if titulo_canal:
+                canais_limpos.append(titulo_canal)
+                chaves_existentes.add(_normalizar_chave_canal_tg(titulo_canal))
+    padrao["canais_telegram"] = canais_limpos
     return padrao
 
 
@@ -9864,7 +9908,7 @@ async def descobrir_canais_telegram(client):
     Exclui apenas @EconoMister e os proprios destinos de envio.
     """
     destino_ids = ids_chats_destino_telegram()
-    obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"]
+    obrigatorios = ["https://t.me/+Dr5KrI3MH4g1ZmVh", "alertashark_bot"] + list(CANAIS_NOTEBOOKS_OBRIGATORIOS)
     selecionados = {}
 
     dialogs = await _obter_todos_dialogs_telethon(client, timeout=60)
@@ -9936,9 +9980,61 @@ async def descobrir_canais_telegram(client):
 
 async def resolver_canais(client, canais):
     entidades = []
+    dialogs_cache = []
+
+    async def _carregar_dialogs():
+        nonlocal dialogs_cache
+        if dialogs_cache:
+            return dialogs_cache
+        try:
+            dialogs_cache = await _obter_todos_dialogs_telethon(client, timeout=60) or []
+        except Exception:
+            dialogs_cache = []
+        if not dialogs_cache:
+            try:
+                dialogs_cache = await client.get_dialogs(limit=None) or []
+            except Exception:
+                dialogs_cache = []
+        return dialogs_cache
+
+    async def _procurar_entidade_nos_dialogs(alvos):
+        for alvo in alvos:
+            if alvo in (None, ""):
+                continue
+            alvo_txt = str(alvo).strip()
+            alvo_chave = _normalizar_chave_canal_tg(alvo_txt)
+            alvo_termos = _normalizar_para_termos(alvo_txt)
+            alvo_id = alvo_txt if re.fullmatch(r"-?\d+", alvo_txt) else ""
+            for d in await _carregar_dialogs():
+                ent = getattr(d, "entity", None)
+                if ent is None:
+                    continue
+                titulo = getattr(ent, "title", "") or getattr(ent, "first_name", "") or ""
+                username_ent = getattr(ent, "username", "") or ""
+                eid = getattr(ent, "id", None)
+                if alvo_id and eid is not None and str(abs(int(eid))) == alvo_id.lstrip("-"):
+                    return ent
+                chaves_ent = {
+                    _normalizar_chave_canal_tg(titulo),
+                    _normalizar_chave_canal_tg(username_ent),
+                }
+                if alvo_chave and alvo_chave in chaves_ent:
+                    return ent
+                if alvo_termos and alvo_termos in {
+                    _normalizar_para_termos(titulo),
+                    _normalizar_para_termos(username_ent),
+                }:
+                    return ent
+        return None
+
     for canal in canais:
         try:
-            c = str(canal).strip()
+            if isinstance(canal, dict):
+                info = canal
+                c = str(info.get("username") or info.get("titulo") or info.get("id") or "").strip()
+            else:
+                c = str(canal).strip()
+                info = _info_canal_notebooks_obrigatorio(c)
             if not c:
                 continue
             if _esta_canal_banido(c):
@@ -9958,7 +10054,54 @@ async def resolver_canais(client, canais):
                         log.info("Nao entrou via convite (%s): %s; tentando localizar", c, e)
                 except Exception as e:
                     log.warning("Convite nao suportado (%s): %s", c, e)
-            entidade = await client.get_entity(c)
+
+            tentativas = []
+            alvos_dialogo = []
+            if isinstance(info, dict):
+                username_info = str(info.get("username") or "").strip()
+                titulo_info = str(info.get("titulo") or "").strip()
+                id_info = info.get("id")
+                if username_info:
+                    tentativas.extend([username_info, "@" + username_info])
+                if id_info not in (None, ""):
+                    try:
+                        tentativas.append(int(id_info))
+                    except (TypeError, ValueError):
+                        pass
+                if titulo_info:
+                    tentativas.append(titulo_info)
+                alvos_dialogo = [titulo_info, username_info, id_info]
+            tentativas.append(c)
+            if re.fullmatch(r"-?\d+", c):
+                try:
+                    tentativas.insert(0, int(c))
+                except (TypeError, ValueError):
+                    pass
+            if c.lower().startswith(("https://t.me/", "http://t.me/", "t.me/")):
+                limpo_link = re.sub(r"^https?://", "", c)
+                limpo_link = re.sub(r"^t\.me/", "", limpo_link).strip("/")
+                if limpo_link and not limpo_link.startswith("+"):
+                    tentativas.append(limpo_link)
+            alvos_dialogo.append(c)
+
+            entidade = None
+            vistos_tent = set()
+            for tent in tentativas:
+                chave_tent = f"{type(tent).__name__}:{tent}"
+                if chave_tent in vistos_tent:
+                    continue
+                vistos_tent.add(chave_tent)
+                try:
+                    entidade = await client.get_entity(tent)
+                    if entidade is not None:
+                        break
+                except Exception:
+                    entidade = None
+            if entidade is None:
+                entidade = await _procurar_entidade_nos_dialogs(alvos_dialogo)
+            if entidade is None:
+                log.warning("Nao consegui acessar canal '%s': nao resolvido por titulo/username/ID", c)
+                continue
             entidades.append(entidade)
             nome = getattr(entidade, "username", None) or getattr(entidade, "title", str(c))
             log.info("Canal resolvido: %s", nome)

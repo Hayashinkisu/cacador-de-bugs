@@ -115,8 +115,44 @@ TELEGRAM_CANAIS_PADRAO = [
     "promotopzeratododia",
     "ofertaperfeita",
     "pelandobr",
+    "jptechofertasgerais",
+    "jptechnotebooks",
 ]
+TELEGRAM_CANAIS_ALIASES = {
+    "jptechofertasgerais": "jptechofertasgerais",
+    "jptechofertasnotebooks": "jptechnotebooks",
+    "leedpromocoes": "leedpromocoes",
+}
+CANAIS_NOTEBOOKS_OBRIGATORIOS_MON = (
+    "jptechofertasgerais",
+    "jptechnotebooks",
+    "leedpromocoes",
+)
 TELEGRAM_PUBLICO_URL = "https://t.me/s/{canal}"
+
+
+def _resolver_canal_telegram_web(valor):
+    bruto = str(valor or "").strip()
+    if not bruto:
+        return ""
+    limpo = re.sub(r"^https?://t\.me/(?:s/)?", "", bruto, flags=re.IGNORECASE)
+    limpo = re.sub(r"^t\.me/(?:s/)?", "", limpo, flags=re.IGNORECASE)
+    limpo = limpo.lstrip("@").strip("/")
+    chave = unicodedata.normalize("NFKD", limpo.lower())
+    chave = "".join(c for c in chave if not unicodedata.combining(c))
+    chave = re.sub(r"[^a-z0-9]", "", chave)
+    if chave in TELEGRAM_CANAIS_ALIASES:
+        return TELEGRAM_CANAIS_ALIASES[chave]
+    if re.fullmatch(r"[A-Za-z0-9_]+", limpo):
+        return limpo
+    return ""
+
+
+def chat_id_notebooks_mon():
+    admin = os.getenv("ADMIN_USER_ID", "").strip()
+    if admin:
+        return admin
+    return os.getenv("TELEGRAM_CHAT_ID_NOTEBOOKS", "").strip() or "-5394310388"
 
 TIMEOUT = 3.5
 PAGINA_TIMEOUT = 3.5
@@ -793,16 +829,19 @@ def carregar_config():
     config["fontes"] = list(dict.fromkeys(fontes)) or ["promobit", "telegram"]
 
     canais_brutos = dados.get("telegram_canais")
+    if not isinstance(canais_brutos, list):
+        canais_brutos = dados.get("canais_telegram")
     if isinstance(canais_brutos, list):
         canais = []
         for item in canais_brutos:
-            canal = str(item or "").strip()
-            canal = canal.replace("https://t.me/s/", "").replace("https://t.me/", "")
-            canal = canal.replace("@", "").strip("/").strip()
-            if canal and re.fullmatch(r"[A-Za-z0-9_]+", canal):
+            canal = _resolver_canal_telegram_web(item)
+            if canal:
                 canais.append(canal)
     else:
         canais = list(TELEGRAM_CANAIS_PADRAO)
+    for canal_obrig in CANAIS_NOTEBOOKS_OBRIGATORIOS_MON:
+        if canal_obrig not in canais:
+            canais.append(canal_obrig)
     config["telegram_canais"] = list(dict.fromkeys(canais)) or list(TELEGRAM_CANAIS_PADRAO)
 
     categorias_promobit = dados.get("promobit_categorias")
@@ -5213,7 +5252,9 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
         if ja_alertado(item, alertados):
             continue
 
-        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, chat_id)
+        eh_notebook_item = _eh_notebook_ou_computador_mon(str(item.get("title") or ""))
+        destino_item = chat_id_notebooks_mon() if eh_notebook_item else chat_id
+        bloq_rapido, motivo_rapido = _filtro_rapido_item_mon(item, destino_item)
         if bloq_rapido:
             print(
                 f"[INFO] Descartado antes de HTTP ({motivo_rapido}): {item.get('title')}",
@@ -5236,7 +5277,7 @@ def monitorar_telegram(token, chat_id, config, alertados, limite_alertas):
         if not mensagem:
             continue
         if not enviar_oferta_alertada(
-            token, chat_id, item, mensagem, imagem, alertados,
+            token, destino_item, item, mensagem, imagem, alertados,
             origem=str(item.get("origem") or "Telegram"),
             canal=str(item.get("canal") or ""),
         ):
