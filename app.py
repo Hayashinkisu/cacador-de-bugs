@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.12"
+BOT_VERSION = "v11.13"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,6 +60,10 @@ ALERTADOS_PATH = BASE_DIR / "alertados.json"
 
 PRODUTOS_PATH = BASE_DIR / "produtos_enviados.json"
 HISTORICO_ENVIADOS_PATH = BASE_DIR / "historico_enviados.json"
+HISTORICO_PRECOS_PATH = BASE_DIR / "historico_precos.json"
+HISTORICO_PRECOS = {}
+_HISTORICO_PRECOS_LOCK = threading.RLock()
+HISTORICO_PRECOS_MAX = 4000
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
 ENVIADOS_HOJE_UNICO = {}
 _ENVIADOS_HOJE = ENVIADOS_HOJE_UNICO
@@ -879,14 +883,33 @@ SINONIMOS_LIQUIDIFICADOR_SO_BUG = (
 SINONIMOS_PET_SO_BUG = (
     "pet", "pets", "racao", "ração", "petisco", "caes", "cães", "cao", "cão",
     "cachorro", "cachorros", "gato", "gatos", "felino", "canino",
-    "veterinario", "veterinário", "antiparasitario", "antiparasitário",
-    "antipulgas", "antipulga", "carrapaticida", "vermifugo", "vermífugo",
+    "veterinario", "veterinário", "uso veterinario", "uso veterinário",
+    "antiparasitario", "antiparasitário", "antipulgas", "antipulga",
+    "carrapaticida", "vermifugo", "vermífugo", "vermi", "vermicida",
     "nexgard", "bravecto", "simparic", "frontline", "advocate", "drontal",
+    "revolution", "seresto", "medicamento pet", "remedio pet", "remédio pet",
     "coleira", "arranhador", "areia higienica", "areia higiênica",
     "tapete higienico", "tapete higiênico", "comedouro", "bebedouro pet",
     "caminha pet", "shampoo pet", "biscoito cachorro", "osso cachorro",
     "focinheira", "tablete mastigavel", "tablete mastigável",
 )
+
+SINONIMOS_BEBIDAS_SO_BUG = (
+    "monster", "monster energy", "red bull", "energetico", "energético",
+    "refrigerante", "suco", "agua com gas", "água com gás", "agua mineral",
+    "água mineral", "isotonico", "isotônico", "gatorade", "cha pronto",
+    "chá pronto", "cerveja", "vinho", "whisky", "whiskey", "vodka", "gin",
+    "cachaca", "cachaça", "licor", "espumante", "champanhe", "tequila",
+    "bebida", "bebidas",
+)
+
+def _eh_bebidas_so_bug(texto):
+    try:
+        if _eh_suplemento_allowlist(texto):
+            return False
+    except Exception:
+        pass
+    return _so_bug_contem(_normalizar_para_termos_so_bug(texto), SINONIMOS_BEBIDAS_SO_BUG)
 SINONIMOS_JOIAS_MAX_PRECO = (
     "joia", "joias", "semijoia", "semijoias", "semi-joia", "semi joia",
     "bijuteria", "bijuterias", "pulseira", "bracelete", "colar", "gargantilha",
@@ -918,7 +941,10 @@ SINONIMOS_AR_CONDICIONADO_SO_BUG = {
 
 SINONIMOS_BRINQUEDO_SO_BUG = {
     "miniatura", "miniaturas", "diecast", "die cast", "1 43", "1:43", "carrinho",
-    "race formula", "infantil",
+    "race formula", "infantil", "canetinha", "canetinhas", "hidrocor", "hidrocores",
+    "lapis de cor", "lápis de cor", "giz de cera", "material escolar",
+    "estojo escolar", "mochila escolar", "faber-castell", "faber castell",
+    "kids", "baby", "bebe", "bebê",
     "brinquedo", "brinquedos", "mini moto", "moto eletrica infantil",
     "triciclo infantil", "carrinho eletrico", "boneco", "boneca", "lego",
     "hot wheels", "nerf", "funko", "hasbro", "mattel", "barbie", "pelucia",
@@ -1110,6 +1136,10 @@ def _categoria_para_so_bug(texto):
         tn = _normalizar_para_termos_so_bug(sinonimo)
         if tn and tn in t:
             return "ar_condicionado", sinonimo
+
+    # Verificar Bebidas no geral (SO_BUG)
+    if _eh_bebidas_so_bug(texto):
+        return "bebidas", "bebidas"
 
     # Verificar Brinquedo
     for sinonimo in SINONIMOS_BRINQUEDO_SO_BUG:
@@ -1781,9 +1811,15 @@ def _eh_pet_so_bug(texto):
         return False
     return _so_bug_contem(t, (
         "pet", "pets", "racao", "racoes", "racao seca", "racao umida",
-        "sache de racao", "pate de racao", "antipulgas", "vermifugo", "vermifugos",
+        "sache de racao", "pate de racao", "antipulgas", "antipulga",
+        "antiparasitario", "antiparasitarios", "carrapaticida",
+        "vermifugo", "vermifugos", "vermi", "vermicida",
+        "nexgard", "bravecto", "simparic", "frontline", "advocate",
+        "drontal", "revolution", "seresto",
         "medicamento pet", "remedio pet", "petisco", "petiscos", "comedouro",
         "bebedouro pet", "areia sanitaria", "areia para gato", "coleira antipulgas",
+        "veterinario", "veterinarios", "uso veterinario", "caes", "cao", "cachorro",
+        "cachorros", "gato", "gatos", "felino", "canino",
     ))
 
 
@@ -1882,6 +1918,8 @@ def _categoria_so_bug_ampliada(texto):
         return "Cafeteira"
     if _eh_pet_so_bug(texto):
         return "pet"
+    if _eh_bebidas_so_bug(texto):
+        return "bebidas"
     if _eh_dispositivo_optica_so_bug(texto):
         return "dispositivo_optica"
     if _eh_bebida_comida_so_bug(texto):
@@ -2152,6 +2190,10 @@ def _validar_travas_e_bloqueios_impl(
             return True, "SO_BUG:Brinquedos / Infantil"
         if _cat_sb == "Cafeteira":
             return True, "SO_BUG:Cafeteira"
+        if _cat_sb == "bebidas":
+            return True, "SO_BUG:Bebidas"
+        if _cat_sb == "pet":
+            return True, "SO_BUG:Itens de Pet"
         return True, f"so_bug_sem_bug_{_cat_sb}"
     # Produtos normais sem bug60: continuam para verificacoes abaixo
     # (já passaram dos tetos universais: teto_geral_4000, TV, perfume, A/C)
@@ -5953,7 +5995,8 @@ def url_limpa_dedup(link):
 
 
 ENVIADOS_HOJE_UNICO_MAX = 2000
-TAG_BAIXOU_PRECO = "📉 <b>BAIXOU DE PREÇO HEIMM</b>"
+TAG_CAIU_PRECO = "CAIU DE PREÇO HEIN"
+TAG_BAIXOU_PRECO = TAG_CAIU_PRECO
 _DEDUP_STOPWORDS = {
     "de", "da", "do", "em", "para", "com", "ou", "por", "e", "o", "a",
     "na", "no", "c", "as", "os", "das", "dos", "nas", "nos",
@@ -6346,6 +6389,258 @@ def _dedup_analisar_matches(matches, preco_novo):
     return preco_ant, p_novo, queda, msgs
 
 
+def _chaves_historico_preco(titulo, link="", canonical_id=""):
+    chaves = []
+    def _add(k):
+        k = str(k or "").strip().lower()
+        if k and k not in chaves:
+            chaves.append(k)
+    try:
+        cid = _dedup_canonical_id(link or "", canonical_id or "")
+        if cid:
+            _add("id:" + cid)
+    except Exception:
+        pass
+    try:
+        cid2 = _gerar_canonical_product_id(str(titulo or ""), str(link or ""))
+        if cid2:
+            _add("id:" + cid2)
+    except Exception:
+        pass
+    try:
+        link_limpo = url_limpa_dedup(link or "")
+        if link_limpo:
+            _add("url:" + link_limpo)
+    except Exception:
+        pass
+    try:
+        tnorm = normalizar_titulo_dedup(titulo or "")
+        if tnorm:
+            _add("titulo:" + tnorm[:120])
+    except Exception:
+        pass
+    try:
+        assin = _assinatura_titulo_dedup(titulo or "")
+        if assin:
+            _add(assin)
+    except Exception:
+        pass
+    return chaves
+
+
+def _entrada_historico_preco(valor, padrao_dia=None):
+    if not isinstance(valor, dict):
+        return None
+    try:
+        preco = float(valor.get("preco") or 0)
+        ts = float(valor.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if preco <= 0:
+        return None
+    dia = str(valor.get("dia") or "").strip()
+    if not dia and ts > 0:
+        try:
+            dia = _dia_br_de_ts(ts)
+        except Exception:
+            dia = ""
+    if not dia:
+        dia = padrao_dia or _hoje_br()
+    mid = valor.get("message_id")
+    try:
+        mid = int(mid) if mid else None
+    except (TypeError, ValueError):
+        mid = None
+    return {
+        "preco": preco,
+        "ts": ts,
+        "dia": dia,
+        "message_id": mid,
+        "chat_id": str(valor.get("chat_id") or "").strip(),
+    }
+
+
+def _carregar_historico_precos():
+    dados = {}
+    try:
+        if HISTORICO_PRECOS_PATH.exists():
+            raw = json.loads(HISTORICO_PRECOS_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    entrada = _entrada_historico_preco(v)
+                    if k and entrada:
+                        dados[str(k)] = entrada
+    except Exception as e:
+        log.warning("Falha lendo historico_precos.json: %s", e)
+    try:
+        if PRODUTOS_PATH.exists():
+            raw = json.loads(PRODUTOS_PATH.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    entrada = _entrada_historico_preco(v)
+                    if not entrada:
+                        continue
+                    chaves_migrar = []
+                    kk = str(k or "").strip()
+                    if kk.startswith("url|"):
+                        lim = url_limpa_dedup(kk[4:])
+                        if lim:
+                            chaves_migrar.append("url:" + lim.lower())
+                    elif kk.startswith("titulo:"):
+                        chaves_migrar.append(kk.lower())
+                        tn = normalizar_titulo_dedup(kk[7:])
+                        if tn:
+                            chaves_migrar.append("titulo:" + tn[:120])
+                    elif kk:
+                        tn = normalizar_titulo_dedup(kk)
+                        if tn:
+                            chaves_migrar.append("titulo:" + tn[:120])
+                    for chave_m in chaves_migrar:
+                        if chave_m and chave_m not in dados:
+                            dados[chave_m] = dict(entrada)
+    except Exception as e:
+        log.debug("Falha migrando produtos_enviados.json para historico de precos: %s", e)
+    if len(dados) > HISTORICO_PRECOS_MAX:
+        ordenados = sorted(dados.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+        dados = dict(ordenados[-HISTORICO_PRECOS_MAX:])
+    return dados
+
+
+def _salvar_historico_precos(snapshot=None):
+    try:
+        if snapshot is None:
+            with _HISTORICO_PRECOS_LOCK:
+                snapshot = dict(HISTORICO_PRECOS)
+                if len(snapshot) > HISTORICO_PRECOS_MAX:
+                    ordenados = sorted(snapshot.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+                    snapshot = dict(ordenados[-HISTORICO_PRECOS_MAX:])
+        tmp = HISTORICO_PRECOS_PATH.with_name(HISTORICO_PRECOS_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.replace(tmp, HISTORICO_PRECOS_PATH)
+        except Exception:
+            tmp.replace(HISTORICO_PRECOS_PATH)
+    except Exception as e:
+        log.debug("Falha salvando historico_precos.json: %s", e)
+
+
+def _preco_anterior_historico(titulo, link="", canonical_id=""):
+    chaves = _chaves_historico_preco(titulo, link, canonical_id)
+    if not chaves:
+        return 0.0, {}
+    achados = []
+    with _HISTORICO_PRECOS_LOCK:
+        for k in chaves:
+            v = HISTORICO_PRECOS.get(k)
+            if isinstance(v, dict):
+                entrada = _entrada_historico_preco(v)
+                if entrada:
+                    achados.append(entrada)
+    if not achados:
+        return 0.0, {}
+    achados.sort(key=lambda e: (float(e.get("ts") or 0), -float(e.get("preco") or 0)), reverse=True)
+    principal = achados[0]
+    menores = [e.get("preco") for e in achados if abs(float(e.get("ts") or 0) - float(principal.get("ts") or 0)) <= 1.0]
+    preco_ant = min(menores) if menores else float(principal.get("preco") or 0)
+    return float(preco_ant or 0.0), principal
+
+
+def _registrar_preco_historico_info(info, message_id=None, chat_id=None):
+    if not isinstance(info, dict):
+        return
+    try:
+        preco = float(info.get("preco") or 0)
+    except (TypeError, ValueError):
+        preco = 0.0
+    if preco <= 0:
+        return
+    titulo = info.get("titulo") or info.get("titulo_norm") or ""
+    link = info.get("link") or info.get("link_limpo") or ""
+    canonical_id = info.get("canonical_id") or ""
+    chaves = _chaves_historico_preco(titulo, link, canonical_id)
+    if not chaves:
+        return
+    agora = time.time()
+    try:
+        mid = int(message_id) if message_id else None
+    except (TypeError, ValueError):
+        mid = None
+    entrada = {
+        "preco": preco,
+        "ts": agora,
+        "dia": _hoje_br(),
+        "message_id": mid,
+        "chat_id": str(chat_id or info.get("chat_id") or "").strip(),
+    }
+    with _HISTORICO_PRECOS_LOCK:
+        for k in chaves:
+            HISTORICO_PRECOS[k] = dict(entrada)
+        if len(HISTORICO_PRECOS) > HISTORICO_PRECOS_MAX:
+            ordenados = sorted(HISTORICO_PRECOS.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+            for k_rem, _ in ordenados[:max(0, len(HISTORICO_PRECOS) - HISTORICO_PRECOS_MAX)]:
+                HISTORICO_PRECOS.pop(k_rem, None)
+        snapshot = dict(HISTORICO_PRECOS)
+    _salvar_historico_precos(snapshot)
+
+
+def _valor_preco_oferta(texto, preco=None):
+    try:
+        if preco is not None:
+            p = float(preco)
+            if p > 0:
+                return p
+    except (TypeError, ValueError):
+        pass
+    try:
+        p_atual, _ = extrair_preco_atual_e_antigo(limpar_texto_para_analise(str(texto or "")))
+        if p_atual is not None and float(p_atual) > 0:
+            return float(p_atual)
+    except Exception:
+        pass
+    try:
+        p = extrair_preco(str(texto or ""))
+        if p is not None and float(p) > 0:
+            return float(p)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _oferta_antiga_com_queda_historico(texto, preco=None, link="", titulo=""):
+    try:
+        p_atual = _valor_preco_oferta(texto, preco)
+        titulo_ref = str(titulo or "").strip() or (limpar_nome_produto(str(texto or "")) or str(texto or ""))
+        preco_ant, _entrada = _preco_anterior_historico(titulo_ref, link or "", "")
+        if p_atual > 0 and preco_ant > 0 and p_atual <= preco_ant * 0.95 + 1e-9:
+            return True, preco_ant, p_atual
+    except Exception:
+        pass
+    return False, 0.0, 0.0
+
+
+def _validar_data_oferta_para_envio(msg_date, titulo="", preco=None, link="", canonical_id=""):
+    """Valida data de publicacao em America/Sao_Paulo.
+    Retorna (permitido, motivo, queda_antiga, preco_anterior).
+    """
+    ts = _normalizar_timestamp_msg(msg_date)
+    if ts is None:
+        return True, "sem_data", False, 0.0
+    try:
+        dia_oferta = _dia_br_de_ts(ts)
+    except Exception:
+        return True, "sem_data", False, 0.0
+    if dia_oferta == _hoje_br():
+        return True, "hoje", False, 0.0
+    try:
+        p_atual = _valor_preco_oferta(titulo, preco)
+        preco_ant, _entrada = _preco_anterior_historico(titulo, link or "", canonical_id or "")
+        if p_atual > 0 and preco_ant > 0 and p_atual <= preco_ant * 0.95 + 1e-9:
+            return True, "oferta_dia_anterior_queda_preco", True, preco_ant
+    except Exception:
+        pass
+    return False, "oferta_dia_anterior", False, 0.0
+
+
 def consultar_dedup_unico(titulo, link="", preco=None, canonical_id="",
                           photo_hash="", file_unique_id="", aliases=None,
                           preco_original=None, ignorar_chave=None):
@@ -6428,6 +6723,30 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
                     "chaves_antigas": chaves_antigas,
                     "reserva": None,
                 }
+        else:
+            preco_ant_hist, entrada_hist = _preco_anterior_historico(
+                titulo, link or "", canonical_id or ""
+            )
+            p_novo = float(info_novo.get("preco") or 0)
+            if (
+                p_novo > 0
+                and preco_ant_hist > 0
+                and p_novo <= preco_ant_hist * 0.95 + 1e-9
+            ):
+                queda = True
+                preco_ant = preco_ant_hist
+                if (
+                    isinstance(entrada_hist, dict)
+                    and entrada_hist.get("dia") == _hoje_br()
+                    and entrada_hist.get("message_id")
+                ):
+                    try:
+                        msgs = [(
+                            str(entrada_hist.get("chat_id") or chat_id or ""),
+                            int(entrada_hist.get("message_id")),
+                        )]
+                    except (TypeError, ValueError):
+                        msgs = []
         chave_nova = "unico:%s:%d:%s" % (_hoje_br(), time.time_ns(), uuid.uuid4().hex[:8])
         reserva = {
             "chave": chave_nova,
@@ -6553,9 +6872,14 @@ def confirmar_oferta_dia_unico(reserva, message_id=None, chat_id=None):
             info["chat_id"] = str(chat_id).strip()
         info["ts"] = time.time()
         info["reserva_ts"] = None
+        info_snap = dict(info)
         alterou = True
     if alterou:
         _dedup_agendar_persistencia()
+        try:
+            _registrar_preco_historico_info(info_snap, message_id=message_id, chat_id=chat_id)
+        except Exception as e:
+            log.debug("Falha registrando preco no historico: %s", e)
     return alterou
 
 
@@ -6718,13 +7042,20 @@ def _dedup_fmt_preco(valor):
 
 def aplicar_tag_baixou_preco(legenda, preco_anterior, preco_atual):
     corpo = str(legenda or "")
-    if "BAIXOU DE PREÇO HEIMM" in corpo or "ALERTA DE BUG ENCONTRADO" in corpo or "OFERTA ENCONTRADA" in corpo:
+    corpo = corpo.replace("BAIXOU DE PREÇO HEIMM", TAG_CAIU_PRECO)
+    corpo = corpo.replace("BAIXOU DE PREÇO HEIN", TAG_CAIU_PRECO)
+    if "ALERTA DE BUG ENCONTRADO" in corpo or "OFERTA ENCONTRADA" in corpo:
         return corpo
-    topo = TAG_BAIXOU_PRECO
+    if TAG_CAIU_PRECO in corpo:
+        return corpo
+    topo = TAG_CAIU_PRECO
     try:
-        if float(preco_anterior or 0) > 0 and float(preco_atual or 0) > 0:
-            topo += "\nDe: R$ %s\nPor: R$ %s" % (
-                _dedup_fmt_preco(preco_anterior), _dedup_fmt_preco(preco_atual)
+        pa = float(preco_anterior or 0)
+        pb = float(preco_atual or 0)
+        if pa > 0 and pb > 0:
+            pct_off = max(0.0, (pa - pb) / pa * 100.0)
+            topo += "\nDe: R$ %s\nPor: R$ %s (%.0f%% OFF)" % (
+                _dedup_fmt_preco(pa), _dedup_fmt_preco(pb), pct_off
             )
     except (TypeError, ValueError):
         pass
@@ -6732,6 +7063,7 @@ def aplicar_tag_baixou_preco(legenda, preco_anterior, preco_atual):
 
 
 ENVIADOS_HOJE_UNICO.update(_dedup_carregar_hoje())
+HISTORICO_PRECOS.update(_carregar_historico_precos())
 
 
 def _extrair_modelo_preco(texto):
@@ -7677,15 +8009,12 @@ def _normalizar_timestamp_msg(msg_date):
 
 
 def _msg_data_valida_para_envio(msg_date):
-    """Descarta qualquer mensagem anterior ao BOOT_TIME ou com mais de 20 minutos."""
+    """v11.13: aceita somente ofertas do dia atual em America/Sao_Paulo."""
     ts = _normalizar_timestamp_msg(msg_date)
     if ts is None:
         return True, "sem_data"
-    if ts < BOOT_TIME.timestamp():
-        return False, f"anterior_ao_boot({ts:.0f}<{BOOT_TIME.timestamp():.0f})"
-    idade = time.time() - ts
-    if idade > MAX_IDADE_MENSAGEM_SEGUNDOS:
-        return False, f"mensagem_antiga({int(idade)}s>{MAX_IDADE_MENSAGEM_SEGUNDOS}s)"
+    if _dia_br_de_ts(ts) != _hoje_br():
+        return False, "oferta_dia_anterior"
     return True, "ok"
 
 
@@ -8896,13 +9225,6 @@ def enviar_oferta_blindada(
 
     eh_teste_manual = str(origem or "").strip().lower() == "teste-manual"
 
-    # TRAVA OBRIGATORIA 1B: Bloqueio de mensagem antiga (>20 min) ou anterior a BOOT_TIME
-    if not eh_teste_manual and msg_date is not None:
-        data_ok, motivo_data = _msg_data_valida_para_envio(msg_date)
-        if not data_ok:
-            log.info("TRAVA SAIDA: Mensagem descartada por data (%s) origem=%s", motivo_data, origem)
-            return _fluxo_barrar("data_invalida:" + motivo_data)
-
     # Extracao auxiliar de titulo, preco e link para travas de validacao e dedup
     titulo_eff = str(titulo or "").strip()
     preco_eff = preco
@@ -8926,6 +9248,22 @@ def enviar_oferta_blindada(
     except Exception:
         _preco_orig_reserva = None
 
+    # TRAVA OBRIGATORIA 1B: somente ofertas de hoje (America/Sao_Paulo)
+    _queda_antiga = False
+    _preco_antigo_hist = 0.0
+    if not eh_teste_manual and msg_date is not None:
+        data_ok, motivo_data, _queda_antiga, _preco_antigo_hist = _validar_data_oferta_para_envio(
+            msg_date, titulo_eff, preco_num, link=link_eff
+        )
+        if not data_ok:
+            log.info("TRAVA SAIDA: Mensagem descartada por data (%s) origem=%s", motivo_data, origem)
+            return _fluxo_barrar("oferta_dia_anterior")
+        if _queda_antiga:
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=APROVADO: oferta_dia_anterior_queda_preco De=R$ %.2f Por=R$ %.2f",
+                _canal_log, _titulo_log, _preco_antigo_hist, preco_num or 0.0,
+            )
+
     if _reserva_unica_info is None and (titulo_eff or link_eff):
         _res_un = reservar_oferta_dia_unico(
             titulo_eff, preco_num, link=link_eff,
@@ -8934,6 +9272,19 @@ def enviar_oferta_blindada(
         )
         if not _res_un.get("permitido"):
             return _fluxo_barrar(_res_un.get("motivo") or "dedup_persistente_hoje")
+        if _queda_antiga and not _res_un.get("queda"):
+            _res_un["queda"] = True
+            _res_un["preco_anterior"] = _preco_antigo_hist
+            _res_un["preco_atual"] = preco_num or float(_res_un.get("preco_atual") or 0)
+            try:
+                _ref_res = _dedup_ref_reserva(_res_un)
+                _ref_res["queda"] = True
+                with LOCK_ENVIO_GLOBAL:
+                    _info_res = ENVIADOS_HOJE_UNICO.get(str(_ref_res.get("chave") or ""))
+                    if isinstance(_info_res, dict):
+                        _info_res["preco_anterior"] = _preco_antigo_hist
+            except Exception:
+                pass
         _reserva_unica_info = _res_un
 
     # Enriquecimento curto (3.0-3.5s, Semaphore(4)): sem preco ou link meli.la / /sec/
@@ -9776,12 +10127,29 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         if _esta_canal_banido(username_hist, titulo_hist, origem_hist, canal_hist):
             log.info("TRAVA: mensagem de canal banido descartada (%s)", origem_hist)
             return False
-        data_msg_entrada = getattr(msg, "date", None)
-        data_ok_entrada, motivo_entrada = _msg_data_valida_para_envio(data_msg_entrada)
-        if not data_ok_entrada:
-            log.debug("TRAVA BOOT REPLAY: mensagem %s descartada (%s) de %s", getattr(msg, "id", "?"), motivo_entrada, origem_hist)
-            return False
         urls_registro = _extrair_urls_externas_texto(texto)
+        data_msg_entrada = getattr(msg, "date", None)
+        _link_data_entrada = urls_registro[0] if urls_registro else ""
+        data_ok_entrada, motivo_entrada, _queda_entrada, _preco_ant_entrada = _validar_data_oferta_para_envio(
+            data_msg_entrada,
+            limpar_nome_produto(texto) or texto,
+            _valor_preco_oferta(texto),
+            link=_link_data_entrada,
+        )
+        if not data_ok_entrada:
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: oferta_dia_anterior",
+                titulo_hist or username_hist or "canal",
+                (limpar_nome_produto(texto) or texto or "")[:60].replace("\n", " "),
+            )
+            return False
+        if _queda_entrada:
+            log.info(
+                "[FLUXO] Canal=%s | Titulo=%s | Status=APROVADO: oferta_dia_anterior_queda_preco De=R$ %.2f",
+                titulo_hist or username_hist or "canal",
+                (limpar_nome_produto(texto) or texto or "")[:60].replace("\n", " "),
+                _preco_ant_entrada,
+            )
         registro = {
             "texto": texto,
             "link": urls_registro[0] if urls_registro else "",
@@ -10098,14 +10466,20 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                     continue
                 data_msg = getattr(msg, "date", None)
                 ts_msg = _normalizar_timestamp_msg(data_msg)
+                urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
+                link = (urls_msg[0] if urls_msg else "") or ""
                 if ts_msg is not None:
                     if (agora - ts_msg) > janela:
-                        continue
+                        _manter_antiga = False
+                        if _dia_br_de_ts(ts_msg) != _hoje_br():
+                            _manter_antiga, _pa_scan, _pc_scan = _oferta_antiga_com_queda_historico(
+                                texto, None, link=link
+                            )
+                        if not _manter_antiga:
+                            continue
                 else:
                     ts_msg = agora
                 link_msg = f"https://t.me/{username}/{getattr(msg, 'id', '')}" if username else ""
-                urls_msg = _extrair_urls_mensagem_telethon(msg, texto)
-                link = (urls_msg[0] if urls_msg else "") or ""
                 link_cupom = extrair_link_cupom(texto)
                 if link_cupom and _eh_url_telegram(link_cupom):
                     link_cupom = ""
@@ -10165,13 +10539,18 @@ async def _varrer_canais_recentes_uma_vez(client, entidades, limite_por_canal=25
                 if janela_segundos is not None:
                     ts_scan = _normalizar_timestamp_msg(getattr(msg, "date", None))
                     if ts_scan is not None and (agora_ref - ts_scan) > float(janela_segundos):
-                        continue
+                        _manter_antiga_scan = False
+                        if _dia_br_de_ts(ts_scan) != _hoje_br():
+                            _urls_scan = _extrair_urls_mensagem_telethon(msg, texto)
+                            _link_scan = _urls_scan[0] if _urls_scan else ""
+                            _manter_antiga_scan, _pa_s, _pc_s = _oferta_antiga_com_queda_historico(
+                                texto, None, link=_link_scan
+                            )
+                        if not _manter_antiga_scan:
+                            continue
                 if vistas is not None:
                     vistas.add(chave_msg)
                 lidas += 1
-                data_ok_scan, _motivo_scan = _msg_data_valida_para_envio(getattr(msg, "date", None))
-                if not data_ok_scan:
-                    continue
                 if await _processar_mensagem_telegram_recebida(client, ent, msg, texto):
                     enviados += 1
         except asyncio.CancelledError:
@@ -10416,11 +10795,6 @@ async def motor_telegram():
                         return
                     if not _canal_telegram_permitido_para_leitura(chat_ev):
                         log.info("[CANAL] %s -> BARRADO: canal nao permitido", titulo_ev)
-                        return
-                    data_msg_handler = getattr(msg, "date", None)
-                    data_ok_handler, motivo_handler = _msg_data_valida_para_envio(data_msg_handler)
-                    if not data_ok_handler:
-                        log.info("[CANAL] %s -> BARRADO: %s", titulo_ev, motivo_handler)
                         return
                     enviado = await _processar_mensagem_telegram_recebida(client, chat_ev, msg, texto)
                     if enviado:
@@ -12281,23 +12655,114 @@ def _detectar_loja_oferta(texto):
     return ""
 
 
+def _timestamp_de_campo_data(valor, agora=None):
+    """Converte data/hora de portal ou mensagem em timestamp epoch."""
+    if valor is None or valor == "":
+        return None
+    base = time.time() if agora is None else float(agora)
+    if isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        try:
+            num = float(valor)
+        except (TypeError, ValueError):
+            return None
+        if num <= 0:
+            return None
+        return num / 1000.0 if num > 1e12 else num
+    txt = str(valor).strip()
+    if not txt:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", txt):
+        try:
+            num = float(txt)
+            if num <= 0:
+                return None
+            return num / 1000.0 if num > 1e12 else num
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", txt):
+        try:
+            return datetime.strptime(txt, "%Y-%m-%d").replace(tzinfo=_TZ_BR).timestamp()
+        except ValueError:
+            pass
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y"):
+        try:
+            return datetime.strptime(txt[:10], fmt).replace(tzinfo=_TZ_BR).timestamp()
+        except ValueError:
+            continue
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(txt)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        if re.search(r"\b(?:ha|hoje|ontem|anteontem|agora)\b", _normalizar_para_termos(txt)):
+            return _timestamp_relativo_oferta(txt, agora=base)
+    except Exception:
+        pass
+    return None
+
+
+def _timestamp_de_dict_portal(d):
+    if not isinstance(d, dict):
+        return None
+    for chave in (
+        "created_at", "createdAt", "published_at", "publishedAt",
+        "firstApprovedAt", "approved_at", "offerDate", "data_publicacao",
+        "timestamp", "date", "ts", "startDate", "updated_at",
+    ):
+        if chave not in d:
+            continue
+        ts = _timestamp_de_campo_data(d.get(chave))
+        if ts:
+            return ts
+    return None
+
+
 def _timestamp_relativo_oferta(texto, agora=None):
     base = time.time() if agora is None else float(agora)
+    bruto = str(texto or "")
+    m_abs = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", bruto)
+    if m_abs:
+        dia, mes, ano = int(m_abs.group(1)), int(m_abs.group(2)), int(m_abs.group(3))
+        if ano < 100:
+            ano += 2000
+        if 1 <= dia <= 31 and 1 <= mes <= 12 and 2000 <= ano <= 2100:
+            try:
+                return datetime(ano, mes, dia, tzinfo=_TZ_BR).timestamp()
+            except ValueError:
+                pass
     t = _normalizar_para_termos(texto)
     m = re.search(r"\bha\s+(\d+)\s*(min|minuto|minutos|h|hora|horas|d|dia|dias)\b", t)
-    if not m:
-        if re.search(r"\b(?:agora|recem|recem postado|recem publicado)\b", t):
-            return base
+    if m:
+        qtd = max(0, int(m.group(1)))
+        unidade = m.group(2)
+        if unidade.startswith("min"):
+            segundos = qtd * 60
+        elif unidade.startswith("h"):
+            segundos = qtd * 3600
+        else:
+            segundos = qtd * 86400
+        return base - segundos
+    if re.search(r"\banteontem\b", t):
+        return base - 2 * 86400
+    if re.search(r"\bontem\b", t):
+        return base - 86400
+    if re.search(r"\b(?:agora|recem|recem postado|recem publicado|hoje)\b", t):
         return base
-    qtd = max(0, int(m.group(1)))
-    unidade = m.group(2)
-    if unidade.startswith("min"):
-        segundos = qtd * 60
-    elif unidade.startswith("h"):
-        segundos = qtd * 3600
-    else:
-        segundos = qtd * 86400
-    return base - segundos
+    return base
 
 
 def _limpar_titulo_card(texto):
@@ -12481,7 +12946,7 @@ def _itens_portal_de_json(html_texto, origem, base_url, max_items=40):
                 "origem": origem,
                 "canal": f"Fonte: {origem}",
                 "loja": loja,
-                "ts": time.time(),
+                "ts": _timestamp_de_dict_portal(d) or time.time(),
             })
     return itens
 
@@ -12556,6 +13021,9 @@ def _buscar_pelando_api_feed(max_items=40):
         link_deal = str(deal.get("sourceUrl") or "").strip()
         if not link_deal.startswith(("http://", "https://")) or "pelando.com" in urlparse(link_deal).netloc.lower():
             link_deal = f"https://www.pelando.com.br/d/{slug}"
+        ts_deal = _timestamp_de_dict_portal(deal)
+        if ts_deal is None and deal.get("date"):
+            ts_deal = _timestamp_relativo_oferta(str(deal.get("date") or ""))
         itens.append({
             "texto": texto,
             "titulo": titulo,
@@ -12567,7 +13035,7 @@ def _buscar_pelando_api_feed(max_items=40):
             "origem": "Pelando",
             "canal": "Fonte: Pelando",
             "loja": loja,
-            "ts": time.time(),
+            "ts": ts_deal or time.time(),
         })
         if len(itens) >= max_items:
             break
@@ -12821,7 +13289,7 @@ def _extrair_itens_gatry_api(dados, max_items=40):
             "origem": "Gatry",
             "canal": "Fonte: Gatry",
             "loja": loja,
-            "ts": time.time(),
+            "ts": _timestamp_de_dict_portal(promo) or time.time(),
         })
         if len(itens) >= max_items:
             break
@@ -12957,6 +13425,11 @@ def _extrair_itens_hardmob_rss(xml_texto, max_items=40):
             valores = _precos_em_ordem_card(texto_bruto) or [preco]
             loja = _detectar_loja_oferta(texto_bruto)
             texto = _montar_texto_card(titulo, valores, descricao, loja)
+            pub_data = (
+                node.findtext("pubDate") or node.findtext("published")
+                or node.findtext("updated") or node.findtext("date")
+            )
+            ts_pub = _timestamp_de_campo_data(pub_data)
             itens.append({
                 "texto": texto,
                 "titulo": titulo,
@@ -12968,7 +13441,7 @@ def _extrair_itens_hardmob_rss(xml_texto, max_items=40):
                 "origem": "Hardmob",
                 "canal": "Fonte: Hardmob",
                 "loja": loja,
-                "ts": time.time(),
+                "ts": ts_pub or time.time(),
             })
             if len(itens) >= max_items:
                 break
@@ -13626,6 +14099,7 @@ def _converter_itens_externos_varredura(brutos, origem, loja, max_items=30):
         valores = [v for v in (original, preco) if v is not None]
         texto = _montar_texto_card(titulo, valores, "", origem)
         vistos.add(chave)
+        ts_bruto = _timestamp_de_dict_portal(bruto) or _timestamp_relativo_oferta(titulo)
         itens.append({
             "texto": texto,
             "titulo": titulo,
@@ -13637,7 +14111,7 @@ def _converter_itens_externos_varredura(brutos, origem, loja, max_items=30):
             "origem": origem,
             "canal": f"Fonte: {origem}",
             "loja": loja,
-            "ts": bruto.get("ts") or time.time(),
+            "ts": ts_bruto or time.time(),
         })
         if len(itens) >= max_items:
             break
@@ -14150,8 +14624,22 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             por_fonte[nome]["coletadas"] += 1
             ts_item = _timestamp_item_varredura(item, padrao=agora)
             if ts_item < corte_janela:
-                por_fonte[nome]["fora_janela"] += 1
-                continue
+                if _dia_br_de_ts(ts_item) != _hoje_br():
+                    _link_it = str(item.get("link") or extrair_primeiro_link(texto) or "").strip()
+                    _ok_q, _pq, _pcq = _oferta_antiga_com_queda_historico(
+                        texto, item.get("preco"), link=_link_it,
+                        titulo=str(item.get("titulo") or ""),
+                    )
+                    if not _ok_q:
+                        por_fonte[nome]["fora_janela"] += 1
+                        log.info(
+                            "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: oferta_dia_anterior",
+                            nome, (limpar_nome_produto(texto) or texto)[:60].replace("\n", " "),
+                        )
+                        continue
+                else:
+                    por_fonte[nome]["fora_janela"] += 1
+                    continue
             if modo_apenas_bugs and not _oferta_eh_bug_real(texto):
                 por_fonte[nome]["fora_bug"] += 1
                 continue
@@ -15365,6 +15853,9 @@ def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
                     if link_cupom and link_produto == link_cupom and len(links_ext) > 1:
                         link_produto = links_ext[1]
                     foto = extrair_foto_tg_web(wrap)
+                    time_node = wrap.select_one("time[datetime]")
+                    data_iso_msg = time_node.get("datetime") if time_node else ""
+                    ts_msg_web = _timestamp_de_campo_data(data_iso_msg) or time.time()
                     encontrados.append({
                         "canal": canal,
                         "texto": texto,
@@ -15373,6 +15864,7 @@ def buscar_telegram_web_publico(canais=None, limite_por_canal=40):
                         "cupom": extrair_cupom(texto),
                         "id": data_post or hashlib.sha1(texto.encode("utf-8", errors="ignore")).hexdigest()[:16],
                         "foto": foto,
+                        "ts": ts_msg_web,
                     })
                     count += 1
                 except Exception:

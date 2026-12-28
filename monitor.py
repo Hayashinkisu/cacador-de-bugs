@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.12"
+BOT_VERSION = "v11.13"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -2649,6 +2649,10 @@ def avaliar_oferta_promobit(oferta, config):
         "coupon": cupom,
         "permalink": f"{PROMOBIT_BASE}/oferta/{slug}/",
         "image": normalizar_imagem_promobit(oferta.get("offerPhoto")),
+        "data_publicacao": (
+            oferta.get("offerDate") or oferta.get("createdAt")
+            or oferta.get("created_at") or oferta.get("publishedAt") or ""
+        ),
     }
     item = aceitar_oferta(item, desconto)
     if item is None:
@@ -2731,6 +2735,7 @@ def coletar_ofertas_pelando():
                 "original_price": original,
                 "discount": desconto,
                 "permalink": f"{PELANDO_BASE}/d/{slug}",
+                "data_publicacao": deal.get("createdAt") or deal.get("created_at") or deal.get("date") or "",
             }
         )
 
@@ -2852,6 +2857,7 @@ def avaliar_oferta_pelando(oferta):
         "price": preco,
         "original_price": preco_flexivel(oferta.get("original_price")),
         "permalink": oferta.get("permalink") or "",
+        "data_publicacao": oferta.get("data_publicacao") or oferta.get("createdAt") or oferta.get("date") or "",
     }
     item = aceitar_oferta(item, desconto)
     if item is None:
@@ -2916,6 +2922,7 @@ def coletar_mensagens_telegram(config):
             if not mensagem:
                 continue
 
+            m_data_tg = re.search(r'<time[^>]*datetime="([^"]+)"', bloco)
             mensagens.append(
                 {
                     "id": f"telegram:{post.group(1)}",
@@ -2923,6 +2930,7 @@ def coletar_mensagens_telegram(config):
                     "text": mensagem,
                     "permalink": extrair_link_mensagem(bloco),
                     "image": extrair_imagem_telegram(bloco),
+                    "data_publicacao": (m_data_tg.group(1) if m_data_tg else ""),
                 }
             )
             total_canal += 1
@@ -3015,6 +3023,7 @@ def avaliar_mensagem_telegram(mensagem):
             "permalink": link_limpo,
             "image": mensagem.get("image"),
             "is_cupon_hora": True,
+            "data_publicacao": mensagem.get("data_publicacao") or "",
         }
 
         # Aplicar anti-repeticao diaria pelos codigos de cupom
@@ -3065,6 +3074,7 @@ def avaliar_mensagem_telegram(mensagem):
         "coupon": extrair_cupom_telegram(texto),
         "permalink": link,
         "image": mensagem.get("image"),
+        "data_publicacao": mensagem.get("data_publicacao") or "",
     }
     item = aceitar_oferta(item, desconto)
     if item is None:
@@ -4763,6 +4773,34 @@ def enviar_oferta_blindada(
         )
         return 0
 
+    _data_item_mon = None
+    if isinstance(item, dict):
+        for _chave_data_item in (
+            "data_publicacao", "created_at", "createdAt", "published_at",
+            "publishedAt", "offerDate", "date", "timestamp", "ts",
+        ):
+            _valor_data_item = item.get(_chave_data_item)
+            if _valor_data_item not in (None, ""):
+                _data_item_mon = _valor_data_item
+                break
+    if _data_item_mon is not None:
+        try:
+            _fn_norm_ts = getattr(_MOD_DEDUP_UNICO, "_normalizar_timestamp_msg", None)
+            _fn_dia_br = getattr(_MOD_DEDUP_UNICO, "_dia_br_de_ts", None)
+            _fn_hoje_br = getattr(_MOD_DEDUP_UNICO, "_hoje_br", None)
+            if callable(_fn_norm_ts) and callable(_fn_dia_br) and callable(_fn_hoje_br):
+                _ts_item_mon = _fn_norm_ts(_data_item_mon)
+                if _ts_item_mon is not None and _fn_dia_br(_ts_item_mon) != _fn_hoje_br():
+                    if not res_unica.get("queda"):
+                        return _barrar("oferta_dia_anterior")
+                    print(
+                        "[FLUXO] Canal=@desconhecido | Titulo=%s... | Status=APROVADO: oferta_dia_anterior_queda_preco"
+                        % titulo_val[:40],
+                        file=sys.stderr,
+                    )
+        except Exception:
+            pass
+
     try:
         try:
             _p_lb = urlparse(link_bruto)
@@ -5101,6 +5139,11 @@ def _monitorar_feed_simples(token, chat_id, config, alertados, limite_alertas, i
             "original_price": preco_flexivel(bruto.get("original_price")),
             "permalink": link,
             "image": bruto.get("image"),
+            "data_publicacao": (
+                bruto.get("data_publicacao") or bruto.get("published_at")
+                or bruto.get("created_at") or bruto.get("date")
+                or bruto.get("ts") or ""
+            ),
         }
         item = aceitar_oferta(item)
         if item is None or ja_alertado(item, alertados):
@@ -5766,11 +5809,22 @@ MAX_PRECO_JOIAS_AFIN_MON = 100.0
 SINONIMOS_LIQUIDIFICADOR_SO_BUG_MON = ("liquidificador","liquidificadores","blender","copo de liquidificador")
 SINONIMOS_PET_SO_BUG_MON = (
     "pet","pets","racao","ração","petisco","caes","cães","cao","cão","cachorro","cachorros","gato","gatos","felino","canino",
-    "veterinario","veterinário","antiparasitario","antiparasitário","antipulgas","antipulga","carrapaticida","vermifugo","vermífugo",
-    "nexgard","bravecto","simparic","frontline","advocate","drontal","coleira","arranhador","areia higienica","areia higiênica",
+    "veterinario","veterinário","uso veterinario","uso veterinário","antiparasitario","antiparasitário","antipulgas","antipulga",
+    "carrapaticida","vermifugo","vermífugo","vermi","vermicida","nexgard","bravecto","simparic","frontline","advocate","drontal",
+    "revolution","seresto","medicamento pet","remedio pet","remédio pet","coleira","arranhador","areia higienica","areia higiênica",
     "tapete higienico","tapete higiênico","comedouro","bebedouro pet","caminha pet","shampoo pet","biscoito cachorro","osso cachorro",
     "focinheira","tablete mastigavel","tablete mastigável",
 )
+SINONIMOS_BEBIDAS_SO_BUG_MON = (
+    "monster","monster energy","red bull","energetico","energético",
+    "refrigerante","suco","agua com gas","água com gás","agua mineral","água mineral",
+    "isotonico","isotônico","gatorade","cha pronto","chá pronto","cerveja","vinho",
+    "whisky","whiskey","vodka","gin","cachaca","cachaça","licor","espumante",
+    "champanhe","tequila","bebida","bebidas",
+)
+def _eh_bebidas_so_bug_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    return _so_bug_contem_mon(tn, SINONIMOS_BEBIDAS_SO_BUG_MON)
 SINONIMOS_JOIAS_MAX_PRECO_MON = (
     "joia","joias","semijoia","semijoias","semi-joia","semi joia","bijuteria","bijuterias","pulseira","bracelete","colar","gargantilha",
     "pingente","berloque","brinco","brincos","anel","aneis","anéis","alianca","aliança","tornozeleira","broche","pandora","vivara",
@@ -6010,9 +6064,15 @@ def _eh_pet_mon(texto):
     tn = _norm_so_bug_mon(texto)
     return _so_bug_contem_mon(tn, (
         "pet", "pets", "racao", "racoes", "racao seca", "racao umida",
-        "sache de racao", "pate de racao", "antipulgas", "vermifugo", "vermifugos",
+        "sache de racao", "pate de racao", "antipulgas", "antipulga",
+        "antiparasitario", "antiparasitarios", "carrapaticida",
+        "vermifugo", "vermifugos", "vermi", "vermicida",
+        "nexgard", "bravecto", "simparic", "frontline", "advocate",
+        "drontal", "revolution", "seresto",
         "medicamento pet", "remedio pet", "petisco", "petiscos", "comedouro",
         "bebedouro pet", "areia sanitaria", "areia para gato", "coleira antipulgas",
+        "veterinario", "veterinarios", "uso veterinario", "caes", "cao", "cachorro",
+        "cachorros", "gato", "gatos", "felino", "canino",
     ))
 
 
@@ -6045,6 +6105,9 @@ def _eh_bebida_comida_mon(texto):
     return _so_bug_contem_mon(tn, (
         "bebida", "bebidas", "bebida alcoolica", "bebidas alcoolicas",
         "whisky", "whiskey", "cachaca", "vinho", "cerveja", "gin", "vodka", "licor",
+        "espumante", "champanhe", "tequila", "rum", "chopp",
+        "monster", "monster energy", "red bull", "energetico", "isotonico",
+        "gatorade", "cha pronto", "agua com gas", "suco pronto",
         "alimento", "alimentos", "comida", "comidas", "condimento", "condimentos",
         "adocante", "adocantes", "damasco", "ketchup", "xylitol",
         "refrigerante", "refrigerantes", "suco", "sucos", "energetico", "isotonico", "cha",
@@ -6139,6 +6202,8 @@ def _categoria_so_bug_ampliada_mon(texto):
         return "Cafeteira"
     if _eh_pet_mon(texto):
         return "pet"
+    if _eh_bebidas_so_bug_mon(texto):
+        return "bebidas"
     if _eh_dispositivo_optica_mon(texto):
         return "dispositivo_optica"
     if _eh_bebida_comida_mon(texto):
@@ -6170,7 +6235,11 @@ def _categoria_so_bug_ampliada_mon(texto):
                                                    "elka", "hasbro", "mattel", "fisher-price",
                                                    "fisher price", "estrela", "candide", "sunny",
                                                    "banpresto", "bandai", "takara tomy", "grow",
-                                                   "toyster", "galapagos", "xalingo", "pais e filhos"))
+                                                   "toyster", "galapagos", "xalingo", "pais e filhos",
+                                                   "canetinha", "hidrocor", "lapis de cor", "giz de cera",
+                                                   "material escolar", "estojo escolar", "mochila escolar",
+                                                   "faber-castell", "faber castell", "kids", "baby",
+                                                   "infantil", "bebe"))
     
     if tem_idade_brinquedo and tem_termo_brinquedo:
         return "brinquedo"
@@ -6191,7 +6260,10 @@ def _categoria_so_bug_ampliada_mon(texto):
         "fisher price", "estrela", "candide", "sunny",
         "banpresto", "bandai", "takara tomy", "grow",
         "toyster", "galapagos", "xalingo", "pais e filhos",
-        "woody", "elka"
+        "woody", "elka", "canetinha", "hidrocor", "lapis de cor",
+        "giz de cera", "material escolar", "estojo escolar",
+        "mochila escolar", "faber-castell", "faber castell",
+        "kids", "baby", "infantil", "bebe"
     )
     tem_termo_brinquedo = _so_bug_contem_mon(tn, termos_brinquedo_extendidos)
     
@@ -6208,7 +6280,10 @@ def _categoria_so_bug_ampliada_mon(texto):
                                "pelucia", "pelúcia", "skatenet", "patinete", "skate",
                                "patins", "roller", "bicicleta infantil", "hoverboard",
                                "infantil", "bebe", "bebê", "mordedor", "carrinho de bebe",
-                               "carrinho de bebê", "cadeirinha auto")):
+                               "carrinho de bebê", "cadeirinha auto", "canetinha",
+                               "hidrocor", "lapis de cor", "lápis de cor", "giz de cera",
+                               "material escolar", "estojo escolar", "mochila escolar",
+                               "faber-castell", "faber castell", "kids", "baby")):
         return "brinquedo"
     return None
 
@@ -6510,6 +6585,12 @@ def _validar_travas_e_bloqueios_legado_mon(
             return True, "ACIMA_TETO:Joias e Afins"
         return False, "APROVADO_TETO:Joias e Afins"
 
+    # v10.7: 2 gatilhos independentes para itens SO_BUG
+    ok60 = p is not None and p > 0 and (
+        _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
+    )
+    _g2_kwargs_mon = {"origem": origem, "canal": canal, "texto_completo": texto_full}
+
     # v11.11: Liquidificador - SO_BUG
     if _eh_liquidificador_so_bug_mon(texto_full):
         _ok_g2_liq_mon, _ = _gatilho2_bug_cadastro_mon(texto_full, p, preco_original, categoria="liquidificador", **_g2_kwargs_mon)
@@ -6517,18 +6598,18 @@ def _validar_travas_e_bloqueios_legado_mon(
             return False, "APROVADO_BUG:Liquidificador"
         return True, "SO_BUG:Liquidificador"
 
+    # v11.13: Bebidas no geral - SO_BUG
+    if _eh_bebidas_so_bug_mon(texto_full):
+        if ok60:
+            return False, "APROVADO_BUG:Bebidas"
+        return True, "SO_BUG:Bebidas"
+
     # v11.11: Itens de Pet - SO_BUG
     if _eh_pet_so_bug_mon(texto_full):
         _ok_g2_pet_mon, _ = _gatilho2_bug_cadastro_mon(texto_full, p, preco_original, categoria="pet", **_g2_kwargs_mon)
         if ok60 or _ok_g2_pet_mon:
             return False, "APROVADO_BUG:Itens de Pet"
         return True, "SO_BUG:Itens de Pet"
-
-    # v10.7: 2 gatilhos independentes para itens SO_BUG
-    ok60 = p is not None and p > 0 and (
-        _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
-    )
-    _g2_kwargs_mon = {"origem": origem, "canal": canal, "texto_completo": texto_full}
     if _eh_pecas_auto_moto_so_bug_mon(texto_full):
         _ok_g2_auto_mon, _ = _gatilho2_bug_cadastro_mon(
             texto_full, p, preco_original, categoria="pecas_auto", **_g2_kwargs_mon
@@ -6587,6 +6668,10 @@ def _validar_travas_e_bloqueios_legado_mon(
             return False, f"APROVADO_BUG:{_cat_sb}"
         if _cat_sb == "brinquedo":
             return True, "SO_BUG:Brinquedos / Infantil"
+        if _cat_sb == "bebidas":
+            return True, "SO_BUG:Bebidas"
+        if _cat_sb == "pet":
+            return True, "SO_BUG:Itens de Pet"
         return True, f"so_bug_sem_bug_{_cat_sb}"
 
     # Produtos fora de SO_BUG seguem livres no fluxo normal (tetos/travas abaixo)
