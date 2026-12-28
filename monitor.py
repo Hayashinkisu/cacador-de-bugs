@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.13"
+BOT_VERSION = "v11.14"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -396,14 +396,14 @@ TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Liquidificador", "modo": "bug"},
     {"termo": "Itens de Pet", "modo": "bug"},
     {"termo": "Joias e Afins", "modo": "ate", "valor": 100.0},
-    {"termo": "livro", "modo": "ate", "valor": 0.0},
-    {"termo": "livros", "modo": "ate", "valor": 0.0},
-    {"termo": "ebook", "modo": "ate", "valor": 0.0},
-    {"termo": "manga", "modo": "ate", "valor": 0.0},
-    {"termo": "hq", "modo": "ate", "valor": 0.0},
-    {"termo": "biografia", "modo": "ate", "valor": 0.0},
-    {"termo": "romance", "modo": "ate", "valor": 0.0},
-    {"termo": "ficção", "modo": "ate", "valor": 0.0},
+    {"termo": "livro", "modo": "bug"},
+    {"termo": "livros", "modo": "bug"},
+    {"termo": "ebook", "modo": "bug"},
+    {"termo": "manga", "modo": "bug"},
+    {"termo": "hq", "modo": "bug"},
+    {"termo": "biografia", "modo": "bug"},
+    {"termo": "romance", "modo": "bug"},
+    {"termo": "ficção", "modo": "bug"},
 ]
 
 TRAVAS_ATIVAS = _MOD_DEDUP_UNICO.TRAVAS_ATIVAS
@@ -6509,6 +6509,43 @@ def validar_travas_e_bloqueios(
         return True, "ERRO_VALIDACAO_TRAVA"
 
 
+def _eh_livro_hq_ebook_total_mon(texto, link=""):
+    """v11.14: detecta livro fisico/digital por link Amazon/ISBN ou termos do titulo."""
+    if link and "amazon." in str(link).lower():
+        try:
+            m = re.search(
+                r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?![A-Za-z0-9])",
+                str(link),
+                re.IGNORECASE,
+            )
+            if m:
+                codigo = m.group(1)
+                if re.match(r"^85\d{8}$|^65\d{8}$|^\d{9}[\dX]$", codigo, re.IGNORECASE):
+                    return True, "livro_isbn"
+        except Exception:
+            pass
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False, None
+    if re.search(r"(?i)\bisbn(?:-?\d{9}[\dX])?\b", str(texto or "")):
+        return True, "livro_isbn"
+    termos = (
+        "livro", "livros", "ebook", "ebooks", "e book", "e-book", "kindle",
+        "loja kindle", "capa comum", "capa dura", "editora", "isbn",
+        "hq", "hqs", "manga", "mangas", "biografia", "biografias",
+        "romance", "romances", "ficcao", "ficcoes", "audiobook",
+        "audiobooks", "box de livro", "box de livros", "colecao de livros",
+        "bestseller", "aventuras de",
+    )
+    for termo in termos:
+        if _so_bug_contem_mon(tn, (termo,)):
+            return True, "livro"
+    if re.search(r"(?<![a-z0-9])mangas?(?![a-z0-9])", tn):
+        if not re.search(r"mangas?\s+(?:longa|curta|bufante|raglan|3\s*4|sete oitavos)", tn):
+            return True, "livro"
+    return False, None
+
+
 def _validar_travas_e_bloqueios_legado_mon(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None, link=None,
@@ -6529,11 +6566,47 @@ def _validar_travas_e_bloqueios_legado_mon(
     if bloq_loop:
         return True, motivo_loop or "anti_loop"
 
+    p = para_numero(preco)
+    ok60 = p is not None and p > 0 and (
+        _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
+    )
+
     # v10.8: BLOQUEIO TOTAL de cafe e derivados para todas as fontes
     if _eh_cafe_bloqueio_total_mon(texto_full):
         return True, "BLOQUEIO_TOTAL:cafe"
 
-    p = para_numero(preco)
+    # v11.14: Livros fisicos/digitais SO_BUG puro (so passa com bug real >= 60% OFF)
+    _eh_livro_mon, _motivo_livro_mon = _eh_livro_hq_ebook_total_mon(texto_full, link=link)
+    if _eh_livro_mon:
+        _bug_livro_mon = bool(ok60)
+        if not _bug_livro_mon:
+            try:
+                _pc_lv, _po_lv = preco_e_original(texto_full)
+                if _po_lv is None:
+                    _m_lv = re.search(
+                        r"de\s*:?\s*r\$\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*r\$\s*([0-9.,]+)",
+                        texto_full,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    if _m_lv:
+                        _po_lv = converter_preco_br(_m_lv.group(1))
+                        _pc_lv = converter_preco_br(_m_lv.group(2))
+                _atual_lv = p if (p is not None and p > 0) else _pc_lv
+                if _atual_lv is not None and _po_lv is not None:
+                    _atual_lv_f = para_numero(_atual_lv)
+                    _po_lv_f = para_numero(_po_lv)
+                    if _atual_lv_f is not None and _po_lv_f is not None and _po_lv_f > _atual_lv_f > 0:
+                        _pct_lv = ((_po_lv_f - _atual_lv_f) / _po_lv_f) * 100.0
+                        if _pct_lv + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
+                            _bug_livro_mon = True
+            except Exception:
+                pass
+        if _bug_livro_mon:
+            return False, "APROVADO_BUG:Livros"
+        if _motivo_livro_mon == "livro_isbn":
+            return True, "SO_BUG:livro_isbn"
+        return True, "SO_BUG:Livros"
+
     eh_notebook = _eh_notebook_ou_computador_mon(texto_full)
     _sem_teto_so_bug_mon = _eh_relogio_smartwatch_so_bug_mon(texto_full) or _eh_pecas_auto_moto_so_bug_mon(texto_full)
     if p is not None:
@@ -6586,9 +6659,6 @@ def _validar_travas_e_bloqueios_legado_mon(
         return False, "APROVADO_TETO:Joias e Afins"
 
     # v10.7: 2 gatilhos independentes para itens SO_BUG
-    ok60 = p is not None and p > 0 and (
-        _desconto_bug_comprovado_mon(texto_full, p, preco_original) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
-    )
     _g2_kwargs_mon = {"origem": origem, "canal": canal, "texto_completo": texto_full}
 
     # v11.11: Liquidificador - SO_BUG
@@ -6713,6 +6783,12 @@ def _kabum_passa_travas_legado(item):
         return False, "titulo_ignorado"
     texto_norm = re.sub(r"[^a-z0-9]+", " ", normalizar(titulo)).strip()
     bug60 = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price")) + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR
+    _link_kabum = item.get("url") or item.get("permalink") or item.get("link") or ""
+    _eh_livro_k, _motivo_livro_k = _eh_livro_hq_ebook_total_mon(titulo, link=_link_kabum)
+    if _eh_livro_k and not bug60:
+        if _motivo_livro_k == "livro_isbn":
+            return False, "SO_BUG:livro_isbn"
+        return False, "SO_BUG:Livros"
     eh_notebook = _eh_notebook_ou_computador_mon(titulo)
     _sem_teto_so_bug_kabum = _eh_relogio_smartwatch_so_bug_mon(titulo) or _eh_pecas_auto_moto_so_bug_mon(titulo)
     if eh_notebook:

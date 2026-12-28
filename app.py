@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.13"
+BOT_VERSION = "v11.14"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1699,30 +1699,36 @@ def _eh_suplemento_allowlist(texto):
 def _eh_livro_hq_ebook_total(texto, link=""):
     if link and "amazon." in str(link).lower():
         try:
-            m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?:/|$)", str(link), re.IGNORECASE)
+            m = re.search(
+                r"/(?:dp|gp/product|gp/aw/d)/([A-Za-z0-9]{10})(?![A-Za-z0-9])",
+                str(link),
+                re.IGNORECASE,
+            )
             if m:
                 codigo = m.group(1)
                 if re.match(r"^85\d{8}$|^65\d{8}$|^\d{9}[\dX]$", codigo, re.IGNORECASE):
-                    return True, "BLOQUEIO_TOTAL:livro_isbn"
+                    return True, "livro_isbn"
         except Exception:
             pass
     t = _normalizar_para_termos_so_bug(texto)
     if not t:
         return False, None
     if re.search(r"(?i)\bisbn(?:-?\d{9}[\dX])?\b", str(texto or "")):
-        return True, "BLOQUEIO_TOTAL:livro_isbn"
+        return True, "livro_isbn"
     termos = (
-        "livro", "livros", "ebook", "ebooks", "hq", "hqs", "kindle",
-        "audiobook", "audiobooks", "biografia", "biografias", "romance",
-        "romances", "ficcao", "ficcoes", "bestseller", "capa comum",
-        "editora", "aventuras de",
+        "livro", "livros", "ebook", "ebooks", "e book", "e-book", "kindle",
+        "loja kindle", "capa comum", "capa dura", "editora", "isbn",
+        "hq", "hqs", "manga", "mangas", "biografia", "biografias",
+        "romance", "romances", "ficcao", "ficcao", "ficcoes",
+        "audiobook", "audiobooks", "box de livro", "box de livros",
+        "colecao de livros", "bestseller", "aventuras de",
     )
     for termo in termos:
         if _so_bug_contem(t, (termo,)):
-            return True, "BLOQUEIO_TOTAL:livro"
+            return True, "livro"
     if re.search(r"(?<![a-z0-9])mangas?(?![a-z0-9])", t):
         if not re.search(r"mangas?\s+(?:longa|curta|bufante|raglan|3\s*4|sete oitavos)", t):
-            return True, "BLOQUEIO_TOTAL:livro"
+            return True, "livro"
     return False, None
 
 
@@ -2067,19 +2073,6 @@ def _validar_travas_e_bloqueios_impl(
     if bloq_loop:
         return True, motivo_loop or "anti_loop"
 
-    # Allowlist de suplementos antes da categoria Comidas
-    if _eh_suplemento_allowlist(texto_limpo):
-        return False, None
-
-    # BLOQUEIO TOTAL: livros/HQ/ebooks/ISBN em todas as fontes
-    _bloq_livro, _motivo_livro = _eh_livro_hq_ebook_total(texto_limpo, link=link)
-    if _bloq_livro:
-        return True, _motivo_livro or "BLOQUEIO_TOTAL:livro"
-
-    # BLOQUEIO TOTAL: Cafe e derivados - 100% das fontes (Telethon e agregadores)
-    if _eh_cafe_bloqueio_total(texto_limpo):
-        return True, "BLOQUEIO_TOTAL:cafe"
-
     preco_para_travas = None
     try:
         if preco is not None:
@@ -2090,6 +2083,46 @@ def _validar_travas_e_bloqueios_impl(
     bug60, _desconto_pct, _preco_orig_num, _preco_atual_num = _desconto_bug_comprovado(
         texto_limpo, preco_para_travas, preco_original
     )
+
+    # v11.14: Livros fisicos/digitais SO_BUG puro (so passa com bug real >= 60% OFF)
+    _eh_livro, _motivo_livro = _eh_livro_hq_ebook_total(texto_limpo, link=link)
+    if _eh_livro:
+        _bug_livro = bool(bug60 and preco_para_travas is not None and preco_para_travas > 0)
+        if not _bug_livro:
+            try:
+                _pc_lv, _po_lv = extrair_preco_atual_e_antigo(texto_limpo)
+                if _po_lv is None:
+                    _m_lv = re.search(
+                        r"de\s*:?\s*r\$\s*([0-9.,]+).{0,80}?(?:por|sai por|fica por|agora)\s*:?\s*r\$\s*([0-9.,]+)",
+                        texto_limpo,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    if _m_lv:
+                        _po_lv = _parse_brl(_m_lv.group(1))
+                        _pc_lv = _parse_brl(_m_lv.group(2))
+                _atual_lv = preco_para_travas if (preco_para_travas and preco_para_travas > 0) else _pc_lv
+                if _atual_lv is not None and _po_lv is not None:
+                    _atual_lv_f = float(_atual_lv)
+                    _po_lv_f = float(_po_lv)
+                    if _po_lv_f > _atual_lv_f > 0:
+                        _pct_lv = ((_po_lv_f - _atual_lv_f) / _po_lv_f) * 100.0
+                        if _pct_lv + 1e-9 >= LIMIAR_DESCONTO_SO_BUG:
+                            _bug_livro = True
+            except Exception:
+                pass
+        if _bug_livro:
+            return False, "APROVADO_BUG:Livros"
+        if _motivo_livro == "livro_isbn":
+            return True, "SO_BUG:livro_isbn"
+        return True, "SO_BUG:Livros"
+
+    # Allowlist de suplementos antes da categoria Comidas
+    if _eh_suplemento_allowlist(texto_limpo):
+        return False, None
+
+    # BLOQUEIO TOTAL: Cafe e derivados - 100% das fontes (Telethon e agregadores)
+    if _eh_cafe_bloqueio_total(texto_limpo):
+        return True, "BLOQUEIO_TOTAL:cafe"
 
     # 2) Tetos universais (valem tambem quando ha bug real)
     eh_notebook = _eh_notebook_ou_computador(texto_limpo)
@@ -2964,14 +2997,14 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Liquidificador", "modo": "bug"},
     {"termo": "Itens de Pet", "modo": "bug"},
     {"termo": "Joias e Afins", "modo": "ate", "valor": 100.0},
-    {"termo": "livro", "modo": "ate", "valor": 0.0},
-    {"termo": "livros", "modo": "ate", "valor": 0.0},
-    {"termo": "ebook", "modo": "ate", "valor": 0.0},
-    {"termo": "manga", "modo": "ate", "valor": 0.0},
-    {"termo": "hq", "modo": "ate", "valor": 0.0},
-    {"termo": "biografia", "modo": "ate", "valor": 0.0},
-    {"termo": "romance", "modo": "ate", "valor": 0.0},
-    {"termo": "ficção", "modo": "ate", "valor": 0.0},
+    {"termo": "livro", "modo": "bug"},
+    {"termo": "livros", "modo": "bug"},
+    {"termo": "ebook", "modo": "bug"},
+    {"termo": "manga", "modo": "bug"},
+    {"termo": "hq", "modo": "bug"},
+    {"termo": "biografia", "modo": "bug"},
+    {"termo": "romance", "modo": "bug"},
+    {"termo": "ficção", "modo": "bug"},
 ]
 
 TRAVAS_ATIVAS = []
@@ -10188,7 +10221,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             except (TypeError, ValueError):
                 return True
 
-        _link_early = ""
+        _link_early = candidatos_url[0] if candidatos_url else ""
 
         # v9.6: travas e dedup diario em 0ms ANTES de qualquer HTTP
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
