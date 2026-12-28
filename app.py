@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.11"
+BOT_VERSION = "v11.12"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -791,7 +791,8 @@ def _salvar_alertados():
             if _ENVIADOS_DIA != hoje:
                 ENVIADOS.clear()
                 _ENVIADOS_DIA = hoje
-            snapshot = sorted(list(ENVIADOS))[-5000:]
+            snapshot = list(ENVIADOS)
+        snapshot = sorted(snapshot)[-5000:]
         ALERTADOS_PATH.write_text(
             json.dumps({"data": hoje, "ids": snapshot}, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -6127,6 +6128,15 @@ def _dedup_canonical_id(link="", canonical_id=""):
 def _dedup_campos(info):
     if not isinstance(info, dict):
         info = {}
+    if info.get("_dedup_prep"):
+        return (
+            str(info.get("titulo") or ""),
+            str(info.get("titulo_norm") or ""),
+            list(info.get("tokens") or []),
+            set(info.get("unidades") or []),
+            str(info.get("link_limpo") or ""),
+            str(info.get("canonical_id") or "").lower(),
+        )
     titulo = str(info.get("titulo") or "")
     norm = info.get("titulo_norm")
     if not norm:
@@ -6143,6 +6153,22 @@ def _dedup_campos(info):
         link_limpo = url_limpa_dedup(link)
     cid = str(info.get("canonical_id") or "").lower()
     return titulo, norm, list(tokens), set(unidades or []), link_limpo, cid
+
+
+def _dedup_preparar_info(info):
+    if not isinstance(info, dict) or info.get("_dedup_prep"):
+        return info
+    titulo, norm, tokens, unidades, link_limpo, cid = _dedup_campos(info)
+    if not info.get("titulo") and titulo:
+        info["titulo"] = titulo
+    info["titulo_norm"] = norm
+    info["tokens"] = tokens
+    info["unidades"] = sorted(unidades)
+    info["link_limpo"] = link_limpo
+    if cid and not info.get("canonical_id"):
+        info["canonical_id"] = cid
+    info["_dedup_prep"] = True
+    return info
 
 
 def dedup_mesmo_produto(novo, existente):
@@ -6265,12 +6291,14 @@ def _dedup_montar_info(titulo, preco, link="", canonical_id="", photo_hash="",
         "origem": str(origem or ""),
         "canal": str(canal or ""),
         "aliases": lista_aliases,
+        "_dedup_prep": True,
     }
 
 
 def _dedup_encontrar_matches_locked(info_novo, ignorar_chave=None):
     encontrados = []
     ignorar = str(ignorar_chave or "").strip()
+    _dedup_preparar_info(info_novo)
     for chave, info in list(ENVIADOS_HOJE_UNICO.items()):
         if ignorar and str(chave) == ignorar:
             continue
@@ -6278,6 +6306,7 @@ def _dedup_encontrar_matches_locked(info_novo, ignorar_chave=None):
             continue
         if info.get("status") not in ("RESERVADO", "ENVIADO", "em_envio"):
             continue
+        _dedup_preparar_info(info)
         if dedup_mesmo_produto(info_novo, info):
             encontrados.append((str(chave), info))
     return encontrados
@@ -6373,6 +6402,8 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
         preco_original=preco_original,
     )
     _dedup_limpar_dia_locked()
+    _poda_itens = None
+    _poda_remover = 0
     with LOCK_ENVIO_GLOBAL:
         matches = _dedup_encontrar_matches_locked(info_novo)
         preco_ant = 0.0
@@ -6411,12 +6442,16 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
             info_novo["preco_anterior"] = preco_ant
         ENVIADOS_HOJE_UNICO[chave_nova] = info_novo
         if len(ENVIADOS_HOJE_UNICO) > ENVIADOS_HOJE_UNICO_MAX:
-            ordenados = sorted(
-                ENVIADOS_HOJE_UNICO.items(),
-                key=lambda kv: float((kv[1] or {}).get("ts") or 0),
-            )
-            remover = len(ENVIADOS_HOJE_UNICO) - ENVIADOS_HOJE_UNICO_MAX
-            for k_rem, _ in ordenados[:remover]:
+            _poda_itens = list(ENVIADOS_HOJE_UNICO.items())
+            _poda_remover = len(ENVIADOS_HOJE_UNICO) - ENVIADOS_HOJE_UNICO_MAX
+    if _poda_itens is not None and _poda_remover > 0:
+        ordenados = sorted(
+            _poda_itens,
+            key=lambda kv: float((kv[1] or {}).get("ts") or 0),
+        )
+        remover_chaves = [k for k, _ in ordenados[:_poda_remover]]
+        with LOCK_ENVIO_GLOBAL:
+            for k_rem in remover_chaves:
                 ENVIADOS_HOJE_UNICO.pop(k_rem, None)
     _dedup_agendar_persistencia()
     if queda:
@@ -6552,12 +6587,12 @@ def _dedup_snapshot_hoje():
     with LOCK_ENVIO_GLOBAL:
         _dedup_limpar_dia_locked()
         itens = dict(ENVIADOS_HOJE_UNICO)
-        if len(itens) > ENVIADOS_HOJE_UNICO_MAX:
-            ordenados = sorted(
-                itens.items(),
-                key=lambda kv: float((kv[1] or {}).get("ts") or 0),
-            )
-            itens = dict(ordenados[-ENVIADOS_HOJE_UNICO_MAX:])
+    if len(itens) > ENVIADOS_HOJE_UNICO_MAX:
+        ordenados = sorted(
+            itens.items(),
+            key=lambda kv: float((kv[1] or {}).get("ts") or 0),
+        )
+        itens = dict(ordenados[-ENVIADOS_HOJE_UNICO_MAX:])
     return {"data": _hoje_br(), "itens": itens}
 
 
@@ -6844,22 +6879,32 @@ def _carregar_produtos_enviados():
     return dados
 
 
-def _salvar_produtos_enviados_locked():
+def _snapshot_produtos_enviados_locked():
+    if len(PRODUTOS_ENVIADOS) > MAX_PRODUTOS_MEMORIA:
+        ordenados = sorted(
+            PRODUTOS_ENVIADOS.items(),
+            key=lambda kv: float(kv[1].get("ts") or 0),
+        )
+        remover = len(PRODUTOS_ENVIADOS) - MAX_PRODUTOS_MEMORIA
+        for assinatura, _ in ordenados[:remover]:
+            PRODUTOS_ENVIADOS.pop(assinatura, None)
+    return {k: (dict(v) if isinstance(v, dict) else v) for k, v in PRODUTOS_ENVIADOS.items()}
+
+
+def _gravar_snapshot_produtos_enviados(snapshot):
     try:
-        if len(PRODUTOS_ENVIADOS) > MAX_PRODUTOS_MEMORIA:
-            ordenados = sorted(
-                PRODUTOS_ENVIADOS.items(),
-                key=lambda kv: float(kv[1].get("ts") or 0),
-            )
-            remover = len(PRODUTOS_ENVIADOS) - MAX_PRODUTOS_MEMORIA
-            for assinatura, _ in ordenados[:remover]:
-                PRODUTOS_ENVIADOS.pop(assinatura, None)
         PRODUTOS_PATH.write_text(
-            json.dumps(PRODUTOS_ENVIADOS, ensure_ascii=False, indent=2),
+            json.dumps(snapshot, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:
         log.warning("Falha ao salvar produtos_enviados.json: %s", e)
+
+
+def _salvar_produtos_enviados():
+    with PRODUTOS_LOCK:
+        snapshot = _snapshot_produtos_enviados_locked()
+    _gravar_snapshot_produtos_enviados(snapshot)
 
 
 def _limpar_produtos_expirados_locked(agora):
@@ -6927,6 +6972,11 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
         janela = JANELA_PRODUTO_SEGUNDOS
 
     agora = time.time()
+    _snapshot_prod_disco = None
+    _resultado_bloqueio = None
+    _chave_historico_salvar = ""
+    snapshot = None
+    preco_anterior_ref = None
     with PRODUTOS_LOCK:
         expirou = _limpar_produtos_expirados_locked(agora)
         entrada_sig = PRODUTOS_ENVIADOS.get(assinatura) if assinatura else None
@@ -6955,47 +7005,55 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
                 )
                 if not queda_real:
                     if expirou:
-                        _salvar_produtos_enviados_locked()
-                    return False, preco_anterior, assinatura, None
+                        _snapshot_prod_disco = _snapshot_produtos_enviados_locked()
+                    _resultado_bloqueio = (False, preco_anterior, assinatura, None)
+                    break
 
-        preco_anterior_ref = _preco_entrada(encontrados[0]) if encontrados else None
-        try:
-            chave_historico = _gerar_chave_canonica(texto, preco_ref)
-        except Exception:
-            chave_historico = ""
-        snapshot = {
-            "anterior": dict(entrada_sig) if isinstance(entrada_sig, dict) else None,
-            "anterior_url": dict(entrada_url) if isinstance(entrada_url, dict) else None,
-            "anterior_titulo": dict(entrada_titulo) if isinstance(entrada_titulo, dict) else None,
-            "chave_url": chave_url,
-            "chave_titulo": chave_titulo,
-            "chave_historico": chave_historico,
-            "preco": preco_ref,
-            "ts": agora,
-        }
-        dia_hoje = _hoje_br()
-        unidades_lista = sorted(unidades_novo)
-        if assinatura:
-            PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
-        if chave_url:
-            PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
-        if chave_titulo:
-            PRODUTOS_ENVIADOS[chave_titulo] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
-        _salvar_produtos_enviados_locked()
-        # Salvar histórico de dedup blindado (24h)
-        if chave_historico:
+        if _resultado_bloqueio is None:
+            preco_anterior_ref = _preco_entrada(encontrados[0]) if encontrados else None
             try:
-                historico_atual = _carregar_historico_enviados()
-                historico_atual[chave_historico] = agora
-                _salvar_historico_enviados(historico_atual)
+                chave_historico = _gerar_chave_canonica(texto, preco_ref)
             except Exception:
-                pass
-        return True, preco_anterior_ref, assinatura, snapshot
+                chave_historico = ""
+            snapshot = {
+                "anterior": dict(entrada_sig) if isinstance(entrada_sig, dict) else None,
+                "anterior_url": dict(entrada_url) if isinstance(entrada_url, dict) else None,
+                "anterior_titulo": dict(entrada_titulo) if isinstance(entrada_titulo, dict) else None,
+                "chave_url": chave_url,
+                "chave_titulo": chave_titulo,
+                "chave_historico": chave_historico,
+                "preco": preco_ref,
+                "ts": agora,
+            }
+            dia_hoje = _hoje_br()
+            unidades_lista = sorted(unidades_novo)
+            if assinatura:
+                PRODUTOS_ENVIADOS[assinatura] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
+            if chave_url:
+                PRODUTOS_ENVIADOS[chave_url] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
+            if chave_titulo:
+                PRODUTOS_ENVIADOS[chave_titulo] = {"preco": preco_ref, "ts": agora, "dia": dia_hoje, "unidades": unidades_lista}
+            _snapshot_prod_disco = _snapshot_produtos_enviados_locked()
+            _chave_historico_salvar = chave_historico
+    if _snapshot_prod_disco is not None:
+        _gravar_snapshot_produtos_enviados(_snapshot_prod_disco)
+    # Salvar histórico de dedup blindado (24h) fora do PRODUTOS_LOCK
+    if _chave_historico_salvar:
+        try:
+            historico_atual = _carregar_historico_enviados()
+            historico_atual[_chave_historico_salvar] = agora
+            _salvar_historico_enviados(historico_atual)
+        except Exception:
+            pass
+    if _resultado_bloqueio is not None:
+        return _resultado_bloqueio
+    return True, preco_anterior_ref, assinatura, snapshot
 
 
 def desfazer_reserva_produto(assinatura, snapshot):
     if not snapshot:
         return
+    _snapshot_prod_disco = None
     with PRODUTOS_LOCK:
         chaves = []
         if assinatura:
@@ -7021,7 +7079,9 @@ def desfazer_reserva_produto(assinatura, snapshot):
                 PRODUTOS_ENVIADOS.pop(chave, None)
             else:
                 PRODUTOS_ENVIADOS[chave] = anterior
-        _salvar_produtos_enviados_locked()
+        _snapshot_prod_disco = _snapshot_produtos_enviados_locked()
+    if _snapshot_prod_disco is not None:
+        _gravar_snapshot_produtos_enviados(_snapshot_prod_disco)
     chave_historico = str(snapshot.get("chave_historico") or "").strip()
     if chave_historico:
         try:
@@ -8751,7 +8811,7 @@ def enviar_telegram(*args, **kwargs):
             fut_c = None
         if fut_c is not None:
             try:
-                return fut_c.result(timeout=70)
+                return fut_c.result(timeout=20)
             except Exception:
                 return False
     return enviar_oferta_blindada(*args, **kwargs)
@@ -8814,6 +8874,12 @@ def enviar_oferta_blindada(
             _canal_log, _titulo_log, motivo,
         )
         return False
+
+    def _barrar_sem_foto():
+        _registrar_falha_item("sem_foto_valida", link=link_eff, titulo=titulo_eff)
+        _cancelar_dedup_envio()
+        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
+        return _fluxo_barrar("sem_foto_valida")
 
     # TRAVA v9.4: bloqueio de origem propria / loop (@Promos e grupos de destino)
     if _nome_eh_destino_bot(origem, canal):
@@ -9118,9 +9184,7 @@ def enviar_oferta_blindada(
             log.info("Foto externa abortada/ausente em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
     # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
     if not foto_bytes:
-        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
-        _cancelar_dedup_envio()
-        return _fluxo_barrar("sem_foto_valida")
+        return _barrar_sem_foto()
 
     # --- DEFENSIVE CHECK: validacao final de travas antes do envio real no Telegram ---
     if not eh_teste_manual:
@@ -9140,9 +9204,7 @@ def enviar_oferta_blindada(
 
     # v10.8: foto 100% obrigatoria - PROIBIDO fallback para sendMessage sem foto.
     if not foto_bytes:
-        log.info("Sem foto valida (%s); oferta descartada silenciosamente.", origem)
-        _cancelar_dedup_envio()
-        return _fluxo_barrar("sem_foto_valida")
+        return _barrar_sem_foto()
 
     if _reserva_unica_info and _reserva_unica_info.get("queda"):
         for cid_antigo, mid_antigo in _reserva_unica_info.get("msg_antigas") or []:
@@ -9194,8 +9256,7 @@ def enviar_oferta_blindada(
         log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
     # v10.8: upload de foto falhou -> cancela reserva e descarta (sem fallback de texto).
-    _cancelar_dedup_envio()
-    return _fluxo_barrar("sem_foto_valida")
+    return _barrar_sem_foto()
 
 
 def formatar_preco(preco):
@@ -9820,7 +9881,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         except Exception:
             _precisa_resolver_link = False
         if _precisa_resolver_link:
-            _link_resolvido = _limpar_link_para_envio(link_envio, origem=origem)
+            _link_resolvido = await asyncio.to_thread(_limpar_link_para_envio, link_envio, origem=origem)
             if not _link_resolvido or not _eh_link_produto_direto(_link_resolvido):
                 log.info("[CANAL] %s -> BARRADO: link_nao_direto", titulo_hist or username_hist or "canal")
                 return False
@@ -9864,14 +9925,14 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 return False
         _reserva_unica_info = None
         async with _get_produtos_async_lock():
-            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
-                texto, preco, link_prod or link_envio
+            deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = await asyncio.to_thread(
+                reservar_envio_produto, texto, preco, link_prod or link_envio
             )
             if not deve_enviar:
                 log.info("[CANAL] %s -> BARRADO: repetido/bloqueado dedup", titulo_hist or username_hist or "canal")
                 return False
             if not assinatura_prod and ja_enviado(chave):
-                desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
                 log.info("[CANAL] %s -> BARRADO: ja enviado", titulo_hist or username_hist or "canal")
                 return False
             alerta = formatar_alerta_telegram(
@@ -9888,7 +9949,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             preco_original=preco_antigo_q,
         )
         if not _reserva_unica_info.get("permitido"):
-            desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
             log.info("[CANAL] %s -> BARRADO: dedup_persistente_hoje", titulo_hist or username_hist or "canal")
             return False
 
@@ -9916,7 +9977,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             _reserva_unica=_reserva_unica_info,
         ):
             cancelar_oferta_dia_unico(_reserva_unica_info)
-            desfazer_reserva_produto(assinatura_prod, reserva_prod)
+            await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
             log.info("[CANAL] %s -> BARRADO: falha envio/foto obrigatoria", titulo_hist or username_hist or "canal")
             return False
         return True
@@ -10017,7 +10078,7 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
         if not _canal_telegram_permitido_para_leitura(ent, destino_ids):
             continue
         try:
-            async with _telethon_io_guard(timeout=45) as lock_ok:
+            async with _telethon_io_guard(timeout=15) as lock_ok:
                 if not lock_ok:
                     continue
                 mensagens = []
@@ -10051,7 +10112,7 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 foto_msg = None
                 if getattr(msg, "photo", None) or getattr(msg, "media", None):
                     try:
-                        async with _telethon_io_guard(timeout=20) as _ok_foto_scan:
+                        async with _telethon_io_guard(timeout=10) as _ok_foto_scan:
                             if _ok_foto_scan:
                                 foto_msg = await _baixar_foto_nativa_telethon(client, msg)
                     except Exception:
@@ -10541,7 +10602,68 @@ _IMAGEM_ML_CACHE_LOCK = threading.Lock()
 _IMAGEM_ML_TTL = 600.0
 _FOTO_FALHA_CACHE = {}
 _FOTO_FALHA_CACHE_LOCK = threading.Lock()
-_FOTO_FALHA_TTL = 300.0
+_FOTO_FALHA_TTL = 900.0
+_ITEM_FALHA_CACHE = {}
+_ITEM_FALHA_CACHE_LOCK = threading.Lock()
+_ITEM_FALHA_TTL = 900.0
+_ITEM_FALHA_MAX = 2000
+
+
+def _chaves_falha_item(link="", titulo="", texto=""):
+    chaves = []
+    try:
+        link_limpo = url_limpa_dedup(link) if link else ""
+    except Exception:
+        link_limpo = ""
+    if link_limpo:
+        chaves.append("link:" + link_limpo)
+    base = str(titulo or "").strip() or str(texto or "")
+    if base:
+        try:
+            titulo_norm = normalizar_titulo_dedup(base)[:160]
+        except Exception:
+            titulo_norm = ""
+        if titulo_norm:
+            chaves.append("titulo:" + titulo_norm)
+    return chaves
+
+
+def _registrar_falha_item(motivo, link="", titulo="", texto=""):
+    try:
+        chaves = _chaves_falha_item(link=link, titulo=titulo, texto=texto)
+        if not chaves:
+            return
+        agora = time.time()
+        with _ITEM_FALHA_CACHE_LOCK:
+            if len(_ITEM_FALHA_CACHE) >= _ITEM_FALHA_MAX:
+                for k in sorted(
+                    _ITEM_FALHA_CACHE, key=lambda x: _ITEM_FALHA_CACHE[x][0]
+                )[:_ITEM_FALHA_MAX // 4]:
+                    _ITEM_FALHA_CACHE.pop(k, None)
+            for chave in chaves:
+                _ITEM_FALHA_CACHE[chave] = (agora, str(motivo or ""))
+    except Exception:
+        pass
+
+
+def _item_falha_recente(link="", titulo="", texto=""):
+    try:
+        chaves = _chaves_falha_item(link=link, titulo=titulo, texto=texto)
+        if not chaves:
+            return False
+        agora = time.time()
+        with _ITEM_FALHA_CACHE_LOCK:
+            for chave in chaves:
+                item = _ITEM_FALHA_CACHE.get(chave)
+                if not item:
+                    continue
+                ts, _motivo = item
+                if agora - float(ts or 0) <= _ITEM_FALHA_TTL:
+                    return True
+                _ITEM_FALHA_CACHE.pop(chave, None)
+        return False
+    except Exception:
+        return False
 
 
 def _host_em_lista(host, dominios):
@@ -11684,7 +11806,7 @@ def _limpar_link_para_envio(url, origem=""):
         return ""
     if not u.lower().startswith(("http://", "https://")):
         u = "https://" + u.lstrip("/")
-    direto = _resolver_link_direto_global(u, origem=origem, timeout=5.0)
+    direto = _resolver_link_direto_global(u, origem=origem, timeout=3.5)
     if direto:
         direto = normalizar_link_produto(direto) or direto
         if direto and _eh_link_produto_direto(direto):
@@ -11883,7 +12005,7 @@ def _preferir_ipv4_http():
                 pass
 
 
-def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=5):
+def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=3.5):
     chave = str(url_oferta or "").strip()
     if not chave:
         return "", ""
@@ -11903,7 +12025,7 @@ def resolver_oferta_portal(url_oferta, origem="", session=None, timeout=5):
     return resultado
 
 
-def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=5):
+def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.5):
     """Abre a oferta no Pelando/Promobit e retorna (link_direto_loja, cupom).
 
     Regra estrita: NUNCA retorna o link do Pelando/Promobit nem link /social/.
@@ -13658,6 +13780,11 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             texto = (item.get("texto") or "").strip()
             if not texto:
                 continue
+            if _item_falha_recente(
+                link=item.get("link") or extrair_primeiro_link(texto),
+                titulo=(limpar_nome_produto(texto) or "")[:200],
+            ):
+                continue
             resultados = _resultados_oferta_por_destino(texto)
             if not resultados:
                 continue
@@ -13707,7 +13834,7 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                     desfazer_reserva_produto(assinatura_prod, reserva_prod)
                     continue
                 if resolvido is nao_resolvido:
-                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
+                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=3.5)
                 link_destino, cupom_pagina = resolvido
                 link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                 if not link_destino or not _eh_link_produto_direto(link_destino):
@@ -13717,6 +13844,11 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                         log.info("Oferta de portal: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
                     else:
                         log.info("Oferta de portal descartada sem URL direta de loja (%s): %s", origem, link_prod)
+                        _registrar_falha_item(
+                            "link_invalido",
+                            link=link_prod,
+                            titulo=(limpar_nome_produto(texto) or "")[:200],
+                        )
                         desfazer_reserva_produto(assinatura_prod, reserva_prod)
                         continue
                 cupom = cupom_pagina or item.get("cupom") or ""
@@ -14158,6 +14290,11 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
         texto = str(item.get("texto") or "").strip()
         if not texto:
             continue
+        if _item_falha_recente(
+            link=item.get("link") or extrair_primeiro_link(texto),
+            titulo=(limpar_nome_produto(texto) or "")[:200],
+        ):
+            continue
         frente_item = item.get("_fonte_varredura") or "Portal"
         preco_item = item.get("preco")
         try:
@@ -14290,12 +14427,17 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                     cupom_pagina = ""
                     if not link_destino:
                         log.info("Varredura: oferta Telegram sem link original valido (%s): %s", origem, link_prod)
+                        _registrar_falha_item(
+                            "link_invalido",
+                            link=link_prod,
+                            titulo=(limpar_nome_produto(texto) or "")[:200],
+                        )
                         desfazer_reserva_produto(assinatura_prod, reserva_prod)
                         falhou_link = True
                         continue
                 else:
                     if resolvido is nao_resolvido:
-                        resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=5.0)
+                        resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=3.5)
                     link_destino, cupom_pagina = resolvido
                     link_destino = _limpar_link_para_envio(link_destino, origem=origem)
                     if not link_destino or not _eh_link_produto_direto(link_destino):
@@ -14305,6 +14447,11 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                             log.info("Varredura: resolvedor falhou, usando URL original limpa (%s): %s", origem, link_destino)
                         else:
                             log.info("Varredura: oferta sem URL direta de loja (%s): %s", origem, link_prod)
+                            _registrar_falha_item(
+                                "link_invalido",
+                                link=link_prod,
+                                titulo=(limpar_nome_produto(texto) or "")[:200],
+                            )
                             desfazer_reserva_produto(assinatura_prod, reserva_prod)
                             falhou_link = True
                             continue
