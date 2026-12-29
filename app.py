@@ -44,7 +44,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.14"
+BOT_VERSION = "v11.15"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -2074,6 +2074,17 @@ def _limite_preco_notebook():
     return 5000.0
 
 
+TERMOS_BLOQUEIO_TOTAL_INFANTIL = (
+    "infantil", "bebe", "baby", "kids", "crianca", "fralda", "mamadeira",
+    "chupeta", "carrinho de bebe", "cadeira de refeicao", "cadeirao",
+    "berco", "brinquedo", "lego", "hot wheels", "boneca", "boneco", "nerf",
+    "pelucia", "blocos de montar", "toy story", "elka", "hasbro", "mattel",
+    "fisher price", "estrela", "funko", "pampers", "huggies", "burigotto",
+    "cosco kids", "johnson s baby", "johnsons baby", "patinete infantil",
+    "bicicleta infantil", "triciclo",
+)
+
+
 def _validar_travas_e_bloqueios_impl(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None,
@@ -2114,6 +2125,10 @@ def _validar_travas_e_bloqueios_impl(
     bug60, _desconto_pct, _preco_orig_num, _preco_atual_num = _desconto_bug_comprovado(
         texto_limpo, preco_para_travas, preco_original
     )
+
+    # v11.15: Bloqueio TOTAL infantil/bebe/brinquedo - 100% em qualquer preco ou desconto
+    if _contem_termo(texto_limpo, TERMOS_BLOQUEIO_TOTAL_INFANTIL):
+        return True, "BLOQUEIO_TOTAL:infantil"
 
     # v11.14: Livros fisicos/digitais SO_BUG puro (so passa com bug real >= 60% OFF)
     _eh_livro, _motivo_livro = _eh_livro_hq_ebook_total(texto_limpo, link=link)
@@ -2264,8 +2279,9 @@ def _validar_travas_e_bloqueios_impl(
 
     try:
         unificado = _listas_travas_unificadas()
-    except Exception:
-        unificado = {}
+    except Exception as e:
+        log.error("ERRO_VALIDACAO_TRAVA listas: %s", e)
+        return True, "ERRO_VALIDACAO_TRAVA"
 
     # 4a) BLOQUEIO_TOTAL (maior precedencia)
     for termo in unificado.get("total") or []:
@@ -2315,14 +2331,16 @@ def _validar_travas_e_bloqueios_impl(
         bloq_din, motivo_din = aplicar_filtros_dinamicos(texto_limpo, preco_para_travas, preco_original)
         if bloq_din:
             return True, motivo_din or "bloqueado_dinamico"
-    except Exception:
-        pass
+    except Exception as e:
+        log.error("ERRO_VALIDACAO_TRAVA filtros: %s", e)
+        return True, "ERRO_VALIDACAO_TRAVA"
     try:
         bloq_num, motivo_num = _travas_teto_por_numero(texto_limpo, preco_para_travas)
         if bloq_num:
             return True, motivo_num or "bloqueado_ate_atingir_valor"
-    except Exception:
-        pass
+    except Exception as e:
+        log.error("ERRO_VALIDACAO_TRAVA teto: %s", e)
+        return True, "ERRO_VALIDACAO_TRAVA"
     for entrada in list(unificado.get("ate") or []) + list(unificado.get("acima") or []):
         if not isinstance(entrada, dict) or entrada.get("ativo") is False:
             continue
@@ -3050,6 +3068,8 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "romance", "modo": "bug"},
     {"termo": "ficção", "modo": "bug"},
 ]
+
+_TRAVAS_SISTEMA_PADRAO.extend({"termo": _t, "modo": "total"} for _t in TERMOS_BLOQUEIO_TOTAL_INFANTIL)
 
 TRAVAS_ATIVAS = []
 TRAVAS_ATIVAS_LOCK = threading.RLock()
@@ -4283,7 +4303,8 @@ def _limpar_linhas_nao_preco(texto):
     kw_ignorar = ("cupom", "ative o cupom", "off", "%", "frete", "1a compra", "1ª compra", "primeira compra", "parcel", "10x", "12x", "juros")
     for linha in str(texto or "").splitlines():
         ll = linha.lower()
-        if any(k in ll for k in kw_ignorar):
+        tem_moeda = bool(re.search(r"r\$|brl", ll))
+        if any(k in ll for k in kw_ignorar) and not tem_moeda:
             continue
         linhas_ok.append(linha)
     return "\n".join(linhas_ok)
@@ -4357,24 +4378,6 @@ def extrair_preco_atual_e_antigo(texto):
                 return b, a
             if b > a:
                 return a, b
-    m5 = re.search(
-        rf"(?i)\bde\s*:?\s*({num})\s*(?:por|sai por|fica por|agora|caiu para|->|→)\s*:?\s*({num})",
-        t,
-    )
-    if m5:
-        antigo = _parse_brl(m5.group(1))
-        atual = _parse_brl(m5.group(2))
-        if antigo is not None and atual is not None and antigo > atual:
-            return atual, antigo
-    m6 = re.search(
-        rf"(?i)\b(?:era|antes)\s*:?\s*({num}).{{0,40}}?(?:agora|por|hoje)\s*:?\s*({num})",
-        t,
-    )
-    if m6:
-        antigo = _parse_brl(m6.group(1))
-        atual = _parse_brl(m6.group(2))
-        if antigo is not None and atual is not None and antigo > atual:
-            return atual, antigo
     if cur_val is not None:
         return (cur_val, None)
     m_price = re.search(rf"(?i)\bR\$\s*({num})", t)
@@ -5342,7 +5345,17 @@ def reagrupar_palavras_picotadas(titulo, link=None):
 
 def sanitizar_titulo(texto):
     t = str(texto or "")
-    t = re.split(r"(?i)\b(?:ative\s+o|cupom|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé])\b|\(an[uú]ncio\)", t, maxsplit=1)[0]
+    t = re.split(
+        r"(?i)\b(?:ative\s+o|cupom|cupons|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé]|segue|siga)\b"
+        r"|\(an[uú]ncio\)"
+        r"|\b(?:de|por|sai\s+por|fica\s+por|agora|apenas|a\s+partir\s+de)\s*:?\s*r\$\s*\d"
+        r"|\br\$\s*\d"
+        r"|\b(?:em\s+)?at[eé]\s+\d{1,2}\s*x\b"
+        r"|\b\d{1,2}\s*x\s+(?:de\s+)?(?:sem\s+juros\s+)?r\$"
+        r"|\b\d{1,3}(?:\.\d{3})*\s*%\s*(?:off|de\s+desconto)\b",
+        t,
+        maxsplit=1,
+    )[0]
     t = re.sub(r"\(\s*-\s*\d+%\s*\)", "", t)
     for _ in range(3):
         t = re.sub(r"\(\s*\)", "", t)
@@ -5350,7 +5363,8 @@ def sanitizar_titulo(texto):
         t = re.sub(r"(?i)\bfrete\s+gr[aá]tis\s*$", "", t.strip())
         t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t.strip())
         t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
-    t = re.sub(r"\b(DE|POR)\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+    t = re.sub(r"\b(DE|POR)\s*:?\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+    t = re.sub(r"(?i)\b(?:de|por)\s*:?\s*$", "", t).strip(" -|:;,.")
     t = re.sub(r"^[A-ZÀ-Ú][^,]*,\s*no\s+precinho\s+", "", t)
     t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
     return t
@@ -5401,6 +5415,10 @@ def limpar_nome_produto(texto):
         r"\bcupom\b\s*:?.*$",
         r"\buse\s+o\s+cupom\b.*$",
         r"\bresgate\s+o\s+cupom\b.*$",
+        r"\bsegue\b.*$",
+        r"\bsiga\b.*$",
+        r"\bnosso\s+perfil\b.*$",
+        r"\bperfil\s+do\s+ml\b.*$",
         r"\(\s*\+?\s*por\s*-?\s*\)",
         r"-?\s*(?:an)?[uú]ncio\b",
         r"\ban[uú]ncio\b",
@@ -5423,15 +5441,16 @@ def limpar_nome_produto(texto):
         r"(?i)somente pelo app",
         r"(?i)link app",
         r"(?i)link:",
-        r"(?i)cupom:",
+        r"(?i)cupom\s*:.*$",
+        r"(?i)segue\b.*$",
         r"(?i)resgate",
         r"(?i)adicione ao carrinho",
         r"(?i)abra o link",
     ]
     for pat in padroes_cortar_titulo:
-        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
+        t = re.sub(pat, " ", t, flags=re.IGNORECASE | re.MULTILINE)
     for pat in padroes_remove:
-        t = re.sub(pat, " ", t, flags=re.IGNORECASE)
+        t = re.sub(pat, " ", t, flags=re.IGNORECASE | re.MULTILINE)
     linhas = []
     for ln in t.splitlines():
         ln2 = ln.strip(" -|?\t")
@@ -5454,7 +5473,9 @@ def limpar_nome_produto(texto):
     t_limpo = _juntar_palavras_picotadas(t_limpo)
     if len(t_limpo) > 140:
         t_limpo = t_limpo[:137].rstrip() + "..."
-    return t_limpo.strip() or t.strip() or "Oferta"
+    if not re.search(r"[A-Za-zÀ-ÿ]{2,}", t_limpo):
+        return "Oferta"
+    return t_limpo.strip() or "Oferta"
 
 
 def nome_produto_valido(texto):
@@ -5942,12 +5963,7 @@ def _carregar_alertados():
 
 
 def _salvar_alertados():
-    try:
-        with ENVIADOS_LOCK:
-            data = list(ENVIADOS)[-5000:]
-        ALERTADOS_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
-        log.warning("Falha ao salvar alertados.json: %s", e)
+    _dedup_gravar_snapshot(_dedup_snapshot_hoje())
 
 
 # carrega dedup persistente
@@ -7577,18 +7593,6 @@ def ja_enviado(chave):
                 chave_canonica = _gerar_chave_canonica(titulo_texto, preco)
                 if chave_canonica in historico:
                     return True
-        except Exception:
-            pass
-        ENVIADOS.add(chave)
-        if len(ENVIADOS) > 8000:
-            extras = len(ENVIADOS) - 5000
-            if extras > 0:
-                for i, k in enumerate(list(ENVIADOS)):
-                    ENVIADOS.discard(k)
-                    if i + 1 >= extras:
-                        break
-        try:
-            _salvar_alertados()
         except Exception:
             pass
         return False
@@ -16492,6 +16496,10 @@ def _sincronizar_travas_padrao_escopo(escopo):
                 "valor": float(padrao.get("valor") or 0),
                 "ativo": True,
             })
+            dyn.add(tn)
+            alterou = True
+        elif padrao.get("modo") == "total":
+            escopo.setdefault("bloqueados_total", []).append(termo)
             dyn.add(tn)
             alterou = True
         elif padrao.get("modo") == "bug":

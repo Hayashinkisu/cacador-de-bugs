@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.14"
+BOT_VERSION = "v11.15"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
@@ -2359,6 +2359,17 @@ def _cancelar_cola_segura_ram_mon(reserva):
 
 def sanitizar_titulo(texto):
 	t = str(texto or "")
+	t = re.split(
+		r"(?i)\b(?:ative\s+o|cupom|cupons|resgate|use\s+o|vendido\s+por|ou\s+em\s+at[eé]|segue|siga)\b"
+		r"|\(an[uú]ncio\)"
+		r"|\b(?:de|por|sai\s+por|fica\s+por|agora|apenas|a\s+partir\s+de)\s*:?\s*r\$\s*\d"
+		r"|\br\$\s*\d"
+		r"|\b(?:em\s+)?at[eé]\s+\d{1,2}\s*x\b"
+		r"|\b\d{1,2}\s*x\s+(?:de\s+)?(?:sem\s+juros\s+)?r\$"
+		r"|\b\d{1,3}(?:\.\d{3})*\s*%\s*(?:off|de\s+desconto)\b",
+		t,
+		maxsplit=1,
+	)[0]
 	for _ in range(3):
 		t = re.sub(r"\(\s*\)", "", t)
 		t = re.sub(r"\[\s*\]", "", t)
@@ -2369,7 +2380,8 @@ def sanitizar_titulo(texto):
 		t = re.sub(r"\b(?:programe\s+e\s+poupe|cancele\s+quando\s+quiser|no\s+pix)\b.*$", "", t).strip()
 		t = re.sub(r"\b(?:coloque\s+no|use\s+o|se\s+der\s+erro)\b.*$", "", t).strip()
 		t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
-	t = re.sub(r"\b(DE|POR)\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+	t = re.sub(r"\b(DE|POR)\s*:?\s*(R\$\s*)?\d+([.,]\d{1,2})?\s*$", "", t)
+	t = re.sub(r"(?i)\b(?:de|por)\s*:?\s*$", "", t).strip(" -|:;,.")
 	t = re.sub(r"\(\s*-\s*\d+%\s*\)", "", t)
 	t = re.sub(r"^[A-ZÀ-Ú][^,]*,\s*no\s+precinho\s+", "", t)
 	t = re.sub(r"\s+", " ", t).strip(" -|:;,.")
@@ -3069,8 +3081,8 @@ def avaliar_mensagem_telegram(mensagem):
         # Verificar se algum desses codigos ja foi enviado hoje
         hoje = _hoje_br()
         codigos_ja_enviados = set()
-        dados_hoje = _carregar_enviados_hoje_mon()
-        itens_hoje = dados_hoje.get("itens") or {}
+        with _ENVIO_LOCK:
+            itens_hoje = dict(ENVIADOS_HOJE_UNICO)
         for cod in codigos:
             for chave, reg in itens_hoje.items():
                 if reg.get("preco") is None and reg.get("titulo", "").startswith("Cupons da Hora"):
@@ -4413,6 +4425,11 @@ def _limpar_titulo_monitor(titulo):
     t = str(titulo or "").strip()
     if not t:
         return ""
+    t = re.split(
+        r"(?i)\b(?:cupom|cupons|use\s+o\s+cupom|ative\s+o\s+cupom|segue|siga|vendido\s+por)\b",
+        t,
+        maxsplit=1,
+    )[0]
     lixo = [
         r"(?i)\buse\s+o\s+cupom\b[^\n|]*",
         r"(?i)\bcoloque\s+no\b[^\n|]*",
@@ -4429,6 +4446,10 @@ def _limpar_titulo_monitor(titulo):
     ]
     for rg in lixo:
         t = re.sub(rg, " ", t)
+    t = re.sub(r"(?i)\b(?:de|por)\s*:?\s*(?:\||$)", " ", t)
+    t = re.sub(r"(?i)\b(?:em\s+)?at[eé]\s+\d{1,2}\s*x\b.*$", " ", t)
+    t = re.sub(r"(?i)\b\d{1,2}\s*x\s+de\s+r\$.*$", " ", t)
+    t = re.sub(r"(?i)\b\d{1,3}(?:\.\d{3})*\s*%\s*off\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip(" -|")
     t = re.sub(r"(?i)(?:\s+|^)ou\s*[.\-;:,]*\s*$", "", t).strip(" -|:;,.")
     # v9.8: titulo picotado - agrupa palavras quebradas (And roid -> Android, Fech adura -> Fechadura)
@@ -6527,23 +6548,15 @@ def validar_travas_e_bloqueios(
 ):
     """Validador unico compartilhado com app.py (fail-closed)."""
     modulo = _MOD_DEDUP_UNICO
-    if modulo is not sys.modules.get(__name__):
-        fn = getattr(modulo, "validar_travas_e_bloqueios", None)
-        if callable(fn):
-            try:
-                return fn(
-                    titulo, preco, preco_original, categoria=categoria,
-                    origem=origem, canal=canal, msg=msg,
-                    texto_completo=texto_completo, link=link,
-                )
-            except Exception as e:
-                print(f"[ERRO_VALIDACAO_TRAVA] {e}", file=sys.stderr)
-                return True, "ERRO_VALIDACAO_TRAVA"
+    fn = getattr(modulo, "validar_travas_e_bloqueios", None)
+    if not callable(fn):
+        print("[ERRO_VALIDACAO_TRAVA] validador unico indisponivel", file=sys.stderr)
+        return True, "ERRO_VALIDACAO_TRAVA"
     try:
-        return _validar_travas_e_bloqueios_legado_mon(
+        return fn(
             titulo, preco, preco_original, categoria=categoria,
-            origem=origem, canal=canal, msg=msg, texto_completo=texto_completo,
-            link=link,
+            origem=origem, canal=canal, msg=msg,
+            texto_completo=texto_completo, link=link,
         )
     except Exception as e:
         print(f"[ERRO_VALIDACAO_TRAVA] {e}", file=sys.stderr)
