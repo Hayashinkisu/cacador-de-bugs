@@ -4971,15 +4971,18 @@ def enviar_oferta_blindada(
             if bloqueado_link:
                 return _barrar("link_quebrado:" + str(motivo_link or ""))
 
-        if preco_orig_val is not None and preco_val is not None and preco_orig_val > 0:
-            desconto_pct = ((preco_orig_val - preco_val) / preco_orig_val) * 100
-            if desconto_pct + 1e-9 >= LIMIAR_DESCONTO_SO_BUG_MONITOR:
-                print(
-                    "ALERTA DE BUG ENCONTRADO\n"
-                    "%s\n\nDe: R$ %s\nPor: R$ %s (%.0f%% OFF)\n"
-                    % (titulo_val, formatar_moeda(preco_orig_val), formatar_moeda(preco_val), desconto_pct),
-                    file=sys.stderr,
-                )
+        if res_unica.get("queda"):
+            _pa_bug = para_numero(res_unica.get("preco_anterior"))
+            _pc_bug = para_numero(res_unica.get("preco_atual") or preco_val)
+            if _pa_bug and _pc_bug and _pa_bug > 0 and _pc_bug > 0 and _pa_bug > _pc_bug:
+                desconto_pct = ((_pa_bug - _pc_bug) / _pa_bug) * 100
+                if desconto_pct + 1e-9 >= 65.0:
+                    print(
+                        "ALERTA DE BUG CONFIRMADO (HISTORICO)\n"
+                        "%s\n\nDe: R$ %s\nPor: R$ %s (%.0f%% OFF)\n"
+                        % (titulo_val, formatar_moeda(_pa_bug), formatar_moeda(_pc_bug), desconto_pct),
+                        file=sys.stderr,
+                    )
 
         if not imagem and not eh_telegram:
             imagem = _capturar_imagem_pagina_com_limite(link_direto or link_bruto, limite=3.5)

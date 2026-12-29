@@ -5658,14 +5658,6 @@ def _eh_bug_real_para_titulo(texto, preco=None, preco_antigo=None, preco_antigo_
         return True
     if _preco_simbolico_bug_valido(texto_original, preco):
         return True
-    pct = _desconto_real_bug_percentual(texto_original, preco, preco_antigo=preco_antigo)
-    if pct + 1e-9 >= 85.0:
-        try:
-            _atual_q, _orig_q = extrair_preco_atual_e_antigo(texto_original)
-        except Exception:
-            _atual_q, _orig_q = None, None
-        if _orig_q is not None and _atual_q is not None and (_orig_q - _atual_q) >= 150.0:
-            return True
     if preco_antigo_confirmado and preco is not None and preco_antigo is not None:
         try:
             if float(preco_antigo) > float(preco):
@@ -9762,7 +9754,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
         preco_antigo_confirmado=(_preco_hist is not None),
     )
     bug60, desconto_pct, preco_orig_bug, preco_atual_bug = _desconto_bug_comprovado(
-        texto_original, preco, preco_antigo if preco_antigo is not None else preco_anterior_produto
+        texto_original, preco, _preco_hist
     )
     eh_layout_cupons = (
         str(tipo or "").strip().lower() == "cupons"
@@ -9792,7 +9784,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
 
     if vip_notebook:
         linhas.append(TITULO_ALERTA_VIP)
-    elif bug60 and preco_orig_bug is not None and preco_atual_bug is not None:
+    elif eh_alerta_bug:
         linhas.append(TITULO_ALERTA_BUG)
     else:
         linhas.append(TITULO_OFERTA_NORMAL)
@@ -9810,7 +9802,7 @@ def montar_alerta(texto, link, preco, origem, tipo=None, cupom=None, link_cupom=
             linhas.append(f"{formatar_preco(preco)} (era {formatar_preco(preco_ref)} • -{pct:.0f}% OFF)")
         else:
             linhas.append(formatar_preco(preco))
-    elif bug60 and preco_orig_bug is not None and preco_atual_bug is not None:
+    elif eh_alerta_bug and bug60 and preco_orig_bug is not None and preco_atual_bug is not None:
         linhas.append(f"De: {formatar_preco(preco_orig_bug)}")
         linhas.append(f"Por: {formatar_preco(preco_atual_bug)} (-{desconto_pct:.0f}% OFF)")
     elif eh_alerta_bug:
