@@ -46,7 +46,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.18"
+BOT_VERSION = "v11.19"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1030,9 +1030,12 @@ SINONIMOS_BEBIDAS_SO_BUG = (
     "monster", "monster energy", "red bull", "energetico", "energético",
     "refrigerante", "suco", "agua com gas", "água com gás", "agua mineral",
     "água mineral", "isotonico", "isotônico", "gatorade", "cha pronto",
-    "chá pronto", "cerveja", "vinho", "whisky", "whiskey", "vodka", "gin",
-    "cachaca", "cachaça", "licor", "espumante", "champanhe", "tequila",
-    "bebida", "bebidas",
+    "chá pronto", "cerveja", "cervejas", "chopp", "chope", "vinho", "vinhos",
+    "malbec", "cabernet", "cabernet sauvignon", "merlot", "whisky", "whiskey",
+    "uisque", "uísque", "vodka", "gin", "cachaca", "cachaça", "licor",
+    "espumante", "espumantes", "champanhe", "champagne", "prosecco",
+    "tequila", "rum", "saque", "sake",
+    "bebida", "bebidas", "bebida alcoolica", "bebidas alcoolicas",
 )
 
 def _eh_bebidas_so_bug(texto):
@@ -1448,6 +1451,20 @@ _SINONIMOS_TRAVAS_SISTEMA = {
     "microfone": ("microfone", "microfones"),
     "nintendo switch": ("nintendo switch", "nintendo", "switch"),
     "ar condicionado": ("ar condicionado", "ar-condicionado", "split", "inverter", "btus", "maxcomfort"),
+    "bebidas": (
+        "bebida", "bebidas", "bebida alcoolica", "bebidas alcoolicas",
+        "whisky", "whiskey", "uisque", "uísque",
+        "cerveja", "cervejas", "chopp", "chope",
+        "vodka", "vodkas",
+        "champanhe", "champagne", "espumante", "espumantes", "prosecco",
+        "vinho", "vinhos", "malbec", "cabernet", "cabernet sauvignon", "merlot",
+        "cachaca", "cachaça",
+        "gin", "gins",
+        "licor", "licores",
+        "rum",
+        "tequila",
+        "saque", "sake",
+    ),
     "gabinete": ("gabinete", "gabinetes", "gabinete gamer"),
     "frigobar": ("frigobar", "frigobares", "minibar", "mini bar"),
     "iphone": ("iphone", "iphones"),
@@ -2879,6 +2896,7 @@ def health_check():
         "ok": motores_ok,
         "status": "503" if not motores_ok else "live",
         "versao": BOT_VERSION,
+        "desconto_minimo_percentual": float(CONFIG.get("desconto_minimo_percentual", 0) or 0),
         "uptime_seg": int(time.time() - BOOT_TIME.timestamp()) if hasattr(BOOT_TIME, 'timestamp') else 0,
         "rss_mb": _rss_mb_atual(),
         "threads_vivas": threads_vivas,
@@ -3227,24 +3245,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "damasco", "modo": "bug"},
     {"termo": "whey", "modo": "bug"},
     {"termo": "suplemento alimentício", "modo": "bug"},
-    {"termo": "whisky", "modo": "bug"},
-    {"termo": "whiskey", "modo": "bug"},
-    {"termo": "cerveja", "modo": "bug"},
-    {"termo": "vodka", "modo": "bug"},
-    {"termo": "champanhe", "modo": "bug"},
-    {"termo": "champagne", "modo": "bug"},
-    {"termo": "espumante", "modo": "bug"},
-    {"termo": "vinho", "modo": "bug"},
-    {"termo": "malbec", "modo": "bug"},
-    {"termo": "cabernet", "modo": "bug"},
-    {"termo": "merlot", "modo": "bug"},
-    {"termo": "cachaça", "modo": "bug"},
-    {"termo": "gin", "modo": "bug"},
-    {"termo": "licor", "modo": "bug"},
-    {"termo": "rum", "modo": "bug"},
-    {"termo": "tequila", "modo": "bug"},
-    {"termo": "saque", "modo": "bug"},
-    {"termo": "chopp", "modo": "bug"},
+    {"termo": "bebidas", "modo": "bug"},
     {"termo": "relógio", "modo": "bug"},
     {"termo": "relogio", "modo": "bug"},
     {"termo": "smartwatch", "modo": "bug"},
@@ -3323,6 +3324,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "biografia", "modo": "bug"},
     {"termo": "romance", "modo": "bug"},
     {"termo": "ficção", "modo": "bug"},
+    {"termo": "gabinete", "modo": "bug"},
 ]
 
 _TRAVAS_SISTEMA_PADRAO.extend({"termo": _t, "modo": "total"} for _t in TERMOS_BLOQUEIO_TOTAL_INFANTIL)
