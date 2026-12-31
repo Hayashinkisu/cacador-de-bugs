@@ -12,10 +12,12 @@
 # =====================================================================
 
 import asyncio
+import atexit
 import collections
 import concurrent.futures
 import contextlib
 import gc
+from functools import lru_cache
 import hashlib
 import io
 import html
@@ -44,7 +46,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.15"
+BOT_VERSION = "v11.18"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,7 +55,66 @@ logging.basicConfig(
 log = logging.getLogger("cacador-de-bugs")
 log.info(f"Bot {BOT_VERSION} iniciado - servico Render ativo")
 
+
+def _timeout_http(timeout=None, padrao=2.0):
+    if isinstance(timeout, tuple):
+        return timeout
+    try:
+        limite = float(timeout if timeout is not None else padrao)
+    except (TypeError, ValueError):
+        limite = padrao
+    if limite <= 0:
+        limite = padrao
+    return (min(1.5, limite), min(limite, 2.0))
+
 app = Flask(__name__)
+
+
+class _IndexedEnviadosDict(dict):
+    """Dict de dedup com indices em RAM sincronizados automaticamente."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self._idx = None
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def __setitem__(self, chave, info):
+        if dict.__contains__(self, chave):
+            _dedup_idx_remover(self, chave, dict.__getitem__(self, chave))
+        dict.__setitem__(self, chave, info)
+        _dedup_idx_adicionar(self, chave, info)
+
+    def __delitem__(self, chave):
+        info = dict.__getitem__(self, chave)
+        _dedup_idx_remover(self, chave, info)
+        dict.__delitem__(self, chave)
+
+    def pop(self, chave, *args):
+        if dict.__contains__(self, chave):
+            _dedup_idx_remover(self, chave, dict.__getitem__(self, chave))
+        return dict.pop(self, chave, *args)
+
+    def clear(self):
+        dict.clear(self)
+        self._idx = None
+
+    def update(self, *args, **kwargs):
+        for chave, info in dict(*args, **kwargs).items():
+            self[chave] = info
+
+    def setdefault(self, chave, default=None):
+        if dict.__contains__(self, chave):
+            return dict.__getitem__(self, chave)
+        self[chave] = default
+        return default
+
+    def reindexar(self, chave, info_antiga):
+        _dedup_idx_remover(self, chave, info_antiga)
+        if dict.__contains__(self, chave):
+            _dedup_idx_adicionar(self, chave, dict.__getitem__(self, chave))
+
+
 ENVIADOS = set()
 ENVIADOS_LOCK = threading.Lock()
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
@@ -64,8 +125,17 @@ HISTORICO_PRECOS_PATH = BASE_DIR / "historico_precos.json"
 HISTORICO_PRECOS = {}
 _HISTORICO_PRECOS_LOCK = threading.RLock()
 HISTORICO_PRECOS_MAX = 4000
+_HISTORICO_MEM = None
+_HISTORICO_MEM_LOCK = threading.RLock()
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-ENVIADOS_HOJE_UNICO = {}
+_PERSIST_LOCK = threading.RLock()
+_PERSIST_IO_LOCK = threading.RLock()
+_PERSIST_TIMER = None
+_PERSIST_PEND = {"dedup": 0, "produtos": 0, "historico": 0}
+_PERSIST_SNAPSHOT_PRODUTOS = None
+_PERSIST_INTERVALO_SEG = 5.0
+_PERSIST_MAX_OPS = 5
+ENVIADOS_HOJE_UNICO = _IndexedEnviadosDict()
 _ENVIADOS_HOJE = ENVIADOS_HOJE_UNICO
 _COLA_SEGURA_RAM = {}
 _COLA_SEGURA_RAM_MAX = 300
@@ -842,38 +912,69 @@ def _ja_enviado_hoje_global(chave):
         return chave in ENVIADOS
 
 
-def _carregar_historico_enviados():
-    """Carrega histórico de enviados normalizados com validade de 24h."""
-    global _HISTORICO_DATA_INVALIDA
+def _gravar_json_atomico(path, dados):
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     try:
-        if not HISTORICO_ENVIADOS_PATH.exists():
-            return {}
-        with _HISTORICO_LOCK:
-            data = json.loads(HISTORICO_ENVIADOS_PATH.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {}
-        hoje = _hoje_br()
-        saida = {}
-        for chave, ts in data.items():
-            try:
-                ts_f = float(ts)
-            except (TypeError, ValueError):
-                continue
-            if _dia_br_de_ts(ts_f) == hoje:
-                saida[chave] = ts_f
-        if len(saida) < len(data):
-            _salvar_historico_enviados(saida)
-        return saida
-    except Exception as e:
-        log.warning("Falha ao carregar historico_enviados.json: %s", e)
-        return {}
-
-
-def _salvar_historico_enviados(data):
-    try:
-        HISTORICO_ENVIADOS_PATH.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        tmp.write_text(
+            json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        try:
+            os.replace(tmp, path)
+        except Exception:
+            tmp.replace(path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+
+
+def _carregar_historico_enviados():
+    """Carrega histórico de enviados normalizados (cache em RAM, validade 24h)."""
+    global _HISTORICO_MEM
+    with _HISTORICO_MEM_LOCK:
+        if _HISTORICO_MEM is not None:
+            return dict(_HISTORICO_MEM)
+        try:
+            if not HISTORICO_ENVIADOS_PATH.exists():
+                _HISTORICO_MEM = {}
+                return {}
+            with _HISTORICO_LOCK:
+                data = json.loads(HISTORICO_ENVIADOS_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                _HISTORICO_MEM = {}
+                return {}
+            hoje = _hoje_br()
+            saida = {}
+            for chave, ts in data.items():
+                try:
+                    ts_f = float(ts)
+                except (TypeError, ValueError):
+                    continue
+                if _dia_br_de_ts(ts_f) == hoje:
+                    saida[chave] = ts_f
+            _HISTORICO_MEM = saida
+            precisa_salvar = len(saida) < len(data)
+        except Exception as e:
+            log.warning("Falha ao carregar historico_enviados.json: %s", e)
+            return {}
+    if precisa_salvar:
+        _agendar_persistencia("historico")
+    return dict(saida)
+
+
+def _salvar_historico_enviados(data, adiar=False):
+    global _HISTORICO_MEM
+    try:
+        with _HISTORICO_MEM_LOCK:
+            _HISTORICO_MEM = dict(data or {})
+        if adiar:
+            _agendar_persistencia("historico")
+            return
+        _gravar_json_atomico(HISTORICO_ENVIADOS_PATH, _HISTORICO_MEM)
     except Exception as e:
         log.warning("Falha ao salvar historico_enviados.json: %s", e)
 
@@ -1133,6 +1234,7 @@ def _categoria_novas_travas_so_bug(texto):
     return None
 
 
+@lru_cache(maxsize=8192)
 def _normalizar_para_termos_so_bug(texto):
     """Normaliza texto para matching de sinônimos em modo Só Bug (sem acentos, minúsculas)."""
     t = str(texto or "").lower()
@@ -2084,11 +2186,118 @@ TERMOS_BLOQUEIO_TOTAL_INFANTIL = (
     "bicicleta infantil", "triciclo",
 )
 
+TERMOS_APENAS_BUG_INFANTIL = (
+    "infantil", "infantis", "bebe", "bebes", "baby", "kids", "crianca", "criancas",
+    "fralda", "fraldas", "fralda descartavel", "fralda de pano", "fralda calca",
+    "mamadeira", "mamadeiras", "bico de mamadeira", "copo de transicao",
+    "chupeta", "chupetas", "carrinho de bebe", "carrinho de bebes",
+    "cadeira de refeicao", "cadeirao", "cadeiroes", "berco", "bercos", "bercinho",
+    "montessoriana", "montessoriano", "cama montessoriana", "quarto do seu filho",
+    "quarto do filho", "quarto infantil", "quarto de bebe", "brinquedo", "brinquedos",
+    "brinquedao", "lego", "hot wheels", "boneca", "bonecas", "boneco", "bonecos",
+    "nerf", "pelucia", "pelucias", "blocos de montar", "toy story", "elka", "hasbro",
+    "mattel", "fisher price", "estrela", "funko", "pampers", "huggies", "burigotto",
+    "cosco kids", "johnson s baby", "johnsons baby", "patinete infantil",
+    "bicicleta infantil", "triciclo", "andador", "mordedor", "naninha", "babador",
+    "trocador", "cadeirinha auto", "bebe conforto", "kit berco", "enxoval bebe",
+    "enxoval de bebe", "guarda roupa infantil", "comoda bebe", "cama infantil",
+    "escorregador", "gangorra", "playground", "roupa infantil", "roupas infantis",
+    "roupa de bebe", "roupas de bebe", "body bebe", "macacao bebe", "conjunto infantil",
+    "pijama infantil", "camiseta infantil", "vestido infantil", "calca infantil",
+)
+
+TERMOS_APENAS_BUG_NOBREAK = (
+    "nobreak", "nobreaks", "no break", "nbk", "estabilizador", "estabilizadores",
+    "ups", "ups online", "ups senoidal", "jbrguard", "ragtech", "sms ups",
+    "nobreak online", "nobreak senoidal",
+)
+
+TERMOS_APENAS_BUG_PISCINA = (
+    "piscina", "piscinas", "psicina", "psicinas", "piscinao", "piscinoes",
+    "piscina inflavel", "piscina de armacao", "intex", "bestway",
+    "bomba para piscina", "bomba de piscina", "filtro para piscina",
+    "filtro de piscina", "cloro piscina", "lona para piscina",
+    "acessorios de piscina", "acessorios para piscina", "piscina de plastico",
+)
+
+
+def _categoria_apenas_bug_real(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return None
+    if _so_bug_contem(t, TERMOS_APENAS_BUG_INFANTIL):
+        return "Infantil"
+    if _so_bug_contem(t, TERMOS_APENAS_BUG_NOBREAK):
+        return "Nobreak"
+    if _so_bug_contem(t, TERMOS_APENAS_BUG_PISCINA):
+        return "Piscina"
+    if re.search(r"(?<![a-z0-9])armaca(?:o|ao|oes)(?![a-z0-9])", t):
+        if (
+            re.search(r"(?<![a-z0-9])(?:galvanizad[a-z]*|lona|piscina|psicina|inflavel|agua)(?![a-z0-9])", t)
+            or re.search(r"\d+\s*l(?![a-z0-9])", t)
+        ):
+            return "Piscina"
+    return None
+
+
+def _eh_bug_real_categoria_apenas_bug(texto, preco=None, preco_original=None):
+    texto_s = str(texto or "")
+    try:
+        _pc_ext, _po_ext = extrair_preco_atual_e_antigo(texto_s)
+    except Exception:
+        _pc_ext, _po_ext = None, None
+    if preco is None and _pc_ext is not None:
+        preco = _pc_ext
+    if preco_original is None and _po_ext is not None:
+        preco_original = _po_ext
+    preco_f = None
+    try:
+        if preco is not None and not isinstance(preco, bool):
+            preco_f = float(preco)
+    except (TypeError, ValueError):
+        preco_f = None
+    try:
+        _bug60, _pct, _orig, _atual = _desconto_bug_comprovado(texto_s, preco_f, preco_original)
+        if _bug60 and preco_f is not None and preco_f > 0:
+            return True, "bug60"
+    except Exception:
+        pass
+    try:
+        if _eh_bug_real_para_titulo(
+            texto_s, preco_f, preco_antigo=preco_original,
+            preco_antigo_confirmado=bool(preco_original),
+        ):
+            return True, "bug_real"
+    except Exception:
+        pass
+    return False, None
+
+
+def _filtrar_apenas_bug_real(texto, preco=None, preco_original=None):
+    """Infantil/Nobreak/Piscina: bloqueia tudo, exceto quando o detector de BUG real aprova."""
+    try:
+        texto_s = str(texto or "")
+        if not texto_s.strip():
+            return False, None
+        categoria = _categoria_apenas_bug_real(texto_s)
+        if not categoria:
+            return False, None
+        eh_bug, _detalhe = _eh_bug_real_categoria_apenas_bug(texto_s, preco, preco_original)
+        if eh_bug:
+            return False, f"APROVADO_BUG:{categoria}"
+        return True, f"SO_BUG_APENAS_BUG:{categoria}"
+    except Exception as e:
+        try:
+            log.warning("Erro no filtro apenas bug real: %s", e)
+        except Exception:
+            pass
+        return True, "SO_BUG_APENAS_BUG:erro_filtro"
+
 
 def _validar_travas_e_bloqueios_impl(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None,
-    link=None,
+    link=None, validacao_previa=None,
 ):
     """Funcao unica obrigatoria: decide se uma oferta pode ser enviada.
 
@@ -2126,8 +2335,25 @@ def _validar_travas_e_bloqueios_impl(
         texto_limpo, preco_para_travas, preco_original
     )
 
+    # Infantil/Nobreak/Piscina: SO_BUG puro (so passa com detector de BUG real ativado)
+    _cache_ap_bug = None
+    if isinstance(validacao_previa, dict):
+        _cache_ap_bug = validacao_previa.setdefault("apenas_bug_cache", {})
+    _chave_ap_bug = (texto_full, preco_para_travas, preco_original)
+    if isinstance(_cache_ap_bug, dict) and _chave_ap_bug in _cache_ap_bug:
+        _bloq_apenas_bug, _motivo_apenas_bug = _cache_ap_bug[_chave_ap_bug]
+    else:
+        _bloq_apenas_bug, _motivo_apenas_bug = _filtrar_apenas_bug_real(
+            texto_full, preco_para_travas, preco_original
+        )
+        if isinstance(_cache_ap_bug, dict):
+            _cache_ap_bug[_chave_ap_bug] = (_bloq_apenas_bug, _motivo_apenas_bug)
+    if _bloq_apenas_bug:
+        return True, _motivo_apenas_bug
+    _apenas_bug_aprovado = bool(_motivo_apenas_bug)
+
     # v11.15: Bloqueio TOTAL infantil/bebe/brinquedo - 100% em qualquer preco ou desconto
-    if _contem_termo(texto_limpo, TERMOS_BLOQUEIO_TOTAL_INFANTIL):
+    if not _apenas_bug_aprovado and _contem_termo(texto_limpo, TERMOS_BLOQUEIO_TOTAL_INFANTIL):
         return True, "BLOQUEIO_TOTAL:infantil"
 
     # v11.14: Livros fisicos/digitais SO_BUG puro (so passa com bug real >= 60% OFF)
@@ -2188,6 +2414,9 @@ def _validar_travas_e_bloqueios_impl(
         _clim_cat = _eh_climatizador_so_bug(texto_limpo)
         if _clim_cat in ("climatizador", "ar_condicionado") and preco_para_travas > PRECO_MAX_AR_CONDICIONADO + 1e-9:
             return True, "bloqueado_trava_so_bug_ar_condicionado"
+
+    if _apenas_bug_aprovado:
+        return False, _motivo_apenas_bug
 
 # Bloqueio TOTAL: Discos de Vinil / LP - 100% em qualquer preço ou desconto
     aliases_lp = ("disco de vinil", "discos de vinil", "vinil", "lp", "vinyl", "vitrola", "toca-discos")
@@ -2375,11 +2604,37 @@ def _validar_travas_e_bloqueios_impl(
 
 def validar_travas_e_bloqueios(*args, **kwargs):
     """Wrapper fail-closed: qualquer erro interno bloqueia a oferta."""
+    prev = kwargs.pop("validacao_previa", None)
+    cache_trava = None
+    chave_trava = None
+    if isinstance(prev, dict):
+        cache_trava = prev.setdefault("trava_cache", {})
+        try:
+            msg_obj = kwargs.get("msg", args[6] if len(args) > 6 else None)
+            chave_trava = (
+                args[0] if len(args) > 0 else kwargs.get("titulo"),
+                args[1] if len(args) > 1 else kwargs.get("preco"),
+                args[2] if len(args) > 2 else kwargs.get("preco_original"),
+                kwargs.get("origem", args[4] if len(args) > 4 else None),
+                kwargs.get("canal", args[5] if len(args) > 5 else None),
+                kwargs.get("texto_completo", args[7] if len(args) > 7 else None),
+                kwargs.get("link", args[8] if len(args) > 8 else None),
+                id(msg_obj),
+            )
+            if chave_trava in cache_trava:
+                return cache_trava[chave_trava]
+        except Exception:
+            chave_trava = None
     try:
-        return _validar_travas_e_bloqueios_impl(*args, **kwargs)
+        resultado = _validar_travas_e_bloqueios_impl(
+            *args, validacao_previa=prev, **kwargs
+        )
     except Exception as e:
         log.error("ERRO_VALIDACAO_TRAVA: %s", e)
         return True, "ERRO_VALIDACAO_TRAVA"
+    if chave_trava is not None and isinstance(cache_trava, dict):
+        cache_trava[chave_trava] = resultado
+    return resultado
 
 
 def _extrair_identificador_link(link):
@@ -2836,6 +3091,7 @@ def normalizar(texto):
     return t.translate(rep)
 
 
+@lru_cache(maxsize=8192)
 def _normalizar_para_termos(texto):
     t = normalizar(texto)
     t = "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))
@@ -5751,6 +6007,19 @@ def _avaliar_oferta_base(texto, preco=None, preco_antigo=None, chat_id=None):
     if _eh_cafe_bloqueio_total(f"{texto} {nome_limpo}"):
         log.info("BLOQUEIO_TOTAL:cafe detectado em '%s'", str(texto or "")[:100])
         return False, preco, "BLOQUEIO_TOTAL:cafe", None
+    _bloq_apenas_bug, _motivo_apenas_bug = _filtrar_apenas_bug_real(
+        f"{texto} {nome_limpo}", preco, preco_antigo
+    )
+    if _bloq_apenas_bug:
+        return False, preco, _motivo_apenas_bug, None
+    if _motivo_apenas_bug:
+        _preco_cat = preco
+        if _preco_cat is None:
+            _pc_cat, _ = extrair_preco_atual_e_antigo(t)
+            _preco_cat = _pc_cat if _pc_cat is not None else extrair_preco(t)
+        if _preco_cat is None and eh_oferta_de_graca(t):
+            _preco_cat = 0.0
+        return True, _preco_cat, _motivo_apenas_bug, "bug"
     # ---- BLOQUEIO PRIORITARIO FIXO E DINAMICO ----
     # 1. Headset: bloqueia se preco > 30, salvo override ou bug signal
     if "headset" in t_norm:
@@ -5926,6 +6195,8 @@ def avaliar_oferta(texto, preco=None, preco_antigo=None, chat_id=None):
     )
     if not ok:
         return ok, preco_aval, motivo, tipo
+    if str(motivo or "").startswith("APROVADO_BUG:"):
+        return True, preco_aval, motivo, "bug"
     if _eh_bug_real_para_titulo(texto, preco_aval, preco_antigo=preco_antigo):
         return True, preco_aval, motivo, "bug"
     if tipo == "bug":
@@ -6371,6 +6642,200 @@ def _dedup_aliases_info(info):
         return set()
 
 
+def _dedup_idx_grams(texto):
+    if not texto or len(texto) < 3:
+        return set()
+    return {texto[i:i + 3] for i in range(len(texto) - 2)}
+
+
+def _dedup_idx_obter(store):
+    idx = getattr(store, "_idx", None)
+    if isinstance(idx, dict):
+        return idx
+    idx = {
+        "cid": {}, "link": {}, "photo": {}, "file": {},
+        "token": {}, "tri": {}, "preco": {}, "curto_preco": {}, "alias": {},
+        "norms_curtos": set(),
+    }
+    if isinstance(store, _IndexedEnviadosDict):
+        store._idx = idx
+    return idx
+
+
+def _dedup_idx_add_mapa(idx, nome, valor, chave):
+    if valor is None or valor == "":
+        return
+    idx.setdefault(nome, {}).setdefault(valor, set()).add(chave)
+
+
+def _dedup_idx_campos(info):
+    _dedup_preparar_info(info)
+    _, norm, tokens, _unidades, link, cid = _dedup_campos(info)
+    tokens_set = {str(t) for t in tokens if t}
+    try:
+        preco = float(info.get("preco") or 0)
+    except (TypeError, ValueError):
+        preco = 0.0
+    photo = str(info.get("photo_hash") or "").strip().lower()
+    file_id = str(info.get("file_unique_id") or "").strip().lower()
+    aliases = _dedup_aliases_info(info)
+    bucket = int(round(preco * 100.0)) if preco > 0 else None
+    return norm, tokens_set, link, cid, photo, file_id, aliases, bucket
+
+
+def _dedup_idx_adicionar(store, chave, info):
+    if not isinstance(info, dict):
+        return
+    if not isinstance(store, _IndexedEnviadosDict):
+        return
+    idx = _dedup_idx_obter(store)
+    try:
+        norm, tokens, link, cid, photo, file_id, aliases, bucket = _dedup_idx_campos(info)
+        k = str(chave)
+        _dedup_idx_add_mapa(idx, "cid", cid, k)
+        _dedup_idx_add_mapa(idx, "link", link, k)
+        _dedup_idx_add_mapa(idx, "photo", photo, k)
+        _dedup_idx_add_mapa(idx, "file", file_id, k)
+        for tok in tokens:
+            _dedup_idx_add_mapa(idx, "token", tok, k)
+        for gram in _dedup_idx_grams(norm):
+            _dedup_idx_add_mapa(idx, "tri", gram, k)
+        if norm and len(norm) < 3:
+            idx.setdefault("norms_curtos", set()).add(k)
+        if bucket is not None:
+            _dedup_idx_add_mapa(idx, "preco", bucket, k)
+            if len(tokens) <= 2:
+                _dedup_idx_add_mapa(idx, "curto_preco", bucket, k)
+        for al in aliases:
+            _dedup_idx_add_mapa(idx, "alias", al, k)
+    except Exception:
+        return
+
+
+def _dedup_idx_remover(store, chave, info):
+    if not isinstance(store, _IndexedEnviadosDict):
+        return
+    idx = getattr(store, "_idx", None)
+    if not isinstance(idx, dict):
+        return
+    k = str(chave)
+    try:
+        if isinstance(info, dict):
+            norm, tokens, link, cid, photo, file_id, aliases, bucket = _dedup_idx_campos(info)
+        else:
+            norm, tokens, link, cid, photo, file_id, aliases, bucket = "", set(), "", "", "", "", set(), None
+        mapa_alvos = (
+            ("cid", cid), ("link", link), ("photo", photo), ("file", file_id),
+        )
+        for nome, valor in mapa_alvos:
+            if not valor:
+                continue
+            mapa = idx.get(nome)
+            if isinstance(mapa, dict) and valor in mapa:
+                mapa[valor].discard(k)
+                if not mapa[valor]:
+                    mapa.pop(valor, None)
+        for tok in tokens:
+            mapa = idx.get("token")
+            if isinstance(mapa, dict) and tok in mapa:
+                mapa[tok].discard(k)
+                if not mapa[tok]:
+                    mapa.pop(tok, None)
+        for gram in _dedup_idx_grams(norm):
+            mapa = idx.get("tri")
+            if isinstance(mapa, dict) and gram in mapa:
+                mapa[gram].discard(k)
+                if not mapa[gram]:
+                    mapa.pop(gram, None)
+        if bucket is not None:
+            mapa = idx.get("preco")
+            if isinstance(mapa, dict) and bucket in mapa:
+                mapa[bucket].discard(k)
+                if not mapa[bucket]:
+                    mapa.pop(bucket, None)
+            if len(tokens) <= 2:
+                mapa = idx.get("curto_preco")
+                if isinstance(mapa, dict) and bucket in mapa:
+                    mapa[bucket].discard(k)
+                    if not mapa[bucket]:
+                        mapa.pop(bucket, None)
+        idx.get("norms_curtos", set()).discard(k)
+        for al in aliases:
+            mapa = idx.get("alias")
+            if isinstance(mapa, dict) and al in mapa:
+                mapa[al].discard(k)
+                if not mapa[al]:
+                    mapa.pop(al, None)
+    except Exception:
+        return
+
+
+def _dedup_idx_candidatos_locked(store, info_novo):
+    _dedup_preparar_info(info_novo)
+    if not isinstance(store, _IndexedEnviadosDict) or not isinstance(getattr(store, "_idx", None), dict):
+        return [(str(k), info) for k, info in list(store.items())]
+    idx = store._idx
+    chaves = set()
+
+    def _add_mapa(nome, valor):
+        if valor is None or valor == "":
+            return
+        mapa = idx.get(nome)
+        if isinstance(mapa, dict):
+            achados = mapa.get(valor)
+            if achados:
+                chaves.update(achados)
+
+    norm, tokens, link, cid, photo, file_id, _aliases, _bucket = _dedup_idx_campos(info_novo)
+    _add_mapa("cid", cid)
+    _add_mapa("link", link)
+    _add_mapa("photo", photo)
+    _add_mapa("file", file_id)
+    for tok in tokens:
+        _add_mapa("token", tok)
+    for gram in _dedup_idx_grams(norm):
+        _add_mapa("tri", gram)
+    if norm and len(norm) < 3:
+        chaves.update(idx.get("norms_curtos") or ())
+    try:
+        preco = float(info_novo.get("preco") or 0)
+    except (TypeError, ValueError):
+        preco = 0.0
+    if preco > 0:
+        base = int(round(preco * 100.0))
+        mapa_preco = idx.get("preco" if len(tokens) <= 2 else "curto_preco")
+        if isinstance(mapa_preco, dict):
+            for b in range(base - 6, base + 7):
+                achados = mapa_preco.get(b)
+                if achados:
+                    chaves.update(achados)
+    return [(k, dict.__getitem__(store, k)) for k in chaves if dict.__contains__(store, k)]
+
+
+def _dedup_idx_candidatos_aliases_locked(store, chaves):
+    if not isinstance(store, _IndexedEnviadosDict) or not isinstance(getattr(store, "_idx", None), dict):
+        busca = {str(c) for c in (chaves or []) if str(c or "").strip()}
+        encontrados = {}
+        for k, info in list(store.items()):
+            if not isinstance(info, dict):
+                continue
+            if str(k) in busca or _dedup_aliases_info(info).intersection(busca):
+                encontrados[str(k)] = info
+        return list(encontrados.items())
+    idx = store._idx
+    busca = [str(c) for c in (chaves or []) if str(c or "").strip()]
+    achadas = set()
+    mapa_alias = idx.get("alias")
+    for c in busca:
+        if dict.__contains__(store, c):
+            achadas.add(c)
+        if isinstance(mapa_alias, dict):
+            post = mapa_alias.get(c)
+            if post:
+                achadas.update(post)
+    return [(k, dict.__getitem__(store, k)) for k in achadas if dict.__contains__(store, k)]
+
+
 def _dedup_montar_info(titulo, preco, link="", canonical_id="", photo_hash="",
                        file_unique_id="", chat_id="", origem="", canal="", aliases=None,
                        preco_original=None):
@@ -6427,7 +6892,8 @@ def _dedup_encontrar_matches_locked(info_novo, ignorar_chave=None):
     encontrados = []
     ignorar = str(ignorar_chave or "").strip()
     _dedup_preparar_info(info_novo)
-    for chave, info in list(ENVIADOS_HOJE_UNICO.items()):
+    candidatos = _dedup_idx_candidatos_locked(ENVIADOS_HOJE_UNICO, info_novo)
+    for chave, info in candidatos:
         if ignorar and str(chave) == ignorar:
             continue
         if not isinstance(info, dict):
@@ -6916,6 +7382,7 @@ def revalidar_reserva_dia_unico(reserva, titulo, preco=None, link="", canonical_
                 }
         atual = ENVIADOS_HOJE_UNICO.get(chave)
         if isinstance(atual, dict):
+            _antes_reval = dict(atual)
             atual["link"] = info_novo.get("link") or atual.get("link") or ""
             atual["link_limpo"] = info_novo.get("link_limpo") or atual.get("link_limpo") or ""
             if info_novo.get("canonical_id"):
@@ -6927,6 +7394,7 @@ def revalidar_reserva_dia_unico(reserva, titulo, preco=None, link="", canonical_
                 if a not in aliases:
                     aliases.append(a)
             atual["aliases"] = aliases
+            ENVIADOS_HOJE_UNICO.reindexar(chave, _antes_reval)
     return {"permitido": True, "motivo": "ok", "queda": False}
 
 
@@ -7055,24 +7523,89 @@ async def persistir_enviados_hoje_unico_async():
     await asyncio.to_thread(_dedup_gravar_snapshot, snapshot)
 
 
+def _agendar_persistencia(tipo):
+    global _PERSIST_TIMER
+    tipo = str(tipo or "")
+    if tipo not in _PERSIST_PEND:
+        return
+    with _PERSIST_LOCK:
+        _PERSIST_PEND[tipo] = int(_PERSIST_PEND.get(tipo, 0)) + 1
+        atingiu_lote = _PERSIST_PEND[tipo] >= _PERSIST_MAX_OPS
+        if _PERSIST_TIMER is None:
+            atraso = 0.05 if atingiu_lote else _PERSIST_INTERVALO_SEG
+            timer = threading.Timer(atraso, _executar_flush_persistencia)
+            timer.daemon = True
+            timer.name = "persist-debounce"
+            _PERSIST_TIMER = timer
+            timer.start()
+        elif atingiu_lote:
+            try:
+                _PERSIST_TIMER.cancel()
+            except Exception:
+                pass
+            timer = threading.Timer(0.05, _executar_flush_persistencia)
+            timer.daemon = True
+            timer.name = "persist-debounce"
+            _PERSIST_TIMER = timer
+            timer.start()
+
+
+def _executar_flush_persistencia():
+    global _PERSIST_TIMER, _PERSIST_SNAPSHOT_PRODUTOS
+    with _PERSIST_IO_LOCK:
+        with _PERSIST_LOCK:
+            _PERSIST_TIMER = None
+            pend = {k: int(v or 0) for k, v in _PERSIST_PEND.items()}
+            for k in _PERSIST_PEND:
+                _PERSIST_PEND[k] = 0
+            snap_produtos = _PERSIST_SNAPSHOT_PRODUTOS
+            _PERSIST_SNAPSHOT_PRODUTOS = None
+        if pend.get("dedup"):
+            try:
+                _dedup_gravar_snapshot(_dedup_snapshot_hoje())
+            except Exception as e:
+                log.debug("Falha flush dedup: %s", e)
+        if pend.get("produtos") and snap_produtos is not None:
+            try:
+                _gravar_snapshot_produtos_enviados(snap_produtos)
+            except Exception as e:
+                log.debug("Falha flush produtos: %s", e)
+        if pend.get("historico"):
+            try:
+                with _HISTORICO_MEM_LOCK:
+                    dados_hist = dict(_HISTORICO_MEM or {})
+                _gravar_json_atomico(HISTORICO_ENVIADOS_PATH, dados_hist)
+            except Exception as e:
+                log.debug("Falha flush historico: %s", e)
+
+
+def _flush_persistencias_pendentes():
+    global _PERSIST_TIMER
+    with _PERSIST_LOCK:
+        timer = _PERSIST_TIMER
+        _PERSIST_TIMER = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        tem_pend = any(int(v or 0) > 0 for v in _PERSIST_PEND.values())
+    if tem_pend:
+        _executar_flush_persistencia()
+    else:
+        with _PERSIST_IO_LOCK:
+            pass
+
+
 def _dedup_agendar_persistencia():
-    snapshot = _dedup_snapshot_hoje()
-    try:
-        loop = asyncio.get_running_loop()
-        if loop is not None and loop.is_running():
-            loop.create_task(asyncio.to_thread(_dedup_gravar_snapshot, snapshot))
-            return
-    except RuntimeError:
-        pass
-    except Exception:
-        pass
-    try:
-        threading.Thread(
-            target=_dedup_gravar_snapshot, args=(snapshot,), daemon=True,
-            name="dedup-unico-persist",
-        ).start()
-    except Exception:
-        pass
+    _agendar_persistencia("dedup")
+
+
+def _agendar_gravacao_produtos(snapshot):
+    global _PERSIST_SNAPSHOT_PRODUTOS
+    with _PERSIST_LOCK:
+        _PERSIST_SNAPSHOT_PRODUTOS = snapshot
+    _agendar_persistencia("produtos")
 
 
 def _dedup_carregar_hoje():
@@ -7310,10 +7843,7 @@ def _snapshot_produtos_enviados_locked():
 
 def _gravar_snapshot_produtos_enviados(snapshot):
     try:
-        PRODUTOS_PATH.write_text(
-            json.dumps(snapshot, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _gravar_json_atomico(PRODUTOS_PATH, snapshot)
     except Exception as e:
         log.warning("Falha ao salvar produtos_enviados.json: %s", e)
 
@@ -7453,13 +7983,13 @@ def reservar_envio_produto(texto, preco, link="", chat_id=None, janela_segundos=
             _snapshot_prod_disco = _snapshot_produtos_enviados_locked()
             _chave_historico_salvar = chave_historico
     if _snapshot_prod_disco is not None:
-        _gravar_snapshot_produtos_enviados(_snapshot_prod_disco)
+        _agendar_gravacao_produtos(_snapshot_prod_disco)
     # Salvar histórico de dedup blindado (24h) fora do PRODUTOS_LOCK
     if _chave_historico_salvar:
         try:
             historico_atual = _carregar_historico_enviados()
             historico_atual[_chave_historico_salvar] = agora
-            _salvar_historico_enviados(historico_atual)
+            _salvar_historico_enviados(historico_atual, adiar=True)
         except Exception:
             pass
     if _resultado_bloqueio is not None:
@@ -7498,25 +8028,21 @@ def desfazer_reserva_produto(assinatura, snapshot):
                 PRODUTOS_ENVIADOS[chave] = anterior
         _snapshot_prod_disco = _snapshot_produtos_enviados_locked()
     if _snapshot_prod_disco is not None:
-        _gravar_snapshot_produtos_enviados(_snapshot_prod_disco)
+        _agendar_gravacao_produtos(_snapshot_prod_disco)
     chave_historico = str(snapshot.get("chave_historico") or "").strip()
     if chave_historico:
         try:
-            with _HISTORICO_LOCK:
-                if HISTORICO_ENVIADOS_PATH.exists():
-                    dados_hist = json.loads(
-                        HISTORICO_ENVIADOS_PATH.read_text(encoding="utf-8-sig") or "{}"
-                    )
-                    if isinstance(dados_hist, dict):
-                        try:
-                            ts_snapshot = float(snapshot.get("ts") or 0)
-                            ts_hist = float(dados_hist.get(chave_historico))
-                        except (TypeError, ValueError):
-                            ts_snapshot = 0.0
-                            ts_hist = None
-                        if ts_hist is not None and abs(ts_hist - ts_snapshot) <= 0.001:
-                            dados_hist.pop(chave_historico, None)
-                            _salvar_historico_enviados(dados_hist)
+            dados_hist = _carregar_historico_enviados()
+            if isinstance(dados_hist, dict):
+                try:
+                    ts_snapshot = float(snapshot.get("ts") or 0)
+                    ts_hist = float(dados_hist.get(chave_historico))
+                except (TypeError, ValueError):
+                    ts_snapshot = 0.0
+                    ts_hist = None
+                if ts_hist is not None and abs(ts_hist - ts_snapshot) <= 0.001:
+                    dados_hist.pop(chave_historico, None)
+                    _salvar_historico_enviados(dados_hist, adiar=True)
         except Exception as e:
             log.debug("Falha ao desfazer historico de envio: %s", e)
 
@@ -8762,8 +9288,7 @@ def validar_dedup_diaria_3_chaves(titulo, link="", preco=None, canonical_id=""):
 
 
 def _salvar_enviados_hoje_snapshot():
-    snapshot = _dedup_snapshot_hoje()
-    _dedup_gravar_snapshot(snapshot)
+    _agendar_persistencia("dedup")
 
 
 def _carregar_enviados_hoje():
@@ -8780,13 +9305,11 @@ def _enviados_hoje_consultar(chaves, preco_num):
     msgs = []
     _dedup_limpar_dia_locked()
     with LOCK_ENVIO_GLOBAL:
-        encontrados = []
-        for k, info in list(ENVIADOS_HOJE_UNICO.items()):
-            if not isinstance(info, dict):
-                continue
-            aliases_info = _dedup_aliases_info(info)
-            if str(k) in busca or aliases_info.intersection(busca):
-                encontrados.append((str(k), info))
+        encontrados = [
+            (str(k), info)
+            for k, info in _dedup_idx_candidatos_aliases_locked(ENVIADOS_HOJE_UNICO, busca)
+            if isinstance(info, dict)
+        ]
         if not encontrados:
             return True, [], []
         preco_anterior, p_novo, queda_real, msgs_achados = _dedup_analisar_matches(
@@ -8814,13 +9337,11 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
     hoje = _dia_br_de_ts()
     reserva = {"chave": principal, "ts": time.time(), "anterior": None}
     with LOCK_ENVIO_GLOBAL:
-        encontrados = []
-        for k, info in _ENVIADOS_HOJE.items():
-            if not isinstance(info, dict):
-                continue
-            aliases_info = {str(a) for a in (info.get("aliases") or []) if a}
-            if str(k) in busca or aliases_info.intersection(busca):
-                encontrados.append(info)
+        encontrados = [
+            info
+            for _k, info in _dedup_idx_candidatos_aliases_locked(_ENVIADOS_HOJE, busca)
+            if isinstance(info, dict)
+        ]
         if encontrados:
             agora_ts = time.time()
             ha_pouco = False
@@ -9047,11 +9568,10 @@ def _enviados_hoje_confirmar(chaves, preco_num, message_id, chat_id, remover_cha
             "aliases": aliases,
             "status": "enviado",
         }
-    # Remocao de chaves antigas fora do lock (nao critico para atomicidade)
-    for k in list(_ENVIADOS_HOJE.keys()):
-        info = _ENVIADOS_HOJE.get(k)
-        aliases_info = {str(a) for a in ((info or {}).get("aliases") or []) if a} if isinstance(info, dict) else set()
-        if str(k) in universo or str(k) in alvos or aliases_info.intersection(universo):
+        remover_idx = {k for k, _ in _dedup_idx_candidatos_aliases_locked(_ENVIADOS_HOJE, universo)}
+        remover_idx.update(universo)
+        remover_idx.update(alvos)
+        for k in list(remover_idx):
             _ENVIADOS_HOJE.pop(k, None)
     _salvar_enviados_hoje_snapshot()
 
@@ -9241,6 +9761,7 @@ def enviar_oferta_blindada(
     validar_online=None,
     _reserva_unica=None,
 ):
+    _t_total_saida = time.perf_counter()
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = str(chat_id).strip() if chat_id else ""
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -9321,6 +9842,23 @@ def enviar_oferta_blindada(
     except Exception:
         _preco_orig_reserva = None
 
+    _validacao_previa_saida = {"apenas_bug_cache": {}}
+    _bloq_apenas_bug, _motivo_apenas_bug = _filtrar_apenas_bug_real(
+        f"{titulo_eff} {conteudo_msg}", preco_num, _preco_orig_reserva
+    )
+    try:
+        _preco_prev_key = float(preco_num) if preco_num is not None else None
+    except (TypeError, ValueError):
+        _preco_prev_key = None
+    _validacao_previa_saida["apenas_bug_cache"][
+        (f"{str(titulo_eff or '').strip()} {str(conteudo_msg or '')}".strip(), _preco_prev_key, _preco_orig_reserva)
+    ] = (_bloq_apenas_bug, _motivo_apenas_bug)
+    if _bloq_apenas_bug:
+        log.info("FILTRO APENAS BUG: bloqueado (%s) origem=%s", _motivo_apenas_bug, origem)
+        return _fluxo_barrar(str(_motivo_apenas_bug or "apenas_bug"))
+    if _motivo_apenas_bug:
+        log.info("FILTRO APENAS BUG: liberado por BUG real (%s) origem=%s", _motivo_apenas_bug, origem)
+
     # TRAVA OBRIGATORIA 1B: somente ofertas de hoje (America/Sao_Paulo)
     _queda_antiga = False
     _preco_antigo_hist = 0.0
@@ -9337,6 +9875,7 @@ def enviar_oferta_blindada(
                 _canal_log, _titulo_log, _preco_antigo_hist, preco_num or 0.0,
             )
 
+    _dedup_previa_saida = False
     if _reserva_unica_info is None and (titulo_eff or link_eff):
         _res_un = reservar_oferta_dia_unico(
             titulo_eff, preco_num, link=link_eff,
@@ -9345,6 +9884,7 @@ def enviar_oferta_blindada(
         )
         if not _res_un.get("permitido"):
             return _fluxo_barrar(_res_un.get("motivo") or "dedup_persistente_hoje")
+        _dedup_previa_saida = True
         if _queda_antiga and not _res_un.get("queda"):
             _res_un["queda"] = True
             _res_un["preco_anterior"] = _preco_antigo_hist
@@ -9412,6 +9952,7 @@ def enviar_oferta_blindada(
         _bloq_early, _motivo_early = validar_travas_e_bloqueios(
             titulo_eff, preco_num, _preco_orig_early, link=link_eff,
             origem=origem, canal=canal, texto_completo=conteudo_msg,
+            validacao_previa=_validacao_previa_saida,
         )
         if _bloq_early:
             log.info(
@@ -9444,7 +9985,7 @@ def enviar_oferta_blindada(
                 titulo_eff, _motivo_saida_early, origem,
             )
             return _fluxo_barrar(str(_motivo_saida_early or "filtro_dinamico"))
-        if titulo_eff or link_eff:
+        if (titulo_eff or link_eff) and not _dedup_previa_saida:
             _ignorar_chave_dedup = ""
             if _reserva_unica_info is not None:
                 try:
@@ -9540,6 +10081,7 @@ def enviar_oferta_blindada(
         bloqueado, motivo = validar_travas_e_bloqueios(
             titulo_eff, preco_num, _preco_orig_trava, link=link_eff,
             origem=origem, canal=canal, texto_completo=conteudo_msg,
+            validacao_previa=_validacao_previa_saida,
         )
         if bloqueado:
             log.info("TRAVA v9.4 bloqueada: %s - %s", motivo, titulo_eff[:80] if titulo_eff else "")
@@ -9588,6 +10130,7 @@ def enviar_oferta_blindada(
         _cancelar_unica_ativa()
 
     # Sempre envia bytes frescos como upload multipart (nunca URL direta, evita cache do Telegram).
+    _t_img_saida = time.perf_counter()
     foto_bytes = None
     if foto:
         if isinstance(foto, (bytes, bytearray)):
@@ -9606,6 +10149,10 @@ def enviar_oferta_blindada(
             log.info("Foto externa recuperada em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
         else:
             log.info("Foto externa abortada/ausente em %.2fs (%s)", time.monotonic() - _t0_foto, origem)
+    log.info(
+        "[TEMPO] origem=%s etapa=download_midia_saida ms=%d",
+        origem or canal or "?", int((time.perf_counter() - _t_img_saida) * 1000),
+    )
     # v9.8: Lei Petrea 4 - toda oferta no grupo DEVE ter foto; sem foto valida descarta silenciosamente.
     if not foto_bytes:
         return _barrar_sem_foto()
@@ -9615,7 +10162,8 @@ def enviar_oferta_blindada(
         _pc_def, _po_def = extrair_preco_atual_e_antigo(conteudo_msg or titulo_eff)
         _bloq_def, _motivo_def = validar_travas_e_bloqueios(
             titulo_eff, preco_num, _po_def, link=link_eff, origem=origem, canal=canal,
-            texto_completo=conteudo_msg, categoria=""
+            texto_completo=conteudo_msg, categoria="",
+            validacao_previa=_validacao_previa_saida,
         )
         if _bloq_def:
             log.info(
@@ -9644,6 +10192,7 @@ def enviar_oferta_blindada(
         )
 
     envio_confirmado = False
+    _t_post_saida = time.perf_counter()
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     mime, ext = _formato_imagem_bytes(foto_bytes) or ("image/jpeg", ".jpg")
     try:
@@ -9667,6 +10216,14 @@ def enviar_oferta_blindada(
                 "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=%s",
                 _canal_log, _titulo_log, new_mid,
             )
+            log.info(
+                "[TEMPO] origem=%s etapa=envio_telegram ms=%d",
+                origem or canal or "?", int((time.perf_counter() - _t_post_saida) * 1000),
+            )
+            log.info(
+                "[TEMPO] origem=%s etapa=total_saida ms=%d",
+                origem or canal or "?", int((time.perf_counter() - _t_total_saida) * 1000),
+            )
             return True
         log.warning("sendPhoto upload falhou (%s): %s", origem, (r.text or "")[:200])
     except Exception as e:
@@ -9676,10 +10233,18 @@ def enviar_oferta_blindada(
                 "[FLUXO] Canal=%s | Titulo=%s | Status=ENVIADO message_id=confirmado",
                 _canal_log, _titulo_log,
             )
+            log.info(
+                "[TEMPO] origem=%s etapa=envio_telegram ms=%d",
+                origem or canal or "?", int((time.perf_counter() - _t_post_saida) * 1000),
+            )
             return True
         log.warning("Erro sendPhoto upload (%s): %s", origem, e)
 
     # v10.8: upload de foto falhou -> cancela reserva e descarta (sem fallback de texto).
+    log.info(
+        "[TEMPO] origem=%s etapa=envio_telegram ms=%d status=BARRADO",
+        origem or canal or "?", int((time.perf_counter() - _t_post_saida) * 1000),
+    )
     return _barrar_sem_foto()
 
 
@@ -10271,6 +10836,23 @@ async def _mensagem_do_proprio_bot(client, msg):
 
 
 async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_bytes=None):
+    _t_inicio = time.perf_counter()
+    _t_etapa = _t_inicio
+
+    def _tempo_etapa(etapa, status=""):
+        nonlocal _t_etapa
+        _agora = time.perf_counter()
+        _ms = int((_agora - _t_etapa) * 1000)
+        _t_etapa = _agora
+        try:
+            log.info(
+                "[TEMPO] msg_id=%s etapa=%s ms=%d%s",
+                getattr(msg, "id", None), etapa, _ms,
+                (" status=" + str(status)) if status else "",
+            )
+        except Exception:
+            pass
+
     try:
         chat_id_ev = getattr(chat, "id", None)
         try:
@@ -10299,6 +10881,21 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         if _esta_canal_banido(username_hist, titulo_hist, origem_hist, canal_hist):
             log.info("TRAVA: mensagem de canal banido descartada (%s)", origem_hist)
             return False
+        _tempo_etapa("leitura_mensagem")
+        _bloq_apenas_bug, _motivo_apenas_bug = _filtrar_apenas_bug_real(texto)
+        if _bloq_apenas_bug:
+            _tempo_etapa("filtro_apenas_bug", "BARRADO")
+            log.info(
+                "[CANAL] %s -> BARRADO: %s (apenas_bug)",
+                titulo_hist or username_hist or "canal", _motivo_apenas_bug,
+            )
+            return False
+        _tempo_etapa("filtro_apenas_bug")
+        if _motivo_apenas_bug:
+            log.info(
+                "[APENAS_BUG] %s liberado por BUG real (%s)",
+                titulo_hist or username_hist or "canal", _motivo_apenas_bug,
+            )
         urls_registro = _extrair_urls_externas_texto(texto)
         data_msg_entrada = getattr(msg, "date", None)
         _link_data_entrada = urls_registro[0] if urls_registro else ""
@@ -10309,12 +10906,14 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             link=_link_data_entrada,
         )
         if not data_ok_entrada:
+            _tempo_etapa("validacao_data", "BARRADO")
             log.info(
                 "[FLUXO] Canal=%s | Titulo=%s | Status=BARRADO: oferta_dia_anterior",
                 titulo_hist or username_hist or "canal",
                 (limpar_nome_produto(texto) or texto or "")[:60].replace("\n", " "),
             )
             return False
+        _tempo_etapa("validacao_data")
         if _queda_entrada:
             log.info(
                 "[FLUXO] Canal=%s | Titulo=%s | Status=APROVADO: oferta_dia_anterior_queda_preco De=R$ %.2f",
@@ -10330,9 +10929,12 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             "msg_id": getattr(msg, "id", None),
             "ts": time.time(),
         }
+        _t_etapa = time.perf_counter()
         if not _registrar_historico_telegram(registro):
+            _tempo_etapa("historico_telegram", "BARRADO")
             log.info("[CANAL] %s -> BARRADO: historico duplicado", titulo_hist or username_hist or "canal")
             return False
+        _tempo_etapa("historico_telegram")
 
         username = getattr(chat, "username", None)
         if username:
@@ -10363,6 +10965,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         _link_early = candidatos_url[0] if candidatos_url else ""
 
         # v9.6: travas e dedup diario em 0ms ANTES de qualquer HTTP
+        _t_etapa = time.perf_counter()
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
         _preco_rapido = preco if not _preco_invalido(preco) else preco_atual_q
@@ -10371,6 +10974,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 texto, _preco_rapido, preco_antigo_q, link=_link_early
             )
             if _bloq_early:
+                _tempo_etapa("validacao_preco_dedup_rapido", "BARRADO")
                 log.info(
                     "[CANAL] %s -> BARRADO: trava %s (rapido)",
                     titulo_hist or username_hist or "canal", _motivo_early,
@@ -10384,11 +10988,13 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 preco_original=preco_antigo_q,
             )
             if not _consulta_early.get("permitido"):
+                _tempo_etapa("validacao_preco_dedup_rapido", "BARRADO")
                 log.info(
                     "[CANAL] %s -> BARRADO: dedup_persistente_hoje (rapido)",
                     titulo_hist or username_hist or "canal",
                 )
                 return False
+        _tempo_etapa("validacao_preco_dedup_rapido")
 
         link_prod = ""
         link_envio = ""
@@ -10401,6 +11007,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         if not link_envio:
             if not candidatos_url:
                 _registrar_link_bloqueado(origem, texto[:180], "sem_link_produto")
+            _tempo_etapa("resolucao_link", "BARRADO")
             log.info(
                 "[CANAL] %s -> BARRADO: sem link valido de loja (%s)",
                 titulo_hist or username_hist or "canal", (candidatos_url[:1] or [""])[0],
@@ -10423,6 +11030,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         if _precisa_resolver_link:
             _link_resolvido = await asyncio.to_thread(_limpar_link_para_envio, link_envio, origem=origem)
             if not _link_resolvido or not _eh_link_produto_direto(_link_resolvido):
+                _tempo_etapa("resolucao_link", "BARRADO")
                 log.info("[CANAL] %s -> BARRADO: link_nao_direto", titulo_hist or username_hist or "canal")
                 return False
             link_prod = _link_resolvido
@@ -10441,15 +11049,19 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             else:
                 ok, preco, motivo, tipo = False, None, "sem_preco_valido", None
         if (not ok) or _preco_invalido(preco):
+            _tempo_etapa("resolucao_link", "BARRADO")
             log.info(
                 "[CANAL] %s -> BARRADO: %s",
                 titulo_hist or username_hist or "canal", motivo or "sem_preco_valido",
             )
             return False
+        _tempo_etapa("resolucao_link")
 
+        _t_etapa = time.perf_counter()
         chave = chave_dedup(texto, link_prod or link_envio)
         _bloq_travas, _motivo_travas = validar_travas_e_bloqueios(texto, preco, preco_antigo_q, link=link_envio)
         if _bloq_travas:
+            _tempo_etapa("dedup_reserva", "BARRADO")
             log.info("[CANAL] %s -> BARRADO: trava %s", titulo_hist or username_hist or "canal", _motivo_travas)
             log.info("TRAVA v9.4 (Telethon): bloqueado (%s) origem=%s", _motivo_travas, origem)
             return False
@@ -10461,6 +11073,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 preco_original=preco_antigo_q,
             )
             if not _consulta_final.get("permitido"):
+                _tempo_etapa("dedup_reserva", "BARRADO")
                 log.info("[CANAL] %s -> BARRADO: dedup_persistente_hoje", titulo_hist or username_hist or "canal")
                 return False
         _reserva_unica_info = None
@@ -10469,10 +11082,12 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                 reservar_envio_produto, texto, preco, link_prod or link_envio
             )
             if not deve_enviar:
+                _tempo_etapa("dedup_reserva", "BARRADO")
                 log.info("[CANAL] %s -> BARRADO: repetido/bloqueado dedup", titulo_hist or username_hist or "canal")
                 return False
             if not assinatura_prod and ja_enviado(chave):
                 await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
+                _tempo_etapa("dedup_reserva", "BARRADO")
                 log.info("[CANAL] %s -> BARRADO: ja enviado", titulo_hist or username_hist or "canal")
                 return False
             alerta = formatar_alerta_telegram(
@@ -10490,9 +11105,12 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         )
         if not _reserva_unica_info.get("permitido"):
             await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
+            _tempo_etapa("dedup_reserva", "BARRADO")
             log.info("[CANAL] %s -> BARRADO: dedup_persistente_hoje", titulo_hist or username_hist or "canal")
             return False
+        _tempo_etapa("dedup_reserva")
 
+        _t_etapa = time.perf_counter()
         foto = foto_bytes
         if foto is None:
             try:
@@ -10502,6 +11120,9 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
             except Exception as e:
                 log.debug("Sem foto no Telegram MTProto: %s", e)
                 foto = None
+        _tempo_etapa("download_midia")
+
+        _t_etapa = time.perf_counter()
         destino = _destino_unico
         if not await enviar_telegram_async(
             caption=alerta,
@@ -10518,8 +11139,14 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         ):
             cancelar_oferta_dia_unico(_reserva_unica_info)
             await asyncio.to_thread(desfazer_reserva_produto, assinatura_prod, reserva_prod)
+            _tempo_etapa("envio_telegram", "BARRADO")
             log.info("[CANAL] %s -> BARRADO: falha envio/foto obrigatoria", titulo_hist or username_hist or "canal")
             return False
+        _tempo_etapa("envio_telegram")
+        log.info(
+            "[TEMPO] msg_id=%s etapa=total ms=%d",
+            getattr(msg, "id", None), int((time.perf_counter() - _t_inicio) * 1000),
+        )
         return True
     except Exception as e:
         log.error("Erro no processamento de mensagem Telegram: %s", e)
@@ -11830,7 +12457,7 @@ def _urls_diretas_de_html_redirect(html_redirect, base_url="", session=None, tim
     return ""
 
 
-def _resolver_url_loja(candidato, session, timeout=5):
+def _resolver_url_loja(candidato, session, timeout=2.0):
     if _eh_host_redirecionador_loja(candidato):
         final = ""
         html_redirect = ""
@@ -11838,7 +12465,7 @@ def _resolver_url_loja(candidato, session, timeout=5):
             r = session.get(
                 candidato,
                 headers=PORTAL_HEADERS,
-                timeout=timeout,
+                timeout=_timeout_http(timeout),
                 allow_redirects=True,
                 stream=True,
             )
@@ -11969,7 +12596,7 @@ def _extrair_url_ml_real_de_html(html_texto, base_url="", ml_id=""):
     return candidatos[0]
 
 
-def _resolver_link_gatry(url, session=None, timeout=5):
+def _resolver_link_gatry(url, session=None, timeout=2.0):
     try:
         path = urlparse(str(url or "")).path or ""
         m = re.search(r"/(?:promocoes|promotion|promotions)/([0-9a-fA-F-]{16,})", path)
@@ -11987,7 +12614,7 @@ def _resolver_link_gatry(url, session=None, timeout=5):
             sessao = requests.Session()
             sessao.headers.update(PORTAL_HEADERS)
         try:
-            r = sessao.get(api_url, headers=headers, timeout=timeout, allow_redirects=True)
+            r = sessao.get(api_url, headers=headers, timeout=_timeout_http(timeout), allow_redirects=True)
             status = getattr(r, "status_code", 0)
             corpo = getattr(r, "text", "") or ""
         finally:
@@ -12108,7 +12735,7 @@ def _extrair_url_produto_do_html(html_texto, base_url=""):
     return ""
 
 
-def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, visited=None):
+def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0, visited=None):
     bruto = str(url or "").strip()
     if not bruto:
         return ""
@@ -12193,7 +12820,7 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
                 r = sessao.get(
                     limpo,
                     headers=PORTAL_HEADERS,
-                    timeout=timeout,
+                    timeout=_timeout_http(timeout),
                     allow_redirects=True,
                 )
             except Exception as e:
@@ -12279,7 +12906,7 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=5, v
         return ""
 
 
-def _resolver_link_direto_global(url, origem="", session=None, timeout=5, _visited=None):
+def _resolver_link_direto_global(url, origem="", session=None, timeout=2.0, _visited=None):
     if _visited is not None:
         return _resolver_link_direto_global_impl(
             url, origem=origem, session=session, timeout=timeout, visited=_visited
@@ -12352,7 +12979,7 @@ def _limpar_link_para_envio(url, origem=""):
         return ""
     if not u.lower().startswith(("http://", "https://")):
         u = "https://" + u.lstrip("/")
-    direto = _resolver_link_direto_global(u, origem=origem, timeout=3.5)
+    direto = _resolver_link_direto_global(u, origem=origem, timeout=2.0)
     if direto:
         direto = normalizar_link_produto(direto) or direto
         if direto and _eh_link_produto_direto(direto):
@@ -16246,6 +16873,7 @@ def _admin_chat_id():
     return (
         os.getenv("ADMIN_CHAT_ID", "").strip()
         or os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+        or os.getenv("ADMIN_USER_ID", "").strip()
     )
 
 
@@ -18912,13 +19540,20 @@ def iniciar_motores():
     log.info("Motores %s iniciados (ciclo 8s + keepalive + TG MTProto + painel + watchdog 24h).", BOT_VERSION)
 
 
+atexit.register(_flush_persistencias_pendentes)
+
+
 if __name__ == "__main__":
     try:
         iniciar_motores()
         port = int(os.getenv("PORT", "8080"))
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        try:
+            app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        finally:
+            _flush_persistencias_pendentes()
     except Exception as e:
         log.error("Falha fatal no boot: %s", e)
+        _flush_persistencias_pendentes()
         while True:
             time.sleep(60)
 

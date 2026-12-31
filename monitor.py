@@ -22,8 +22,20 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.15"
+BOT_VERSION = "v11.18"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
+
+
+def _timeout_http_mon(timeout=None, padrao=2.0):
+    if isinstance(timeout, tuple):
+        return timeout
+    try:
+        limite = float(timeout if timeout is not None else padrao)
+    except (TypeError, ValueError):
+        limite = padrao
+    if limite <= 0:
+        limite = padrao
+    return (min(1.5, limite), min(limite, 2.0))
 
 # Cache em memória para títulos e @username dos canais (evita event.get_chat() a cada mensagem)
 # Tamanho limitado com TTL para evitar crescimento infinito de RAM
@@ -155,7 +167,7 @@ def chat_id_notebooks_mon():
     return os.getenv("TELEGRAM_CHAT_ID_NOTEBOOKS", "").strip() or "-5394310388"
 
 TIMEOUT = 3.5
-PAGINA_TIMEOUT = 3.5
+PAGINA_TIMEOUT = 2.0
 
 LOCK = asyncio.Lock()
 
@@ -221,7 +233,7 @@ ECONOMIA_PRIORIDADE_NOTEBOOK = 1500.0
 
 TIMEOUT = 3.5
 PAUSA_TELEGRAM = 0.3
-PAGINA_TIMEOUT = 3.5
+PAGINA_TIMEOUT = 2.0
 PROMOBIT_LINK_TIMEOUT = 4
 
 PADROES_CONFIG = {
@@ -910,6 +922,17 @@ def salvar_alertados(ids):
 
 def _carregar_enviados_hoje_mon():
     hoje = _hoje_sao_paulo_mon()
+    snap_fn = getattr(_MOD_DEDUP_UNICO, "_dedup_snapshot_hoje", None)
+    if callable(snap_fn):
+        try:
+            snap = snap_fn()
+            if isinstance(snap, dict) and isinstance(snap.get("itens"), dict):
+                dados_snap = dict(snap)
+                if dados_snap.get("data") != hoje:
+                    dados_snap["data"] = hoje
+                return dados_snap
+        except Exception:
+            pass
     dados = carregar_json(ENVIADOS_HOJE_PATH, {})
     if not isinstance(dados, dict) or dados.get("data") != hoje:
         return {"data": hoje, "itens": {}}
@@ -3364,7 +3387,7 @@ _RESOLVER_URL_CACHE_TTL_MON = 3600.0
 _RESOLVER_URL_CACHE_MAX_MON = 250
 
 
-def resolver_e_limpar_url(url, timeout=3.5):
+def resolver_e_limpar_url(url, timeout=2.0):
     """v10.9: resolve URL real de loja (Mercado Livre sem montar /p/MLB) com cache RAM e fallback ao link original."""
     if not url or not url.startswith(("http://", "https://")):
         return ""
@@ -3377,10 +3400,14 @@ def resolver_e_limpar_url(url, timeout=3.5):
     resultado = ""
     fallback_original = _limpar_params_rastreio(url) if url else ""
     ml_original = _eh_link_ml_curto_mon(url)
+    if fallback_original and not ml_original and url_loja_direta(chave):
+        with _RESOLVER_URL_CACHE_LOCK_MON:
+            _RESOLVER_URL_CACHE_MON[chave] = (agora, fallback_original)
+        return fallback_original
     try:
         r = PAGE_SESSION.get(
             url,
-            timeout=min(float(timeout or 3.5), 3.5),
+            timeout=_timeout_http_mon(timeout),
             allow_redirects=True,
             headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")},
         )
@@ -3748,7 +3775,7 @@ def _extrair_url_ml_produto_de_html_mon(texto, base_url="", ml_id=""):
     return candidatos[0]
 
 
-def _resolver_meli_la_ou_sec(url, timeout=5.0):
+def _resolver_meli_la_ou_sec(url, timeout=2.0):
     """v10.9: resolve meli.la ou /sec/ para URL real de produto; nunca monta /p/MLB."""
     from urllib.parse import urlparse
 
@@ -3757,7 +3784,7 @@ def _resolver_meli_la_ou_sec(url, timeout=5.0):
 
     if _eh_link_ml_curto_mon(url) or host.endswith("meli.la") or "/sec/" in path or path.startswith("/sec") or "/social/" in path or path.startswith("/social"):
         try:
-            resposta = PAGE_SESSION.get(url, timeout=timeout, allow_redirects=True)
+            resposta = PAGE_SESSION.get(url, timeout=_timeout_http_mon(timeout), allow_redirects=True)
             status = int(getattr(resposta, "status_code", 0) or 0)
             final = str(getattr(resposta, "url", url) or url)
             corpo = getattr(resposta, "text", "") or ""
@@ -3980,7 +4007,7 @@ def resolver_url_loja(url, timeout=PAGINA_TIMEOUT, _visited=None, _depth=0):
     try:
         resposta = PAGE_SESSION.get(
             alvo,
-            timeout=min(float(timeout or PAGINA_TIMEOUT), 10.0),
+            timeout=_timeout_http_mon(timeout, PAGINA_TIMEOUT),
             allow_redirects=True,
         )
     except (requests.RequestException, OSError):
@@ -4334,12 +4361,12 @@ def _juntar_palavras_picotadas_mon(texto):
     return " ".join(saida)
 
 
-def _extrair_titulo_oficial_loja_mon(link, timeout=3.0):
+def _extrair_titulo_oficial_loja_mon(link, timeout=1.8):
     link = str(link or "").strip()
     if not link.startswith(("http://", "https://")):
         return ""
     try:
-        r = PAGE_SESSION.get(link, timeout=timeout, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+        r = PAGE_SESSION.get(link, timeout=_timeout_http_mon(timeout), allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
         if int(getattr(r, "status_code", 0) or 0) != 200:
             return ""
         html_t = getattr(r, "text", "") or ""
@@ -4407,7 +4434,7 @@ def reagrupar_palavras_picotadas(titulo, link=None):
 
     if link and _possui_fragmentacao(t):
         try:
-            oficial = _extrair_titulo_oficial_loja_mon(link, timeout=3.0)
+            oficial = _extrair_titulo_oficial_loja_mon(link, timeout=1.8)
             if oficial:
                 oficial = re.sub(r"\s+", " ", oficial).strip()
                 if len(oficial) >= 6:
@@ -4470,12 +4497,12 @@ def _cupom_valido_monitor(cupom):
     return c if len(c) >= 4 else ""
 
 
-def _link_quebrado_monitor(url, timeout=2.5):
+def _link_quebrado_monitor(url, timeout=1.8):
     link = str(url or "").strip()
     if not link.startswith(("http://", "https://")):
         return False, "invalido"
     try:
-        r = PAGE_SESSION.get(link, timeout=timeout, allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
+        r = PAGE_SESSION.get(link, timeout=_timeout_http_mon(timeout), allow_redirects=True, headers={"User-Agent": PAGE_SESSION.headers.get("User-Agent", "Mozilla/5.0")})
         status = int(getattr(r, "status_code", 0) or 0)
         host_link = (urlparse(link).netloc or "").lower()
         eh_ml = "mercadolivre" in host_link or "mercadolibre" in host_link
@@ -4788,6 +4815,28 @@ def enviar_oferta_blindada(
 
     titulo_val = _limpar_titulo_monitor(titulo_da_mensagem(texto_puro, 200))
     preco_val, preco_orig_val = preco_e_original(texto_puro)
+    _validacao_previa_mon = {"apenas_bug_cache": {}}
+    _fn_filtro_bug = getattr(_MOD_DEDUP_UNICO, "_filtrar_apenas_bug_real", None)
+    if callable(_fn_filtro_bug):
+        try:
+            _bloq_ab_mon, _motivo_ab_mon = _fn_filtro_bug(
+                f"{titulo_val} {texto_puro}", preco_val, preco_orig_val
+            )
+        except Exception:
+            _bloq_ab_mon, _motivo_ab_mon = True, "SO_BUG_APENAS_BUG:erro_filtro"
+        try:
+            _preco_prev_mon = float(preco_val) if preco_val is not None else None
+        except (TypeError, ValueError):
+            _preco_prev_mon = None
+        _validacao_previa_mon["apenas_bug_cache"][
+            (f"{str(titulo_val or '').strip()} {str(texto_puro or '')}".strip(), _preco_prev_mon, preco_orig_val)
+        ] = (_bloq_ab_mon, _motivo_ab_mon)
+        if _bloq_ab_mon:
+            print(
+                f"[FILTRO APENAS BUG] bloqueado ({_motivo_ab_mon}): {titulo_val[:80]}",
+                file=sys.stderr,
+            )
+            return 0
     if preco_val is None and not eh_telegram:
         _enr0 = _enriquecer_oferta_mon(link_bruto)
         if isinstance(_enr0, dict) and _enr0.get("preco") is not None:
@@ -4893,6 +4942,7 @@ def enviar_oferta_blindada(
         bloq_trava, motivo_trava = validar_travas_e_bloqueios(
             titulo_val, preco_val, preco_orig_val,
             origem=origem, texto_completo=texto_puro, link=link_bruto,
+            validacao_previa=_validacao_previa_mon,
         )
         if bloq_trava:
             return _barrar("trava:" + str(motivo_trava or "bloqueado"))
@@ -4916,12 +4966,12 @@ def enviar_oferta_blindada(
             except Exception:
                 _precisa_resolver_tg = False
             if _precisa_resolver_tg:
-                _link_res_tg = resolver_url_loja(link_direto, timeout=5.0)
+                _link_res_tg = resolver_url_loja(link_direto, timeout=2.0)
                 if not _link_res_tg or not eh_link_loja(_link_res_tg):
                     return _barrar("link_nao_direto")
                 link_direto = _limpar_params_rastreio(_link_res_tg)
         else:
-            link_direto = resolver_url_loja(link_bruto, timeout=5.0)
+            link_direto = resolver_url_loja(link_bruto, timeout=2.0)
             if not link_direto:
                 direto_simples = url_loja_direta(limpar_url(link_bruto))
                 if direto_simples:
@@ -4962,6 +5012,7 @@ def enviar_oferta_blindada(
         bloq_trava, motivo_trava = validar_travas_e_bloqueios(
             titulo_val, preco_val, preco_orig_val,
             origem=origem, texto_completo=texto_puro, link=link_direto or link_bruto,
+            validacao_previa=_validacao_previa_mon,
         )
         if bloq_trava:
             return _barrar("trava:" + str(motivo_trava or "bloqueado"))
@@ -6372,7 +6423,7 @@ def _desconto_bug_comprovado_mon(titulo, preco, preco_original=None):
 
 
 _ENRIQUECIMENTO_SEMAFORO_MON = threading.Semaphore(4)
-_ENRIQUECIMENTO_TIMEOUT_MON = 3.2
+_ENRIQUECIMENTO_TIMEOUT_MON = 1.8
 
 
 def _extrair_precos_html_mon(html_texto):
@@ -6548,6 +6599,7 @@ def _eh_tv_categoria_mon(texto):
 def validar_travas_e_bloqueios(
     titulo, preco, preco_original=None, categoria=None,
     origem=None, canal=None, msg=None, texto_completo=None, link=None,
+    validacao_previa=None,
 ):
     """Validador unico compartilhado com app.py (fail-closed)."""
     modulo = _MOD_DEDUP_UNICO
@@ -6560,6 +6612,7 @@ def validar_travas_e_bloqueios(
             titulo, preco, preco_original, categoria=categoria,
             origem=origem, canal=canal, msg=msg,
             texto_completo=texto_completo, link=link,
+            validacao_previa=validacao_previa,
         )
     except Exception as e:
         print(f"[ERRO_VALIDACAO_TRAVA] {e}", file=sys.stderr)
@@ -7317,13 +7370,21 @@ async def iniciar_monitoramento_continuo():
 
 
 def main():
-    if "--loop" in sys.argv or os.getenv("MONITOR_24H") == "1":
-        try:
-            asyncio.run(iniciar_monitoramento_continuo())
-            return 0
-        except KeyboardInterrupt:
-            return 0
-    return _executar_ciclo_monitor()
+    try:
+        if "--loop" in sys.argv or os.getenv("MONITOR_24H") == "1":
+            try:
+                asyncio.run(iniciar_monitoramento_continuo())
+                return 0
+            except KeyboardInterrupt:
+                return 0
+        return _executar_ciclo_monitor()
+    finally:
+        flush_app = getattr(_MOD_DEDUP_UNICO, "_flush_persistencias_pendentes", None)
+        if callable(flush_app):
+            try:
+                flush_app()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
@@ -8454,4 +8515,5 @@ def _monitorar_centauro(token, chat_id, config, alertados, limite_alertas):
             continue
         total += 1
     return total
+
 
