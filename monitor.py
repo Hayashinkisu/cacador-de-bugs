@@ -3594,7 +3594,7 @@ HOSTS_CURTOS_LOJA = {
     "amzlink.to", "amzn.to", "a.co", "amzn.com", "link.amazon", "amzn.xetlinks.com", "xetlinks.com",
     "shope.ee", "shp.ee", "s.shopee.com.br", "meli.la", "bit.ly", "t.co",
     "tinyurl.com", "encurtador.com.br", "encurtos.com", "encurta.link", "encurta.ai",
-    "encurta.net", "cutt.ly", "linktr.ee", "divulgador.magalu.com",
+    "encurta.net", "cutt.ly", "linktr.ee", "divulgador.magalu.com", "ofertou.ai",
     "s.click.aliexpress.com", "a.aliexpress.com",
 }
 HOSTS_AGREGADORES_LINK = {
@@ -4450,6 +4450,8 @@ def _limpar_titulo_monitor(titulo):
         r"(?i)\baba\s+anonima\b[^\n|]*",
         r"(?i)\b9\s*conto\b[^\n|]*",
         r"(?i)\bprograme\s+e\s+poupe\b.*$",
+        r"(?i)\btelegram\s+de\s+ofertas\b.*$",
+        r"(?i)\bbot\s+de\s+desc\b.*$",
         r"(?i)\bcancele\s+quando\s+quiser\b.*$",
         r"(?i)\bno\s+pix\b.*$",
         r"(?i)\buse\s+o\b.*$",
@@ -5917,6 +5919,7 @@ def _kabum_termo_combina(termo, texto_norm):
 
 
 LIMIAR_DESCONTO_SO_BUG_MONITOR = 60.0
+LIMIAR_DESCONTO_RELOGIO_SO_BUG_MONITOR = 75.0
 PRECO_MAX_RELOGIO_BUG_MON = 350.0
 # v11.11
 MAX_PRECO_JOIAS_AFIN_MON = 100.0
@@ -6073,6 +6076,19 @@ def _eh_relogio_smartwatch_so_bug_mon(texto):
     if _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_RELOGIO):
         return True
     return re.search(r"(?<![a-z0-9])watch\s*\d+", tn) is not None
+
+
+_SO_BUG_MON_TERMOS_PLACA_VIDEO = (
+    "placa de video", "placa video", "placa grafica", "gpu", "geforce",
+    "rtx", "radeon", "quadro", "rx 5", "rx 6", "rx 7", "rx 8", "rx 9",
+)
+
+
+def _eh_placa_video_so_bug_mon(texto):
+    tn = _norm_so_bug_mon(texto)
+    if not tn:
+        return False
+    return _so_bug_contem_mon(tn, _SO_BUG_MON_TERMOS_PLACA_VIDEO)
 
 
 _SO_BUG_MON_TERMOS_SANDUICHEIRA = (
@@ -6801,9 +6817,15 @@ def _validar_travas_e_bloqueios_legado_mon(
         _ok_g2_rel_mon, _ = _gatilho2_bug_cadastro_mon(
             texto_full, p, preco_original, categoria="relogio", **_g2_kwargs_mon
         )
-        if ok60 or _ok_g2_rel_mon:
+        _pct_rel_mon = _desconto_bug_comprovado_mon(texto_full, p, preco_original)
+        _p_rel_mon = para_numero(p)
+        if (_pct_rel_mon + 1e-9 >= LIMIAR_DESCONTO_RELOGIO_SO_BUG_MONITOR and _p_rel_mon is not None and _p_rel_mon > 0) or _ok_g2_rel_mon:
             return False, "APROVADO_BUG:Relógios / Smartwatches"
         return True, "SO_BUG:Relógios / Smartwatches"
+    if _eh_placa_video_so_bug_mon(texto_full):
+        if ok60 and p is not None and p > 0:
+            return False, "APROVADO_BUG:Placa de Vídeo"
+        return True, "SO_BUG:Placa de Vídeo"
     if _eh_notebook_ou_computador_mon(texto_full):
         _ok_g2_nb_mon, _ = _gatilho2_bug_cadastro_mon(
             texto_full, p, preco_original, categoria="notebook", **_g2_kwargs_mon
@@ -6929,8 +6951,14 @@ def _kabum_passa_travas_legado(item):
         _ok_g2_rel_k, _ = _gatilho2_bug_cadastro_mon(
             titulo, preco, item.get("original_price"), categoria="relogio", **_g2_kwargs_kabum
         )
-        if not (bug60 or _ok_g2_rel_k):
+        _pct_rel_k = _desconto_bug_comprovado_mon(titulo, preco, item.get("original_price"))
+        _p_rel_k = para_numero(preco)
+        if not ((_pct_rel_k + 1e-9 >= LIMIAR_DESCONTO_RELOGIO_SO_BUG_MONITOR and _p_rel_k is not None and _p_rel_k > 0) or _ok_g2_rel_k):
             return False, "SO_BUG:Relógios / Smartwatches"
+    if _eh_placa_video_so_bug_mon(titulo):
+        _p_placa_k = para_numero(preco)
+        if not (bug60 and _p_placa_k is not None and _p_placa_k > 0):
+            return False, "SO_BUG:Placa de Vídeo"
     _nome_grupo_novo_kabum = _categoria_novas_travas_so_bug_mon(titulo)
     if _nome_grupo_novo_kabum:
         _ok_g2_novo_k, _ = _gatilho2_bug_cadastro_mon(

@@ -1428,6 +1428,7 @@ def _aplicar_trava_so_bug_antes_enviar(texto, preco, chat_id=None):
 
 # --------------------- v9.4: VALIDACAO UNICA DE TRAVAS & BLOQUEIOS ---------------------
 LIMIAR_DESCONTO_SO_BUG = 60.0
+LIMIAR_DESCONTO_RELOGIO_SO_BUG = 75.0
 _SINONIMOS_TRAVAS_SISTEMA = {
     "micro ondas": ("micro-ondas", "microondas", "micro ondas", "forno de microondas", "forno microondas"),
     "liquidificador": ("liquidificador", "liquidificadores", "mixer", "blender"),
@@ -1897,6 +1898,19 @@ def _eh_relogio_smartwatch_so_bug(texto):
     if _so_bug_contem(t, _SO_BUG_TERMOS_RELOGIO):
         return True
     return re.search(r"(?<![a-z0-9])watch\s*\d+", t) is not None
+
+
+_SO_BUG_TERMOS_PLACA_VIDEO = (
+    "placa de video", "placa video", "placa grafica", "gpu", "geforce",
+    "rtx", "radeon", "quadro", "rx 5", "rx 6", "rx 7", "rx 8", "rx 9",
+)
+
+
+def _eh_placa_video_so_bug(texto):
+    t = _normalizar_para_termos_so_bug(texto)
+    if not t:
+        return False
+    return _so_bug_contem(t, _SO_BUG_TERMOS_PLACA_VIDEO)
 
 
 def _eh_cafe_consumivel_so_bug(texto):
@@ -2498,9 +2512,17 @@ def _validar_travas_e_bloqueios_impl(
             return False, "APROVADO_BUG:Peças Auto / Moto / Caminhão"
         return True, "SO_BUG:Peças Auto / Moto / Caminhão"
     if _eh_relogio_smartwatch_so_bug(texto_limpo):
-        if bug60:
+        if (
+            preco_para_travas is not None
+            and preco_para_travas > 0
+            and _desconto_pct + 1e-9 >= LIMIAR_DESCONTO_RELOGIO_SO_BUG
+        ):
             return False, "APROVADO_BUG:Relógios / Smartwatches"
         return True, "SO_BUG:Relógios / Smartwatches"
+    if _eh_placa_video_so_bug(texto_limpo):
+        if bug60 and preco_para_travas is not None and preco_para_travas > 0:
+            return False, "APROVADO_BUG:Placa de Vídeo"
+        return True, "SO_BUG:Placa de Vídeo"
     if _eh_notebook_ou_computador(texto_limpo) and bug60:
         return False, "APROVADO_BUG:Notebook / Computador"
     _nome_grupo_novo = _categoria_novas_travas_so_bug(texto_limpo)
@@ -3316,6 +3338,7 @@ _TRAVAS_SISTEMA_PADRAO = [
     {"termo": "Liquidificador", "modo": "bug"},
     {"termo": "Itens de Pet", "modo": "bug"},
     {"termo": "Joias e Afins", "modo": "ate", "valor": 100.0},
+    {"termo": "Placa de Vídeo", "modo": "bug"},
     {"termo": "livro", "modo": "bug"},
     {"termo": "livros", "modo": "bug"},
     {"termo": "ebook", "modo": "bug"},
@@ -5647,6 +5670,8 @@ def limpar_nome_produto(texto):
         r"\bsetup\s+perfeito\b",
         r"\bgrupo\s+de\s+ofertas\b",
         r"\bcanal\s+de\s+ofertas\b",
+        r"\btelegram\s+de\s+ofertas\b.*$",
+        r"\bbot\s+de\s+desc\b.*$",
         r"\bentre\s+no\s+grupo\b",
         r"\bsiga\s+o\s+canal\b",
         r"\bresgate\s+todos\s+os\s+cupons\b",
@@ -11749,7 +11774,7 @@ HOSTS_SOCIAIS_BLOQUEADOS = HOSTS_TELEGRAM_BLOQUEADOS | {
 HOSTS_ENCURTADORES_LOJA = {
     "amzlink.to", "amzn.to", "amzn.xetlinks.com", "xetlinks.com", "meli.la",
     "bit.ly", "t.co", "tinyurl.com", "encurtador.com.br", "encurtos.com",
-    "encurta.link", "encurta.ai", "encurta.net", "cutt.ly",
+    "encurta.link", "encurta.ai", "encurta.net", "cutt.ly", "ofertou.ai",
     "linktr.ee", "shope.ee", "s.shopee.com.br",
     "divulgador.magalu.com", "link.amazon", "a.co", "amzn.com",
     "s.click.aliexpress.com", "a.aliexpress.com",
