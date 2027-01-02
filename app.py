@@ -46,7 +46,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.20"
+BOT_VERSION = "v11.21"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -6603,12 +6603,33 @@ def dedup_mesmo_produto(novo, existente):
         _, norm_e, tokens_e, unidades_e, link_e, cid_e = _dedup_campos(existente)
     except Exception:
         return False
-    if unidades_n and unidades_e and unidades_n != unidades_e:
-        return False
+    # Chave 1 (prioritaria): ID canonico da loja (amazon:<ASIN>, ml:<MLB>, shopee:...)
     if cid_n and cid_e and cid_n == cid_e:
         return True
+    # Chave 2 (prioritaria): URL limpa canonica
     if link_n and link_e and link_n == link_e:
         return True
+    # Chave 3 (prioritaria): modelo + preco e titulo normalizado
+    try:
+        _novo_d = novo if isinstance(novo, dict) else {}
+        _exist_d = existente if isinstance(existente, dict) else {}
+        modelo_n, _ = _extrair_modelo_preco(str(_novo_d.get("titulo") or _novo_d.get("titulo_norm") or ""))
+        modelo_e, _ = _extrair_modelo_preco(str(_exist_d.get("titulo") or _exist_d.get("titulo_norm") or ""))
+        preco_n_m = float(_novo_d.get("preco") or 0)
+        preco_e_m = float(_exist_d.get("preco") or 0)
+        if (
+            modelo_n and modelo_e and modelo_n == modelo_e
+            and preco_n_m > 0 and preco_e_m > 0
+            and abs(preco_n_m - preco_e_m) <= 0.05
+        ):
+            return True
+    except Exception:
+        pass
+    if norm_n and norm_e and norm_n == norm_e:
+        return True
+    # Unidades diferentes so evitam falso positivo quando NAO ha mesma identidade acima
+    if unidades_n and unidades_e and unidades_n != unidades_e:
+        return False
     if norm_n and norm_e:
         menor, maior = (norm_n, norm_e) if len(norm_n) <= len(norm_e) else (norm_e, norm_n)
         tokens_menor = tokens_n if menor == norm_n else tokens_e
@@ -7228,6 +7249,7 @@ def consultar_dedup_unico(titulo, link="", preco=None, canonical_id="",
         preco_original=preco_original,
     )
     with LOCK_ENVIO_GLOBAL:
+        _dedup_limpar_dia_locked()
         matches = _dedup_encontrar_matches_locked(info_novo, ignorar_chave=ignorar_chave)
         if not matches:
             return {
@@ -7274,10 +7296,10 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
         chat_id=chat_id, origem=origem, canal=canal, aliases=aliases,
         preco_original=preco_original,
     )
-    _dedup_limpar_dia_locked()
     _poda_itens = None
     _poda_remover = 0
     with LOCK_ENVIO_GLOBAL:
+        _dedup_limpar_dia_locked()
         matches = _dedup_encontrar_matches_locked(info_novo)
         preco_ant = 0.0
         queda = False
@@ -7689,21 +7711,28 @@ def aplicar_tag_baixou_preco(legenda, preco_anterior, preco_atual):
     corpo = str(legenda or "")
     corpo = corpo.replace("BAIXOU DE PREÇO HEIMM", TAG_CAIU_PRECO)
     corpo = corpo.replace("BAIXOU DE PREÇO HEIN", TAG_CAIU_PRECO)
-    if "ALERTA DE BUG ENCONTRADO" in corpo or "OFERTA ENCONTRADA" in corpo:
-        return corpo
-    if TAG_CAIU_PRECO in corpo:
-        return corpo
-    topo = TAG_CAIU_PRECO
+    pa = pb = 0.0
     try:
         pa = float(preco_anterior or 0)
         pb = float(preco_atual or 0)
-        if pa > 0 and pb > 0:
-            pct_off = max(0.0, (pa - pb) / pa * 100.0)
-            topo += "\nDe: R$ %s\nPor: R$ %s (%.0f%% OFF)" % (
-                _dedup_fmt_preco(pa), _dedup_fmt_preco(pb), pct_off
-            )
     except (TypeError, ValueError):
-        pass
+        pa = pb = 0.0
+    houve_queda = pa > 0 and pb > 0 and pb <= pa * 0.95 + 1e-9
+    if not houve_queda:
+        if "ALERTA DE BUG ENCONTRADO" in corpo or "OFERTA ENCONTRADA" in corpo:
+            return corpo
+        if TAG_CAIU_PRECO in corpo:
+            return corpo
+    elif TAG_CAIU_PRECO in corpo and "De: R$" in corpo and "Por: R$" in corpo:
+        return corpo
+    topo = TAG_CAIU_PRECO
+    if pa > 0 and pb > 0:
+        pct_off = max(0.0, (pa - pb) / pa * 100.0)
+        topo += "\nDe: R$ %s\nPor: R$ %s (%.0f%% OFF)" % (
+            _dedup_fmt_preco(pa), _dedup_fmt_preco(pb), pct_off
+        )
+    if houve_queda:
+        corpo = corpo.replace(TAG_CAIU_PRECO, "").lstrip()
     return topo + "\n\n" + corpo
 
 

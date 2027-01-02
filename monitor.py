@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.20"
+BOT_VERSION = "v11.21"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 
 
@@ -4833,10 +4833,20 @@ def enviar_oferta_blindada(
             except (TypeError, ValueError):
                 pass
 
+    _canonical_mon = ""
+    try:
+        _canonical_mon = str(
+            _MOD_DEDUP_UNICO._gerar_canonical_product_id(
+                titulo_val or texto_puro[:160], link_bruto
+            ) or ""
+        ).strip()
+    except Exception:
+        _canonical_mon = ""
     res_unica = reservar_oferta_dia_unico(
         titulo_val or texto_puro[:160],
         preco_val,
         link=link_bruto,
+        canonical_id=_canonical_mon,
         chat_id=chat_id,
         origem=origem,
         canal=canal or "",
