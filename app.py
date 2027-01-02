@@ -46,7 +46,17 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.21"
+BOT_VERSION = "v11.22"
+_FOTO_FALHA_MAX = 300
+_FOTO_NATIVA_TIMEOUT = 3.5
+_RETRY_LEVE_TIMEOUT_SEGUNDOS = 4.0
+_RETRY_LEVE_PAUSA_SEGUNDOS = 0.6
+_MOTIVOS_BLOQUEIO_RAPIDO_SEM_PRECO = {
+    "acessorio_hardware_proibido",
+    "bloqueio_vitrine",
+    "nao_produto",
+    "sem_nome_produto",
+}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -7248,43 +7258,53 @@ def consultar_dedup_unico(titulo, link="", preco=None, canonical_id="",
         photo_hash=photo_hash, file_unique_id=file_unique_id, aliases=aliases,
         preco_original=preco_original,
     )
+    _log_dedup = None
     with LOCK_ENVIO_GLOBAL:
         _dedup_limpar_dia_locked()
         matches = _dedup_encontrar_matches_locked(info_novo, ignorar_chave=ignorar_chave)
         if not matches:
-            return {
+            _resultado = {
                 "permitido": True, "motivo": "novo", "queda": False,
                 "preco_anterior": 0.0, "msg_antigas": [], "chaves_antigas": [],
             }
-        preco_ant, p_novo, queda, msgs = _dedup_analisar_matches(matches, preco)
-        chaves_antigas = [k for k, _ in matches]
-        if not queda:
+        else:
+            preco_ant, p_novo, queda, msgs = _dedup_analisar_matches(matches, preco)
+            chaves_antigas = [k for k, _ in matches]
+            if not queda:
+                _log_dedup = ("bloqueado", info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo)
+                _resultado = {
+                    "permitido": False,
+                    "motivo": "dedup_persistente_hoje",
+                    "queda": False,
+                    "preco_anterior": preco_ant,
+                    "preco_atual": p_novo,
+                    "msg_antigas": [],
+                    "chaves_antigas": chaves_antigas,
+                }
+            else:
+                _log_dedup = ("queda", info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo)
+                _resultado = {
+                    "permitido": True,
+                    "motivo": "queda_preco",
+                    "queda": True,
+                    "preco_anterior": preco_ant,
+                    "preco_atual": p_novo,
+                    "msg_antigas": msgs,
+                    "chaves_antigas": chaves_antigas,
+                }
+    if _log_dedup:
+        _tipo_log, _titulo_log, _preco_ant_log, _preco_novo_log = _log_dedup
+        if _tipo_log == "bloqueado":
             log.info(
                 "TRAVA DEDUP UNICO: bloqueado dedup_persistente_hoje '%s' (anterior R$ %.2f, atual R$ %.2f)",
-                info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo,
+                _titulo_log, _preco_ant_log, _preco_novo_log,
             )
-            return {
-                "permitido": False,
-                "motivo": "dedup_persistente_hoje",
-                "queda": False,
-                "preco_anterior": preco_ant,
-                "preco_atual": p_novo,
-                "msg_antigas": [],
-                "chaves_antigas": chaves_antigas,
-            }
-        log.info(
-            "TRAVA DEDUP UNICO: queda >=5%% confirmada '%s' de R$ %.2f para R$ %.2f",
-            info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo,
-        )
-        return {
-            "permitido": True,
-            "motivo": "queda_preco",
-            "queda": True,
-            "preco_anterior": preco_ant,
-            "preco_atual": p_novo,
-            "msg_antigas": msgs,
-            "chaves_antigas": chaves_antigas,
-        }
+        else:
+            log.info(
+                "TRAVA DEDUP UNICO: queda >=5%% confirmada '%s' de R$ %.2f para R$ %.2f",
+                _titulo_log, _preco_ant_log, _preco_novo_log,
+            )
+    return _resultado
 
 
 def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
@@ -7296,8 +7316,13 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
         chat_id=chat_id, origem=origem, canal=canal, aliases=aliases,
         preco_original=preco_original,
     )
+    preco_ant_hist, entrada_hist = _preco_anterior_historico(
+        titulo, link or "", canonical_id or ""
+    )
     _poda_itens = None
     _poda_remover = 0
+    _recusa = None
+    _recusa_log = None
     with LOCK_ENVIO_GLOBAL:
         _dedup_limpar_dia_locked()
         matches = _dedup_encontrar_matches_locked(info_novo)
@@ -7309,11 +7334,8 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
             preco_ant, p_novo, queda, msgs = _dedup_analisar_matches(matches, preco)
             chaves_antigas = [k for k, _ in matches]
             if not queda:
-                log.info(
-                    "TRAVA DEDUP UNICO: reserva recusada dedup_persistente_hoje '%s' (anterior R$ %.2f, atual R$ %.2f)",
-                    info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo,
-                )
-                return {
+                _recusa_log = (info_novo.get("titulo_norm", "")[:60], preco_ant, p_novo)
+                _recusa = {
                     "permitido": False,
                     "motivo": "dedup_persistente_hoje",
                     "queda": False,
@@ -7324,9 +7346,6 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
                     "reserva": None,
                 }
         else:
-            preco_ant_hist, entrada_hist = _preco_anterior_historico(
-                titulo, link or "", canonical_id or ""
-            )
             p_novo = float(info_novo.get("preco") or 0)
             if (
                 p_novo > 0
@@ -7347,22 +7366,29 @@ def reservar_oferta_dia_unico(titulo, preco=None, link="", canonical_id="",
                         )]
                     except (TypeError, ValueError):
                         msgs = []
-        chave_nova = "unico:%s:%d:%s" % (_hoje_br(), time.time_ns(), uuid.uuid4().hex[:8])
-        reserva = {
-            "chave": chave_nova,
-            "ts": info_novo["ts"],
-            "anterior_chaves": chaves_antigas,
-            "queda": bool(queda),
-            "preco_anterior": preco_ant,
-        }
-        info_novo["status"] = "RESERVADO"
-        info_novo["reserva_ts"] = info_novo["ts"]
-        if queda:
-            info_novo["preco_anterior"] = preco_ant
-        ENVIADOS_HOJE_UNICO[chave_nova] = info_novo
-        if len(ENVIADOS_HOJE_UNICO) > ENVIADOS_HOJE_UNICO_MAX:
-            _poda_itens = list(ENVIADOS_HOJE_UNICO.items())
-            _poda_remover = len(ENVIADOS_HOJE_UNICO) - ENVIADOS_HOJE_UNICO_MAX
+        if _recusa is None:
+            chave_nova = "unico:%s:%d:%s" % (_hoje_br(), time.time_ns(), uuid.uuid4().hex[:8])
+            reserva = {
+                "chave": chave_nova,
+                "ts": info_novo["ts"],
+                "anterior_chaves": chaves_antigas,
+                "queda": bool(queda),
+                "preco_anterior": preco_ant,
+            }
+            info_novo["status"] = "RESERVADO"
+            info_novo["reserva_ts"] = info_novo["ts"]
+            if queda:
+                info_novo["preco_anterior"] = preco_ant
+            ENVIADOS_HOJE_UNICO[chave_nova] = info_novo
+            if len(ENVIADOS_HOJE_UNICO) > ENVIADOS_HOJE_UNICO_MAX:
+                _poda_itens = list(ENVIADOS_HOJE_UNICO.items())
+                _poda_remover = len(ENVIADOS_HOJE_UNICO) - ENVIADOS_HOJE_UNICO_MAX
+    if _recusa is not None:
+        log.info(
+            "TRAVA DEDUP UNICO: reserva recusada dedup_persistente_hoje '%s' (anterior R$ %.2f, atual R$ %.2f)",
+            _recusa_log[0], _recusa_log[1], _recusa_log[2],
+        )
+        return _recusa
     if _poda_itens is not None and _poda_remover > 0:
         ordenados = sorted(
             _poda_itens,
@@ -8551,9 +8577,9 @@ def _baixar_foto_fresca(url_foto, timeout=None, referer=None):
     dados = _baixar_foto_fresca_impl(u, timeout=timeout, referer=referer)
     if not dados:
         with _FOTO_FALHA_CACHE_LOCK:
-            if len(_FOTO_FALHA_CACHE) > 1000:
-                for k in sorted(_FOTO_FALHA_CACHE, key=lambda x: _FOTO_FALHA_CACHE[x])[:200]:
-                    _FOTO_FALHA_CACHE.pop(k, None)
+            while len(_FOTO_FALHA_CACHE) >= _FOTO_FALHA_MAX:
+                mais_antigo = min(_FOTO_FALHA_CACHE, key=lambda x: _FOTO_FALHA_CACHE[x])
+                _FOTO_FALHA_CACHE.pop(mais_antigo, None)
             _FOTO_FALHA_CACHE[u] = agora
     return dados
 
@@ -8564,9 +8590,9 @@ def _baixar_foto_fresca_impl(url_foto, timeout=None, referer=None):
         if not u.startswith(("http://", "https://")):
             return None
         try:
-            _timeout_req = float(timeout) if timeout is not None else 5.0
+            _timeout_req = float(timeout) if timeout is not None else 3.5
         except (TypeError, ValueError):
-            _timeout_req = 5.0
+            _timeout_req = 3.5
         if _timeout_req <= 0:
             _timeout_req = 0.3
         _ref = str(referer or "").strip()
@@ -9359,8 +9385,9 @@ def _enviados_hoje_consultar(chaves, preco_num):
     hoje = _hoje_br()
     chaves_antigas = []
     msgs = []
-    _dedup_limpar_dia_locked()
+    _log_bloqueio = None
     with LOCK_ENVIO_GLOBAL:
+        _dedup_limpar_dia_locked()
         encontrados = [
             (str(k), info)
             for k, info in _dedup_idx_candidatos_aliases_locked(ENVIADOS_HOJE_UNICO, busca)
@@ -9373,13 +9400,17 @@ def _enviados_hoje_consultar(chaves, preco_num):
         )
         chaves_antigas = [k for k, _ in encontrados]
         if not queda_real:
-            log.info(
-                "TRAVA DEDUP UNICO: bloqueado dedup_persistente_hoje %s (anterior R$ %.2f, atual R$ %.2f)",
-                chaves_antigas[0], preco_anterior, p_novo,
-            )
-            return False, [], chaves_antigas
-        msgs.extend(msgs_achados)
-    return True, msgs, chaves_antigas
+            _log_bloqueio = (chaves_antigas[0], preco_anterior, p_novo)
+            _resultado = (False, [], chaves_antigas)
+        else:
+            msgs.extend(msgs_achados)
+            _resultado = (True, msgs, chaves_antigas)
+    if _log_bloqueio is not None:
+        log.info(
+            "TRAVA DEDUP UNICO: bloqueado dedup_persistente_hoje %s (anterior R$ %.2f, atual R$ %.2f)",
+            _log_bloqueio[0], _log_bloqueio[1], _log_bloqueio[2],
+        )
+    return _resultado
 
 
 def _enviados_hoje_reservar(chaves, preco_num, chat_id):
@@ -9392,6 +9423,7 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
     busca = {str(c) for c in chaves if str(c or "").strip()}
     hoje = _dia_br_de_ts()
     reserva = {"chave": principal, "ts": time.time(), "anterior": None}
+    _recusa_log = None
     with LOCK_ENVIO_GLOBAL:
         encontrados = [
             info
@@ -9420,27 +9452,30 @@ def _enviados_hoje_reservar(chaves, preco_num, chat_id):
                 and preco_ref <= preco_anterior * 0.95
             )
             if not queda_real:
-                log.info(
-                    "TRAVA DEDUP HOJE: reserva recusada %s (anterior R$ %.2f, atual R$ %.2f, mesmo_minuto=%s)",
-                    principal, preco_anterior, preco_ref, ha_pouco,
-                )
-                return False, None
-        # Limpeza de entradas antigas fora do lock (nao critico para atomicidade)
-        for k in list(_ENVIADOS_HOJE.keys()):
-            info = _ENVIADOS_HOJE.get(k)
-            if not isinstance(info, dict) or info.get("dia") != hoje:
-                _ENVIADOS_HOJE.pop(k, None)
-        anterior = _ENVIADOS_HOJE.get(principal)
-        reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
-        _ENVIADOS_HOJE[principal] = {
-            "preco": preco_ref,
-            "message_id": None,
-            "chat_id": str(chat_id or "").strip(),
-            "dia": hoje,
-            "ts": reserva["ts"],
-            "aliases": aliases,
-            "status": "em_envio",
-        }
+                _recusa_log = (principal, preco_anterior, preco_ref, ha_pouco)
+        if _recusa_log is None:
+            # Limpeza de entradas antigas fora do lock (nao critico para atomicidade)
+            for k in list(_ENVIADOS_HOJE.keys()):
+                info = _ENVIADOS_HOJE.get(k)
+                if not isinstance(info, dict) or info.get("dia") != hoje:
+                    _ENVIADOS_HOJE.pop(k, None)
+            anterior = _ENVIADOS_HOJE.get(principal)
+            reserva["anterior"] = dict(anterior) if isinstance(anterior, dict) else None
+            _ENVIADOS_HOJE[principal] = {
+                "preco": preco_ref,
+                "message_id": None,
+                "chat_id": str(chat_id or "").strip(),
+                "dia": hoje,
+                "ts": reserva["ts"],
+                "aliases": aliases,
+                "status": "em_envio",
+            }
+    if _recusa_log is not None:
+        log.info(
+            "TRAVA DEDUP HOJE: reserva recusada %s (anterior R$ %.2f, atual R$ %.2f, mesmo_minuto=%s)",
+            _recusa_log[0], _recusa_log[1], _recusa_log[2], _recusa_log[3],
+        )
+        return False, None
     _salvar_enviados_hoje_snapshot()
     return True, reserva
 
@@ -9650,6 +9685,52 @@ def _registrar_retry_after_telegram(dados=None):
             except Exception:
                 pass
     return espera
+
+
+def _post_send_photo_com_retry_leve(url, data, files, origem=""):
+    """Retry leve de sendPhoto; roda em thread do worker, nunca no event loop."""
+    timeout_tentativas = 0
+    retry_after_tentativas = 0
+    while True:
+        try:
+            r = requests.post(
+                url,
+                data=data,
+                files=files,
+                timeout=_RETRY_LEVE_TIMEOUT_SEGUNDOS,
+            )
+        except requests.exceptions.Timeout:
+            timeout_tentativas += 1
+            if timeout_tentativas >= 2:
+                raise
+            log.warning(
+                "Timeout sendPhoto (%s); retry leve 2/2 em %.1fs",
+                origem, _RETRY_LEVE_PAUSA_SEGUNDOS,
+            )
+            time.sleep(_RETRY_LEVE_PAUSA_SEGUNDOS)
+            continue
+        if r.status_code == 429:
+            try:
+                dados = r.json()
+            except Exception:
+                dados = {}
+            espera = _registrar_retry_after_telegram(dados if isinstance(dados, dict) else {})
+            espera = max(0.0, float(espera or 0.0))
+            retry_after_tentativas += 1
+            if retry_after_tentativas >= 3:
+                log.warning(
+                    "RetryAfter sendPhoto persistente (%s); ultima espera=%.1fs",
+                    origem, espera,
+                )
+                return r
+            pausa = espera + 0.5
+            log.warning(
+                "RetryAfter sendPhoto (%s); aguardando %.1fs antes do retry %d/2",
+                origem, pausa, retry_after_tentativas,
+            )
+            time.sleep(pausa)
+            continue
+        return r
 
 
 def _espera_rate_limit_envio_global():
@@ -10260,7 +10341,7 @@ def enviar_oferta_blindada(
         }
         with _ENVIO_SEMAFORO:
             _aplicar_rate_limit_envio_global()
-            r = requests.post(url, data=data, files=files, timeout=4.0)
+            r = _post_send_photo_com_retry_leve(url, data, files, origem=origem)
         resp_json = r.json() if r.status_code == 200 else {}
         if r.status_code == 200 and resp_json.get("ok"):
             envio_confirmado = True
@@ -10854,10 +10935,19 @@ async def _baixar_foto_nativa_telethon(client, msg):
         b = None
         try:
             buf = io.BytesIO()
-            await client.download_media(msg, file=buf)
+            await asyncio.wait_for(
+                client.download_media(msg, file=buf),
+                timeout=_FOTO_NATIVA_TIMEOUT,
+            )
             b = buf.getvalue()
+        except asyncio.TimeoutError:
+            log.debug("Timeout foto nativa Telegram MTProto (%.1fs)", _FOTO_NATIVA_TIMEOUT)
+            return None
         except Exception:
-            b = await client.download_media(msg, file=bytes)
+            b = await asyncio.wait_for(
+                client.download_media(msg, file=bytes),
+                timeout=_FOTO_NATIVA_TIMEOUT,
+            )
         if b and len(b) > 1000 and _imagem_bytes_valida(b):
             return bytes(b)
     except Exception as e:
@@ -11025,6 +11115,13 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         _texto_limpo_rapido = limpar_texto_para_analise(texto)
         preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(_texto_limpo_rapido)
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
+        if (not ok) and motivo in _MOTIVOS_BLOQUEIO_RAPIDO_SEM_PRECO:
+            _tempo_etapa("validacao_preco_dedup_rapido", "BARRADO")
+            log.info(
+                "[CANAL] %s -> BARRADO: %s (rapido)",
+                titulo_hist or username_hist or "canal", motivo,
+            )
+            return False
         _preco_rapido = preco if not _preco_invalido(preco) else preco_atual_q
         _titulo_norm_rapido = limpar_nome_produto(texto) or texto
         if not _preco_invalido(_preco_rapido):
@@ -11171,7 +11268,7 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
         foto = foto_bytes
         if foto is None:
             try:
-                async with _telethon_io_guard(timeout=20) as _ok_foto_tg:
+                async with _telethon_io_guard(timeout=4.5) as _ok_foto_tg:
                     if _ok_foto_tg:
                         foto = await _baixar_foto_nativa_telethon(client, msg)
             except Exception as e:
@@ -11342,7 +11439,7 @@ async def _coletar_mensagens_recentes_canais(client, entidades, limite_por_canal
                 foto_msg = None
                 if getattr(msg, "photo", None) or getattr(msg, "media", None):
                     try:
-                        async with _telethon_io_guard(timeout=10) as _ok_foto_scan:
+                        async with _telethon_io_guard(timeout=4.5) as _ok_foto_scan:
                             if _ok_foto_scan:
                                 foto_msg = await _baixar_foto_nativa_telethon(client, msg)
                     except Exception:
@@ -14454,11 +14551,20 @@ def _extrair_itens_hardmob_rss(xml_texto, max_items=40):
     return itens
 
 
+HARDBMOB_ATIVO = False
 _HARDMOB_BACKOFF = {"until": 0.0, "step": 0}
-_HARDMOB_BACKOFF_STEPS = (300, 900, 1800, 3600)
+_HARDMOB_BACKOFF_STEPS = (1200, 1800, 1800, 1800)
+_HARDMOB_DESATIVADO_AVISADO = [False]
 
 
 def buscar_hardmob(max_items=40):
+    if not HARDBMOB_ATIVO:
+        if not _HARDMOB_DESATIVADO_AVISADO[0]:
+            log.warning(
+                "Hardmob coleta automatica DESATIVADA temporariamente (HARDBMOB_ATIVO=False); motivo: HTTP 403 persistente."
+            )
+            _HARDMOB_DESATIVADO_AVISADO[0] = True
+        return []
     agora = time.time()
     if agora < _HARDMOB_BACKOFF["until"]:
         return []

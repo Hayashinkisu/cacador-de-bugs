@@ -22,8 +22,14 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.21"
+BOT_VERSION = "v11.22"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
+_FOTO_FALHA_CACHE_MON = {}
+_FOTO_FALHA_CACHE_MON_LOCK = threading.Lock()
+_FOTO_FALHA_TTL_MON = 900.0
+_FOTO_FALHA_MAX_MON = 300
+_RETRY_LEVE_PAUSA_MON = 0.6
+_FOTO_TIMEOUT_MON = 3.5
 
 
 def _timeout_http_mon(timeout=None, padrao=2.0):
@@ -1930,16 +1936,50 @@ def extrair_imagem_pagina(link, timeout=1.5):
     return None
 
 
-def _capturar_imagem_pagina_com_limite(link, limite=3.5):
+def _foto_falha_recente_mon(url):
+    chave = str(url or "").strip()
+    if not chave:
+        return False
+    agora = time.time()
+    with _FOTO_FALHA_CACHE_MON_LOCK:
+        ts = _FOTO_FALHA_CACHE_MON.get(chave)
+        if ts and agora - ts <= _FOTO_FALHA_TTL_MON:
+            return True
+        if ts:
+            _FOTO_FALHA_CACHE_MON.pop(chave, None)
+    return False
+
+
+def _marcar_foto_falha_mon(url):
+    chave = str(url or "").strip()
+    if not chave:
+        return
+    agora = time.time()
+    with _FOTO_FALHA_CACHE_MON_LOCK:
+        while len(_FOTO_FALHA_CACHE_MON) >= _FOTO_FALHA_MAX_MON:
+            mais_antigo = min(_FOTO_FALHA_CACHE_MON, key=lambda x: _FOTO_FALHA_CACHE_MON[x])
+            _FOTO_FALHA_CACHE_MON.pop(mais_antigo, None)
+        _FOTO_FALHA_CACHE_MON[chave] = agora
+
+
+def _capturar_imagem_pagina_com_limite(link, limite=_FOTO_TIMEOUT_MON):
     """v9.8: aborta a captura de og:image ao passar de 3.5s; sem imagem a oferta e descartada."""
+    if _foto_falha_recente_mon(link):
+        return None
+    limite = min(float(limite or _FOTO_TIMEOUT_MON), _FOTO_TIMEOUT_MON)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="foto-monitor")
     futuro = executor.submit(extrair_imagem_pagina, link, limite)
     try:
-        return futuro.result(timeout=limite)
+        imagem = futuro.result(timeout=limite)
+        if not imagem:
+            _marcar_foto_falha_mon(link)
+        return imagem
     except concurrent.futures.TimeoutError:
         print(f"[AVISO] Imagem externa abortada em {limite:.1f}s: {link}", file=sys.stderr)
+        _marcar_foto_falha_mon(link)
         return None
     except Exception:
+        _marcar_foto_falha_mon(link)
         return None
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -4624,11 +4664,34 @@ def _marcar_flood_http(status_code, dados):
     _FLOOD_TLS.retry_after = retry_after
 
 
-def enviar_telegram_api(token, metodo, payload):
+def _post_telegram_retry_leve(url, *, json=None, data=None, files=None, timeout=None):
+    limite = timeout if timeout is not None else TIMEOUT
+    for tentativa in (1, 2):
+        try:
+            return TELEGRAM_SESSION.post(
+                url,
+                json=json,
+                data=data,
+                files=files,
+                timeout=limite,
+            )
+        except requests.exceptions.Timeout as erro:
+            if tentativa >= 2:
+                raise
+            print(
+                f"[AVISO] Timeout Telegram; retry leve 2/2 em {_RETRY_LEVE_PAUSA_MON:.1f}s ({erro})",
+                file=sys.stderr,
+            )
+            time.sleep(_RETRY_LEVE_PAUSA_MON)
+
+
+def enviar_telegram_api(token, metodo, payload, timeout=TIMEOUT):
     url = TELEGRAM_API_URL.format(token=token, metodo=metodo)
 
     try:
-        resposta = TELEGRAM_SESSION.post(url, json=payload, timeout=TIMEOUT)
+        resposta = _post_telegram_retry_leve(
+            url, json=payload, timeout=4.0 if metodo == "sendPhoto" else timeout
+        )
         dados = resposta.json()
     except (requests.RequestException, ValueError) as erro:
         print(f"[ERRO] Telegram {metodo}: {erro}", file=sys.stderr)
@@ -4650,6 +4713,8 @@ def enviar_telegram_api(token, metodo, payload):
 
 
 def baixar_imagem(imagem):
+    if _foto_falha_recente_mon(imagem):
+        return None
     try:
         _p_img = urlparse(str(imagem or ""))
         _hdr_img = {
@@ -4666,6 +4731,7 @@ def baixar_imagem(imagem):
         )
     except (requests.RequestException, OSError) as erro:
         print(f"[AVISO] Download da imagem {imagem}: {erro}", file=sys.stderr)
+        _marcar_foto_falha_mon(imagem)
         return None
 
     if resposta.status_code != 200 or not resposta.content:
@@ -4673,6 +4739,7 @@ def baixar_imagem(imagem):
             f"[AVISO] Download da imagem {imagem}: HTTP {resposta.status_code}",
             file=sys.stderr,
         )
+        _marcar_foto_falha_mon(imagem)
         return None
 
     tipo = str(resposta.headers.get("Content-Type") or "").lower()
@@ -4683,6 +4750,7 @@ def baixar_imagem(imagem):
                 f"[AVISO] Download da imagem {imagem}: conteúdo não é imagem",
                 file=sys.stderr,
             )
+            _marcar_foto_falha_mon(imagem)
             return None
 
     if "png" in tipo:
@@ -4699,7 +4767,7 @@ def baixar_imagem(imagem):
 def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
     url = TELEGRAM_API_URL.format(token=token, metodo="sendPhoto")
     try:
-        resposta = TELEGRAM_SESSION.post(
+        resposta = _post_telegram_retry_leve(
             url,
             data={
                 "chat_id": chat_id,
@@ -4707,7 +4775,7 @@ def enviar_telegram_foto_upload(token, chat_id, texto, conteudo, nome):
                 "parse_mode": "HTML",
             },
             files={"photo": (nome, conteudo)},
-            timeout=TIMEOUT,
+            timeout=4.0,
         )
         dados = resposta.json()
     except (requests.RequestException, ValueError, OSError) as erro:
