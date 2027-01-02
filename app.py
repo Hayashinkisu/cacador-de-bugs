@@ -46,7 +46,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.19"
+BOT_VERSION = "v11.20"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -6352,7 +6352,7 @@ def url_limpa_dedup(link):
         return link.split("#")[0].split("?")[0].strip().lower()
 
 
-ENVIADOS_HOJE_UNICO_MAX = 2000
+ENVIADOS_HOJE_UNICO_MAX = 1000
 TAG_CAIU_PRECO = "CAIU DE PREÇO HEIN"
 TAG_BAIXOU_PRECO = TAG_CAIU_PRECO
 _DEDUP_STOPWORDS = {
@@ -6544,7 +6544,7 @@ def _dedup_campos(info):
         norm = normalizar_titulo_dedup(titulo)
     tokens = info.get("tokens")
     if not tokens:
-        tokens = extrair_tokens_dedup(titulo)
+        tokens = [tok for tok in norm.split() if len(tok) >= 2]
     unidades = info.get("unidades")
     if unidades is None:
         unidades = list(extrair_unidades_dedup(titulo))
@@ -6851,7 +6851,7 @@ def _dedup_montar_info(titulo, preco, link="", canonical_id="", photo_hash="",
         preco_orig_num = 0.0
     titulo_str = str(titulo or "")
     norm = normalizar_titulo_dedup(titulo_str)
-    tokens = extrair_tokens_dedup(titulo_str)
+    tokens = [tok for tok in norm.split() if len(tok) >= 2]
     unidades = list(extrair_unidades_dedup(titulo_str))
     link_str = str(link or "")
     link_limpo = url_limpa_dedup(link_str) if link_str else ""
@@ -10968,9 +10968,11 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
 
         # v9.6: travas e dedup diario em 0ms ANTES de qualquer HTTP
         _t_etapa = time.perf_counter()
-        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+        _texto_limpo_rapido = limpar_texto_para_analise(texto)
+        preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(_texto_limpo_rapido)
         ok, preco, motivo, tipo = mensagem_elegivel(texto)
         _preco_rapido = preco if not _preco_invalido(preco) else preco_atual_q
+        _titulo_norm_rapido = limpar_nome_produto(texto) or texto
         if not _preco_invalido(_preco_rapido):
             _bloq_early, _motivo_early = validar_travas_e_bloqueios(
                 texto, _preco_rapido, preco_antigo_q, link=_link_early
@@ -10982,10 +10984,9 @@ async def _processar_mensagem_telegram_recebida(client, chat, msg, texto, foto_b
                     titulo_hist or username_hist or "canal", _motivo_early,
                 )
                 return False
-        _link_early = candidatos_url[0] if candidatos_url else ""
         if texto or _link_early:
             _consulta_early = consultar_dedup_unico(
-                limpar_nome_produto(texto) or texto,
+                _titulo_norm_rapido,
                 link=_link_early, preco=_preco_rapido,
                 preco_original=preco_antigo_q,
             )
@@ -12063,7 +12064,7 @@ def _eh_url_mercadolivre(url):
     )
 
 
-def _mercadolivre_link_quebrado(url, timeout=3):
+def _mercadolivre_link_quebrado(url, timeout=1.5):
     """v10.8: HTML do ML com HTTP 404 ou 'Parece que esta pagina nao existe' => pagina_indisponivel_404.
     HTTP 403 / anti-bot / timeout da API NUNCA descartam a oferta.
     """
@@ -12598,7 +12599,7 @@ def _extrair_url_ml_real_de_html(html_texto, base_url="", ml_id=""):
     return candidatos[0]
 
 
-def _resolver_link_gatry(url, session=None, timeout=2.0):
+def _resolver_link_gatry(url, session=None, timeout=1.5):
     try:
         path = urlparse(str(url or "")).path or ""
         m = re.search(r"/(?:promocoes|promotion|promotions)/([0-9a-fA-F-]{16,})", path)
@@ -12612,6 +12613,10 @@ def _resolver_link_gatry(url, session=None, timeout=2.0):
         headers["Accept"] = "application/json, text/plain, */*"
         headers["Referer"] = "https://www.gatry.com/promocoes"
         sessao = session
+        try:
+            timeout = min(float(timeout or 1.5), 1.5)
+        except Exception:
+            timeout = 1.5
         if sessao is None:
             sessao = requests.Session()
             sessao.headers.update(PORTAL_HEADERS)
@@ -12737,7 +12742,7 @@ def _extrair_url_produto_do_html(html_texto, base_url=""):
     return ""
 
 
-def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0, visited=None):
+def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0, visited=None, _deadline=None):
     bruto = str(url or "").strip()
     if not bruto:
         return ""
@@ -12746,6 +12751,14 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
     elif not bruto.lower().startswith(("http://", "https://")):
         bruto = "https://" + bruto.lstrip("/")
     try:
+        try:
+            timeout = min(float(timeout or 2.0), 2.5)
+        except Exception:
+            timeout = 2.0
+        if _deadline is None:
+            _deadline = time.monotonic() + max(0.3, float(timeout))
+        if time.monotonic() >= float(_deadline):
+            return ""
         host = _host_url(bruto)
         if not host:
             return ""
@@ -12754,19 +12767,24 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
         if chave_visita in vistos:
             return ""
         vistos.add(chave_visita)
+        timeout_restante = max(0.2, min(float(timeout), float(_deadline) - time.monotonic()))
 
         limpo = normalizar_link_produto(bruto) or bruto
         if _eh_link_produto_direto(limpo):
-            if _eh_url_mercadolivre(limpo) and _mercadolivre_link_quebrado(limpo):
-                _registrar_link_bloqueado(origem, limpo, "pagina_indisponivel_404")
-                return ""
+            if _eh_url_mercadolivre(limpo):
+                _restam_ml = float(_deadline) - time.monotonic()
+                if _restam_ml > 0.15 and _mercadolivre_link_quebrado(
+                    limpo, timeout=min(1.5, _restam_ml)
+                ):
+                    _registrar_link_bloqueado(origem, limpo, "pagina_indisponivel_404")
+                    return ""
             return limpo
 
         if _eh_url_gatry(limpo):
-            destino = _resolver_link_gatry(limpo, session=session, timeout=timeout)
+            destino = _resolver_link_gatry(limpo, session=session, timeout=timeout_restante)
             if destino:
                 return _resolver_link_direto_global_impl(
-                    destino, origem=origem, session=session, timeout=timeout, visited=vistos
+                    destino, origem=origem, session=session, timeout=timeout_restante, visited=vistos, _deadline=_deadline
                 )
 
         if _eh_url_portal(limpo) and not _eh_link_redirecionamento_portal(limpo):
@@ -12779,9 +12797,9 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
                     sessao = None
             try:
                 if sessao is not None:
-                    destino, _ = resolver_oferta_portal(limpo, origem=origem, session=sessao, timeout=timeout)
+                    destino, _ = resolver_oferta_portal(limpo, origem=origem, session=sessao, timeout=timeout_restante)
                 else:
-                    destino, _ = resolver_oferta_portal(limpo, origem=origem, session=None, timeout=timeout)
+                    destino, _ = resolver_oferta_portal(limpo, origem=origem, session=None, timeout=timeout_restante)
             finally:
                 if session is None and sessao is not None:
                     try:
@@ -12819,10 +12837,12 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
                 return ""
         try:
             try:
+                if time.monotonic() >= float(_deadline):
+                    return ""
                 r = sessao.get(
                     limpo,
                     headers=PORTAL_HEADERS,
-                    timeout=_timeout_http(timeout),
+                    timeout=_timeout_http(min(timeout_restante, max(0.2, float(_deadline) - time.monotonic()))),
                     allow_redirects=True,
                 )
             except Exception as e:
@@ -12855,7 +12875,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
                     cand_norm = normalizar_link_produto(cand_ml)
                     if not cand_norm or not _eh_link_produto_direto(cand_norm):
                         continue
-                    if _mercadolivre_link_quebrado(cand_norm):
+                    _restam_ml = float(_deadline) - time.monotonic()
+                    if _restam_ml > 0.15 and _mercadolivre_link_quebrado(
+                        cand_norm, timeout=min(1.5, _restam_ml)
+                    ):
                         _registrar_link_bloqueado(origem, cand_norm, "pagina_indisponivel_404")
                         continue
                     return cand_norm
@@ -12870,8 +12893,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
                 or _eh_host_encurtador_loja(_host_url(final))
                 or _eh_link_social_intermediario(final)
             ):
+                _restante = max(0.2, float(_deadline) - time.monotonic())
                 achou = _resolver_link_direto_global_impl(
-                    final, origem=origem, session=sessao, timeout=timeout, visited=vistos
+                    final, origem=origem, session=sessao, timeout=min(timeout, _restante),
+                    visited=vistos, _deadline=_deadline
                 )
                 if achou:
                     return achou
@@ -12881,8 +12906,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
                 if candidato:
                     if _eh_link_produto_direto(candidato):
                         return normalizar_link_produto(candidato)
+                    _restante = max(0.2, float(_deadline) - time.monotonic())
                     achou = _resolver_link_direto_global_impl(
-                        candidato, origem=origem, session=sessao, timeout=timeout, visited=vistos
+                        candidato, origem=origem, session=sessao, timeout=min(timeout, _restante),
+                        visited=vistos, _deadline=_deadline
                     )
                     if achou:
                         return achou
@@ -12891,8 +12918,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
             if token_url:
                 if _eh_link_produto_direto(token_url):
                     return normalizar_link_produto(token_url)
+                _restante = max(0.2, float(_deadline) - time.monotonic())
                 achou = _resolver_link_direto_global_impl(
-                    token_url, origem=origem, session=sessao, timeout=timeout, visited=vistos
+                    token_url, origem=origem, session=sessao, timeout=min(timeout, _restante),
+                    visited=vistos, _deadline=_deadline
                 )
                 if achou:
                     return achou
@@ -12908,10 +12937,10 @@ def _resolver_link_direto_global_impl(url, origem="", session=None, timeout=2.0,
         return ""
 
 
-def _resolver_link_direto_global(url, origem="", session=None, timeout=2.0, _visited=None):
+def _resolver_link_direto_global(url, origem="", session=None, timeout=2.0, _visited=None, _deadline=None):
     if _visited is not None:
         return _resolver_link_direto_global_impl(
-            url, origem=origem, session=session, timeout=timeout, visited=_visited
+            url, origem=origem, session=session, timeout=timeout, visited=_visited, _deadline=_deadline
         )
     chave = str(url or "").strip()
     if not chave:
@@ -12925,7 +12954,7 @@ def _resolver_link_direto_global(url, origem="", session=None, timeout=2.0, _vis
         if agora - ts <= ttl:
             return valor
     resultado = _resolver_link_direto_global_impl(
-        chave, origem=origem, session=session, timeout=timeout, visited=set()
+        chave, origem=origem, session=session, timeout=timeout, visited=set(), _deadline=_deadline
     )
     with _RESOLUCAO_LINK_CACHE_LOCK:
         if len(_RESOLUCAO_LINK_CACHE) >= 300:
@@ -12973,7 +13002,7 @@ def _link_telegram_copia_e_cola(url):
         return ""
 
 
-def _limpar_link_para_envio(url, origem=""):
+def _limpar_link_para_envio(url, origem="", _deadline=None):
     """Retorna somente URL direta de produto em loja oficial; caso contrario, vazio."""
     u = limpar_url_produto(url)
     if not u:
@@ -12981,20 +13010,37 @@ def _limpar_link_para_envio(url, origem=""):
         return ""
     if not u.lower().startswith(("http://", "https://")):
         u = "https://" + u.lstrip("/")
-    direto = _resolver_link_direto_global(u, origem=origem, timeout=2.0)
+    _limite_total = time.monotonic() + 2.2
+    if _deadline is not None:
+        try:
+            _limite_total = min(_limite_total, float(_deadline))
+        except (TypeError, ValueError):
+            pass
+    _restante = max(0.2, _limite_total - time.monotonic())
+    direto = _resolver_link_direto_global(
+        u, origem=origem, timeout=min(1.8, _restante), _deadline=_limite_total
+    )
     if direto:
         direto = normalizar_link_produto(direto) or direto
         if direto and _eh_link_produto_direto(direto):
-            if _eh_url_mercadolivre(direto) and _mercadolivre_link_quebrado(direto):
-                _registrar_link_bloqueado(origem, direto, "pagina_indisponivel_404")
-                return ""
+            if _eh_url_mercadolivre(direto):
+                _restam_ml = _limite_total - time.monotonic()
+                if _restam_ml > 0.15 and _mercadolivre_link_quebrado(
+                    direto, timeout=min(1.5, _restam_ml)
+                ):
+                    _registrar_link_bloqueado(origem, direto, "pagina_indisponivel_404")
+                    return ""
             return direto
     # Fallback: URL ja limpa/normalizada pode ser produto direto (ex.: Amazon com ?tag=...)
     u_norm = normalizar_link_produto(u) or u
     if u_norm and _eh_link_produto_direto(u_norm):
-        if _eh_url_mercadolivre(u_norm) and _mercadolivre_link_quebrado(u_norm):
-            _registrar_link_bloqueado(origem, u_norm, "pagina_indisponivel_404")
-            return ""
+        if _eh_url_mercadolivre(u_norm):
+            _restam_ml = _limite_total - time.monotonic()
+            if _restam_ml > 0.15 and _mercadolivre_link_quebrado(
+                u_norm, timeout=min(1.5, _restam_ml)
+            ):
+                _registrar_link_bloqueado(origem, u_norm, "pagina_indisponivel_404")
+                return ""
         return u_norm
     host_orig = _host_url(u_norm or u)
     encurtadores_oficiais_preservar = {
@@ -13212,11 +13258,24 @@ def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.
         fallback = "https://" + fallback.lstrip("/")
     if not fallback or not fallback.startswith(("http://", "https://")):
         return "", ""
+    try:
+        timeout = min(max(0.5, float(timeout or 2.0)), 2.5)
+    except (TypeError, ValueError):
+        timeout = 2.0
+    _deadline_portal = time.monotonic() + timeout
+
+    def _restante_portal():
+        return max(0.0, _deadline_portal - time.monotonic())
+
     if not _eh_url_portal(fallback):
-        direto = _resolver_link_direto_global(fallback, origem=origem, session=session, timeout=min(float(timeout or 3.5), 3.5))
+        _rest = _restante_portal()
+        direto = _resolver_link_direto_global(
+            fallback, origem=origem, session=session,
+            timeout=max(0.2, min(timeout, _rest)), _deadline=_deadline_portal,
+        )
         if direto and _eh_link_produto_direto(direto):
             return normalizar_link_produto(direto), ""
-        # Fallback HTTP Location manual (max 4 saltos, timeout <= 3.5s) para encurtadores oficiais de loja
+        # Fallback HTTP Location manual (max 4 saltos, dentro do mesmo orcamento) para encurtadores oficiais de loja
         host_fb = _host_url(fallback)
         eh_encurtador_oficial = any(host_fb == d or host_fb.endswith("." + d) for d in ("s.shopee.com.br", "meli.la"))
         if eh_encurtador_oficial:
@@ -13226,7 +13285,10 @@ def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.
             hdrs_loc = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"}
             try:
                 for _ in range(4):
-                    resp_loc = sess_loc.get(atual_url, allow_redirects=False, timeout=3.5, headers=hdrs_loc)
+                    _rest = _restante_portal()
+                    if _rest <= 0.2:
+                        break
+                    resp_loc = sess_loc.get(atual_url, allow_redirects=False, timeout=min(1.5, _rest), headers=hdrs_loc)
                     status_final = resp_loc.status_code
                     if status_final in (301, 302, 303, 307, 308):
                         loc = (resp_loc.headers.get("Location") or "").strip()
@@ -13259,10 +13321,13 @@ def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.
     with _preferir_ipv4_http():
         try:
             try:
+                _rest = _restante_portal()
+                if _rest <= 0.2:
+                    return "", ""
                 resp = session.get(
                     fallback,
                     headers=PORTAL_HEADERS,
-                    timeout=timeout,
+                    timeout=min(timeout, _rest),
                     allow_redirects=True,
                 )
             except Exception as e:
@@ -13285,22 +13350,38 @@ def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.
                 link_loja = normalizar_link_produto(base_url)
             elif _eh_link_social_intermediario(base_url):
                 _add_social(base_url)
-                direto_social = _resolver_link_direto_global(base_url, origem=origem, session=session, timeout=timeout)
-                if direto_social and _eh_link_produto_direto(direto_social):
-                    link_loja = normalizar_link_produto(direto_social)
+                _rest = _restante_portal()
+                if _rest > 0.2:
+                    direto_social = _resolver_link_direto_global(
+                        base_url, origem=origem, session=session,
+                        timeout=min(timeout, _rest), _deadline=_deadline_portal,
+                    )
+                    if direto_social and _eh_link_produto_direto(direto_social):
+                        link_loja = normalizar_link_produto(direto_social)
             elif _eh_link_redirecionamento_portal(base_url):
-                direto_redir = _resolver_link_direto_global(base_url, origem=origem, session=session, timeout=timeout)
-                if direto_redir and _eh_link_produto_direto(direto_redir):
-                    link_loja = normalizar_link_produto(direto_redir)
+                _rest = _restante_portal()
+                if _rest > 0.2:
+                    direto_redir = _resolver_link_direto_global(
+                        base_url, origem=origem, session=session,
+                        timeout=min(timeout, _rest), _deadline=_deadline_portal,
+                    )
+                    if direto_redir and _eh_link_produto_direto(direto_redir):
+                        link_loja = normalizar_link_produto(direto_redir)
             if not link_loja:
                 candidatos_pagina = _extrair_candidatos_url_pagina(html_texto, soup, base_url)
                 candidatos_pagina = [u for u in candidatos_pagina if _eh_link_redirecionamento_portal(u)] + [
                     u for u in candidatos_pagina if not _eh_link_redirecionamento_portal(u)
                 ]
                 for cand in candidatos_pagina:
+                    _rest = _restante_portal()
+                    if _rest <= 0.2:
+                        break
                     if _eh_url_portal(cand) and not _eh_link_redirecionamento_portal(cand):
                         continue
-                    link = _resolver_link_direto_global(cand, origem=origem, session=session, timeout=timeout)
+                    link = _resolver_link_direto_global(
+                        cand, origem=origem, session=session,
+                        timeout=min(timeout, _rest), _deadline=_deadline_portal,
+                    )
                     if link and _eh_link_produto_direto(link):
                         link_loja = normalizar_link_produto(link)
                         break
@@ -13310,7 +13391,13 @@ def _resolver_oferta_portal_impl(url_oferta, origem="", session=None, timeout=3.
                 for a in soup.find_all("a", href=True):
                     _add_social(a.get("href"))
                 for s in sociais:
-                    direto_social = _resolver_link_direto_global(s, origem=origem, session=session, timeout=timeout)
+                    _rest = _restante_portal()
+                    if _rest <= 0.2:
+                        break
+                    direto_social = _resolver_link_direto_global(
+                        s, origem=origem, session=session,
+                        timeout=min(timeout, _rest), _deadline=_deadline_portal,
+                    )
                     if direto_social and _eh_link_produto_direto(direto_social):
                         link_loja = normalizar_link_produto(direto_social)
                         break
@@ -13408,6 +13495,14 @@ V6_TIMEOUT_REQUISICAO_SEGUNDOS = 5
 _CACHE_PORTAIS_V6 = {"ts": 0.0, "pelando": [], "promobit": [], "por_loja": {}}
 _CACHE_PORTAIS_V6_LOCK = threading.Lock()
 _CACHE_PORTAIS_V6_TTL = 12.0
+_PORTAL_CICLO_LOCK = threading.Lock()
+_PORTAL_CICLO_EM_ANDAMENTO = False
+_PORTAL_CICLO_ULTIMO_TS = 0.0
+_PORTAL_CICLO_COOLDOWN_SEG = 20.0
+_CACHE_PORTAL_BARRADOS = {}
+_CACHE_PORTAL_BARRADOS_LOCK = threading.Lock()
+_CACHE_PORTAL_BARRADOS_TTL = 900.0
+_CACHE_PORTAL_BARRADOS_MAX = 500
 
 
 def _texto_html_resposta_v6(resp):
@@ -13972,6 +14067,59 @@ def _extrair_itens_promobit(html_texto, base_url="https://www.promobit.com.br", 
             log.debug("Erro extraindo card Promobit: %s", e)
     return _completar_itens_portal_json(itens, html_texto, "Promobit", base_url, max_items)
 
+
+
+def _portal_item_chave_cache(item, texto=""):
+    try:
+        link = str((item or {}).get("link") or extrair_primeiro_link(texto or (item or {}).get("texto") or "") or "").strip()
+        link_n = url_limpa_dedup(link) or normalizar_link_produto(link) or link.lower()
+        if link_n:
+            return f"link:{link_n[:220]}"
+        titulo = limpar_nome_produto(texto or (item or {}).get("texto") or (item or {}).get("titulo") or "")
+        tnorm = normalizar(titulo)[:120]
+        origem = str((item or {}).get("origem") or "").strip().lower()
+        if tnorm:
+            return f"tit:{origem}:{tnorm}"
+    except Exception:
+        pass
+    return ""
+
+
+def _portal_item_barrado_recente(item, texto=""):
+    chave = _portal_item_chave_cache(item, texto=texto)
+    if not chave:
+        return False
+    agora = time.time()
+    with _CACHE_PORTAL_BARRADOS_LOCK:
+        ts = _CACHE_PORTAL_BARRADOS.get(chave)
+        if ts and (agora - float(ts or 0)) <= _CACHE_PORTAL_BARRADOS_TTL:
+            return True
+        if ts:
+            _CACHE_PORTAL_BARRADOS.pop(chave, None)
+        # poda oportunista
+        if len(_CACHE_PORTAL_BARRADOS) > _CACHE_PORTAL_BARRADOS_MAX:
+            corte = agora - _CACHE_PORTAL_BARRADOS_TTL
+            velhas = [k for k, v in _CACHE_PORTAL_BARRADOS.items() if float(v or 0) < corte]
+            for k in velhas:
+                _CACHE_PORTAL_BARRADOS.pop(k, None)
+            if len(_CACHE_PORTAL_BARRADOS) > _CACHE_PORTAL_BARRADOS_MAX:
+                for k in list(_CACHE_PORTAL_BARRADOS.keys())[: max(0, len(_CACHE_PORTAL_BARRADOS) - _CACHE_PORTAL_BARRADOS_MAX)]:
+                    _CACHE_PORTAL_BARRADOS.pop(k, None)
+    return False
+
+
+def _portal_marcar_barrado(item, texto="", motivo=""):
+    chave = _portal_item_chave_cache(item, texto=texto)
+    if not chave:
+        return
+    agora = time.time()
+    with _CACHE_PORTAL_BARRADOS_LOCK:
+        _CACHE_PORTAL_BARRADOS[chave] = agora
+        if len(_CACHE_PORTAL_BARRADOS) > _CACHE_PORTAL_BARRADOS_MAX:
+            # remove mais antigos
+            itens = sorted(_CACHE_PORTAL_BARRADOS.items(), key=lambda kv: float(kv[1] or 0))
+            for k, _v in itens[: max(1, len(_CACHE_PORTAL_BARRADOS) - _CACHE_PORTAL_BARRADOS_MAX)]:
+                _CACHE_PORTAL_BARRADOS.pop(k, None)
 
 def _obter_cartoes_portais_v6(max_items=60):
     agora = time.time()
@@ -15055,26 +15203,64 @@ def processar_e_enviar_portais(itens, limite_envio=None):
             texto = (item.get("texto") or "").strip()
             if not texto:
                 continue
+            if _portal_item_barrado_recente(item, texto=texto):
+                continue
+            link_cand = item.get("link") or extrair_primeiro_link(texto)
             if _item_falha_recente(
-                link=item.get("link") or extrair_primeiro_link(texto),
+                link=link_cand,
                 titulo=(limpar_nome_produto(texto) or "")[:200],
             ):
+                _portal_marcar_barrado(item, texto=texto, motivo="falha_recente")
+                continue
+            # pre-barra data/oferta antiga ANTES de resolver link HTTP
+            data_ok_item, motivo_item, _queda_item, _preco_ant_item = _validar_data_oferta_para_envio(
+                item.get("ts"), limpar_nome_produto(texto) or texto,
+                _valor_preco_oferta(texto), link=link_cand,
+            )
+            if not data_ok_item:
+                _portal_marcar_barrado(item, texto=texto, motivo=motivo_item)
                 continue
             resultados = _resultados_oferta_por_destino(texto)
             if not resultados:
+                _portal_marcar_barrado(item, texto=texto, motivo="sem_resultado")
+                continue
+            # trava/dedup r?pida antes de resolver link (evita HTTP em condenado)
+            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
+            titulo_norm_portal = limpar_nome_produto(texto) or texto
+            preco_ref = None
+            for _r in resultados:
+                _pv = _r.get("preco")
+                if _pv is not None:
+                    preco_ref = _pv
+                    break
+            if preco_ref is None:
+                preco_ref = preco_atual_q
+            _bloq_pre, _motivo_pre = False, ""
+            if preco_ref is not None:
+                _bloq_pre, _motivo_pre = validar_travas_e_bloqueios(
+                    texto, preco_ref, preco_antigo_q, link=link_cand,
+                    origem=item.get("origem") or "Portal", canal=item.get("canal") or f"Fonte: {item.get('origem') or 'Portal'}",
+                )
+            if not _bloq_pre:
+                _consulta_pre = consultar_dedup_unico(
+                    titulo_norm_portal, link=link_cand or "", preco=preco_ref,
+                    preco_original=preco_antigo_q,
+                )
+                if not _consulta_pre.get("permitido"):
+                    _bloq_pre, _motivo_pre = True, str(_consulta_pre.get("motivo") or "dedup_persistente_hoje")
+            if _bloq_pre:
+                _portal_marcar_barrado(item, texto=texto, motivo=_motivo_pre)
                 continue
             prioridade = _prioridade_resultados_oferta(texto, resultados)
-            avaliados.append((prioridade, ordem, item, texto, resultados))
+            avaliados.append((prioridade, ordem, item, texto, resultados, preco_atual_q, preco_antigo_q, link_cand, titulo_norm_portal))
         except Exception as e:
             log.debug("Erro avaliando portal: %s", e)
     avaliados.sort(key=lambda x: (x[0], x[1]))
-    for _, _, item, texto, resultados in avaliados:
+    for _, _, item, texto, resultados, preco_atual_q, preco_antigo_q, link_prod, titulo_norm_portal in avaliados:
         try:
-            link_prod = item.get("link") or extrair_primeiro_link(texto)
             chave = chave_dedup(texto, link_prod or "")
             nao_resolvido = object()
             resolvido = nao_resolvido
-            preco_atual_q, preco_antigo_q = extrair_preco_atual_e_antigo(limpar_texto_para_analise(texto))
             origem = item.get("origem") or "Portal"
             canal = item.get("canal") or f"Fonte: {origem}"
             for resultado in resultados:
@@ -15092,26 +15278,37 @@ def processar_e_enviar_portais(itens, limite_envio=None):
                         "TRAVA v9.4 (Portal rapido): bloqueado (%s) origem=%s",
                         _motivo_portal, origem,
                     )
+                    _portal_marcar_barrado(item, texto=texto, motivo=_motivo_portal)
                     continue
                 _canonical_portal = _gerar_canonical_product_id(texto, link_prod or "")
                 _consulta_portal = consultar_dedup_unico(
-                    limpar_nome_produto(texto) or texto,
+                    titulo_norm_portal,
                     link=link_prod or "", preco=_preco_trava_portal,
+                    preco_original=preco_antigo_q,
                 )
                 if not _consulta_portal.get("permitido"):
+                    _portal_marcar_barrado(item, texto=texto, motivo=str(_consulta_portal.get('motivo') or 'dedup'))
                     continue
                 deve_enviar, preco_anterior_prod, assinatura_prod, reserva_prod = reservar_envio_produto(
                     texto, preco, link_prod or "", chat_id=escopo
                 )
                 if not deve_enviar:
+                    _portal_marcar_barrado(item, texto=texto, motivo="reserva_produto")
                     continue
                 if not assinatura_prod and ja_enviado(_namespace_produto_chat(chave, escopo)):
                     desfazer_reserva_produto(assinatura_prod, reserva_prod)
+                    _portal_marcar_barrado(item, texto=texto, motivo="ja_enviado")
                     continue
+                _deadline_item = time.monotonic() + 2.5
                 if resolvido is nao_resolvido:
-                    resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=3.5)
+                    resolvido = resolver_oferta_portal(
+                        link_prod or "", origem=origem,
+                        timeout=max(0.4, min(2.0, _deadline_item - time.monotonic())),
+                    )
                 link_destino, cupom_pagina = resolvido
-                link_destino = _limpar_link_para_envio(link_destino, origem=origem)
+                link_destino = _limpar_link_para_envio(
+                    link_destino, origem=origem, _deadline=_deadline_item
+                )
                 if not link_destino or not _eh_link_produto_direto(link_destino):
                     fallback_link = _link_fallback_oferta(link_prod, item)
                     if fallback_link:
@@ -15167,16 +15364,39 @@ def executar_ciclo_rapido_uma_vez():
 
 
 def motor_pelando_promobit():
+    global _PORTAL_CICLO_EM_ANDAMENTO, _PORTAL_CICLO_ULTIMO_TS
     log.info("Ciclo continuo %s ATIVO (a cada 8s, 6 agregadores com SEMAFORO_SCRAPERS=4; 5 lojas diretas desligadas).", BOT_VERSION)
     while True:
+        iniciou = False
         try:
-            novos, total = executar_ciclo_rapido_uma_vez()
-            if novos:
-                log.info("Ciclo continuo v6: %d alerta(s) novo(s) de %d item(ns).", novos, total)
-            else:
-                log.info("Ciclo continuo v6: ciclo sem alertas novos (extraidos=%d).", total)
+            agora = time.time()
+            with _PORTAL_CICLO_LOCK:
+                if _PORTAL_CICLO_EM_ANDAMENTO:
+                    log.info("Ciclo continuo v6: ciclo anterior ainda em andamento; pulando sobreposicao.")
+                elif (agora - float(_PORTAL_CICLO_ULTIMO_TS or 0)) < _PORTAL_CICLO_COOLDOWN_SEG:
+                    pass
+                else:
+                    _PORTAL_CICLO_EM_ANDAMENTO = True
+                    _PORTAL_CICLO_ULTIMO_TS = agora
+                    iniciou = True
+            if iniciou:
+                try:
+                    novos, total = executar_ciclo_rapido_uma_vez()
+                    if novos:
+                        log.info("Ciclo continuo v6: %d alerta(s) novo(s) de %d item(ns).", novos, total)
+                    else:
+                        log.info("Ciclo continuo v6: ciclo sem alertas novos (extraidos=%d).", total)
+                finally:
+                    with _PORTAL_CICLO_LOCK:
+                        _PORTAL_CICLO_EM_ANDAMENTO = False
+                    try:
+                        gc.collect()
+                    except Exception:
+                        pass
         except Exception as e:
             log.error("Erro no ciclo continuo v6 (isolado): %s", e)
+            with _PORTAL_CICLO_LOCK:
+                _PORTAL_CICLO_EM_ANDAMENTO = False
         time.sleep(8)
 
 
@@ -15725,10 +15945,16 @@ def _executar_varredura_multifonte(chat_id=None, manual=True, escopo_chat=None, 
                         falhou_link = True
                         continue
                 else:
+                    _deadline_item = time.monotonic() + 2.5
                     if resolvido is nao_resolvido:
-                        resolvido = resolver_oferta_portal(link_prod or "", origem=origem, timeout=3.5)
+                        resolvido = resolver_oferta_portal(
+                            link_prod or "", origem=origem,
+                            timeout=max(0.4, min(2.0, _deadline_item - time.monotonic())),
+                        )
                     link_destino, cupom_pagina = resolvido
-                    link_destino = _limpar_link_para_envio(link_destino, origem=origem)
+                    link_destino = _limpar_link_para_envio(
+                        link_destino, origem=origem, _deadline=_deadline_item
+                    )
                     if not link_destino or not _eh_link_produto_direto(link_destino):
                         fallback_link = _link_fallback_oferta(link_prod, item)
                         if fallback_link:
