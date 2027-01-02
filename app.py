@@ -46,7 +46,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-BOT_VERSION = "v11.22"
+BOT_VERSION = "v11.23"
 _FOTO_FALHA_MAX = 300
 _FOTO_NATIVA_TIMEOUT = 3.5
 _RETRY_LEVE_TIMEOUT_SEGUNDOS = 4.0
@@ -2740,12 +2740,6 @@ def _extrair_identificador_link(link):
             if m:
                 return f"kabum:{m.group(1)}"
 
-        if "aliexpress" in host:
-            m = re.search(r"/item/(?:[^/]*?-)?(\d+)\.html", path, flags=re.IGNORECASE)
-            if not m:
-                m = re.search(r"/item/(\d+)", path, flags=re.IGNORECASE)
-            if m:
-                return f"ali:{m.group(1)}"
 
         partes = [unquote(s) for s in (p.path or "").split("/") if s]
         for seg in reversed(partes):
@@ -2788,7 +2782,7 @@ def _gerar_canonical_titulo(titulo, legado=False):
             "hoje", "rapido", "urgente", "corre", "vai", "sai", "saiu", "caiu",
             "desconto", "descontos", "produto", "produtos", "promo", "promos",
             "amazon", "shopee", "magalu", "mercado", "livre", "mercadolivre",
-            "aliexpress", "americanas", "shein", "magazine", "luiza",
+            "americanas", "shein", "magazine", "luiza",
         })
     tokens = [tok for tok in t.split() if tok not in stop and (len(tok) >= 3 or tok.isdigit())]
     if not tokens:
@@ -4861,7 +4855,7 @@ TERMOS_TITULO_GENERICO = {
     "geral", "total", "todos", "todas", "para", "com", "sem", "por", "de", "da", "do", "das", "dos",
     "em", "no", "na", "nos", "nas", "e", "ou", "a", "o", "as", "os", "um", "uma",
     "pix", "cartao", "boleto", "amazon", "shopee", "magalu", "magazine", "luiza",
-    "mercado", "livre", "mercadolivre", "aliexpress", "shein", "americanas",
+    "mercado", "livre", "mercadolivre", "shein", "americanas",
     "casas", "bahia", "ponto", "frio",
 }
 
@@ -6330,14 +6324,6 @@ def normalizar_link_produto(link):
             path = re.sub(r"/+$", "", path) or "/"
             scheme = (parts.scheme or "https").lower()
             return urlunsplit((scheme, host_sem_www, path, "", ""))
-        if "aliexpress" in host_sem_www:
-            m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", path, flags=re.IGNORECASE)
-            if m_ali:
-                return f"https://pt.aliexpress.com/item/{m_ali.group(1)}.html"
-            m_ali2 = re.search(r"/item/(\d+)", path, flags=re.IGNORECASE)
-            if m_ali2:
-                return f"https://pt.aliexpress.com/item/{m_ali2.group(1)}.html"
-            return f"https://pt.aliexpress.com{re.sub(r'/+$', '', path) or '/'}"
         q = []
         drop_prefixes = (
             "utm_", "matt_", "gclid_", "fbclid_", "mc_",
@@ -10153,6 +10139,9 @@ def enviar_oferta_blindada(
         if not _host_url(link_eff):
             _registrar_link_bloqueado(origem, link_eff, "sem_link_produto")
             return _fluxo_barrar("link_sem_host")
+        if _eh_url_aliexpress(link_eff):
+            _registrar_link_bloqueado(origem, link_eff, "loja_removida_aliexpress")
+            return _fluxo_barrar("loja_removida_aliexpress")
         if eh_telegram:
             link_original = _link_telegram_copia_e_cola(link_eff)
             if not link_original:
@@ -11903,7 +11892,6 @@ HOSTS_ENCURTADORES_LOJA = {
     "encurta.link", "encurta.ai", "encurta.net", "cutt.ly", "ofertou.ai",
     "linktr.ee", "shope.ee", "s.shopee.com.br",
     "divulgador.magalu.com", "link.amazon", "a.co", "amzn.com",
-    "s.click.aliexpress.com", "a.aliexpress.com",
 }
 _RESOLUCAO_LINK_CACHE = {}
 _RESOLUCAO_LINK_CACHE_LOCK = threading.Lock()
@@ -12057,6 +12045,19 @@ def _host_url(url):
         return ""
 
 
+def _eh_url_aliexpress(url):
+    try:
+        host = _host_url(url)
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(
+        host == d or host.endswith("." + d)
+        for d in ("aliexpress.com", "pt.aliexpress.com", "s.click.aliexpress.com", "a.aliexpress.com")
+    )
+
+
 def _host_loja_permitida(host):
     host = (host or "").lower().strip()
     if host.startswith("www."):
@@ -12065,14 +12066,14 @@ def _host_loja_permitida(host):
         return False
     if any(t in host for t in ("shopeemobile", "trackingsdk", "pelando", "promobit", "gatry", "hardmob", "promoby", "encurt", "telegram", "telesco")):
         return False
-    if host in {"t.me", "wa.me", "whatsapp.com", "facebook.com", "instagram.com", "bit.ly", "tinyurl.com", "cutt.ly", "linktr.ee", "s.click.aliexpress.com", "a.aliexpress.com", "amzn.to", "meli.la", "shope.ee", "s.shopee.com.br", "divulgador.magalu.com"} or _eh_host_encurtador_loja(host):
+    if host in {"t.me", "wa.me", "whatsapp.com", "facebook.com", "instagram.com", "bit.ly", "tinyurl.com", "cutt.ly", "linktr.ee", "amzn.to", "meli.la", "shope.ee", "s.shopee.com.br", "divulgador.magalu.com"} or _eh_host_encurtador_loja(host):
         return False
     return any(
         host == d or host.endswith("." + d)
         for d in (
             "amazon.com.br", "amazon.com", "mercadolivre.com.br", "mercadolivre.com",
             "mercadolibre.com", "shopee.com.br", "shopee.com", "kabum.com.br",
-            "aliexpress.com", "magazineluiza.com.br", "magazinevoce.com.br", "magalu.com",
+            "magazineluiza.com.br", "magazinevoce.com.br", "magalu.com",
             "casasbahia.com.br", "extra.com.br", "pontofrio.com.br", "americanas.com.br",
             "carrefour.com.br", "fastshop.com.br", "terabyteshop.com.br", "pichau.com.br",
             "samsung.com", "lg.com", "dell.com", "lenovo.com", "acer.com", "hp.com",
@@ -12187,8 +12188,6 @@ def _eh_link_produto_direto(url):
             return re.search(r"/(?:dp|gp/product|gp/aw/d)/[a-z0-9]{10}(?:/|$)", path) is not None
         if host.endswith("shopee.com.br"):
             return bool(re.search(r"/(?:product/\d+/\d+|[^/]+-i\.\d+\.\d+)", path))
-        if host.endswith("aliexpress.com"):
-            return bool(re.search(r"/item/(?:[^/]*?-)?\d+\.html", path))
         if host.endswith("magazineluiza.com.br"):
             return path.startswith("/p/") or "/produto/" in path or "/p/" in path
         if host.endswith("kabum.com.br"):
@@ -14091,6 +14090,27 @@ def _buscar_pelando_api_feed(max_items=40):
     return itens
 
 
+def _buscar_promobit_api_feed(max_items=40):
+    try:
+        for url_promobit in (
+            "https://www.promobit.com.br/promocoes/",
+            "https://www.promobit.com.br/promocoes/mais-recentes/",
+        ):
+            r = requests.get(
+                url_promobit,
+                headers=_headers_portal_chrome("https://www.promobit.com.br/"),
+                timeout=3.5,
+            )
+            if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
+                return _extrair_itens_promobit(
+                    _texto_html_resposta_v6(r), "https://www.promobit.com.br", max_items=max_items
+                )
+            log.warning("Promobit HTTP %s (%s)", getattr(r, "status_code", "?"), url_promobit)
+    except Exception as e:
+        log.warning("Falha Promobit: %s", e)
+    return []
+
+
 def _extrair_itens_pelando(html_texto, base_url="https://www.pelando.com.br", max_items=40):
     itens = []
     vistos = set()
@@ -14309,7 +14329,7 @@ def _obter_cartoes_portais_v6(max_items=60):
                 r = requests.get(
                     url_promobit,
                     headers=_headers_portal_chrome("https://www.promobit.com.br/"),
-                    timeout=8,
+                    timeout=3.5,
                 )
                 if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
                     promobit = _extrair_itens_promobit(
@@ -14396,6 +14416,10 @@ def _extrair_itens_gatry_api(dados, max_items=40):
     return itens
 
 
+def _extrair_itens_gatry(html_texto, base_url="https://www.gatry.com", max_items=40):
+    return []
+
+
 def buscar_gatry(max_items=40):
     itens = []
     vistos_info = set()
@@ -14406,7 +14430,7 @@ def buscar_gatry(max_items=40):
             r_api = requests.get(
                 f"https://www.gatry.com/v1/promotions?offset={pagina * 10}",
                 headers=_headers_portal_chrome("https://www.gatry.com/promocoes"),
-                timeout=8,
+                timeout=3.5,
             )
             if getattr(r_api, "status_code", 0) != 200 or not getattr(r_api, "content", None):
                 log.warning("Gatry API HTTP %s", getattr(r_api, "status_code", "?"))
@@ -14439,7 +14463,7 @@ def buscar_gatry(max_items=40):
                 r = requests.get(
                     url_gatry,
                     headers=_headers_portal_chrome("https://www.gatry.com/promocoes"),
-                    timeout=8,
+                    timeout=3.5,
                 )
                 if getattr(r, "status_code", 0) == 200 and getattr(r, "content", None):
                     itens = _extrair_itens_gatry(
@@ -14552,6 +14576,8 @@ def _extrair_itens_hardmob_rss(xml_texto, max_items=40):
 
 
 HARDBMOB_ATIVO = False
+_PROMOBIT_ATIVO = False
+_PROMOBIT_DESATIVADO_AVISOADO = [False]
 _HARDMOB_BACKOFF = {"until": 0.0, "step": 0}
 _HARDMOB_BACKOFF_STEPS = (1200, 1800, 1800, 1800)
 _HARDMOB_DESATIVADO_AVISADO = [False]
@@ -15328,6 +15354,13 @@ def buscar_pelando(max_items=40):
 
 
 def buscar_promobit(max_items=40):
+    if not _PROMOBIT_ATIVO:
+        if not _PROMOBIT_DESATIVADO_AVISOADO[0]:
+            log.warning(
+                "Promobit coleta automatica DESATIVADA temporariamente (_PROMOBIT_ATIVO=False); motivo: HTTP 403 persistente."
+            )
+            _PROMOBIT_DESATIVADO_AVISOADO[0] = True
+        return []
     try:
         fn = globals().get("_buscar_promobit_api_feed")
         return fn(max_items=max_items) if callable(fn) else []
@@ -15344,9 +15377,9 @@ def buscar_ofertas_ciclo_rapido(max_items=40):
         ("Promobit", lambda: buscar_promobit(max_items=max_items)),
         ("Hardmob", lambda: buscar_hardmob(max_items=max_items)),
         ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_items)),
-        ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_items)),
+            ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_items)),
     ]
-    timeouts = {nome: 9.0 for nome, _fn in fontes}
+    timeouts = {nome: (3.5 if nome == "Gatry" else 9.0) for nome, _fn in fontes}
     try:
         return _executar_no_loop_scrapers(_buscar_ofertas_ciclo_rapido_async(fontes, timeouts))
     except Exception as e:
@@ -15755,7 +15788,7 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
             ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
         ]
-        timeouts = {nome: 12.0 for nome, _fn in fontes}
+        timeouts = {nome: (3.5 if nome == "Gatry" else 12.0) for nome, _fn in fontes}
     else:
         # v10.6: somente agregadores (5 lojas diretas desligadas).
         fontes = [
@@ -15766,7 +15799,7 @@ def coletar_ofertas_completas(janela_minutos=120, modo_apenas_bugs=False):
             ("Adrenaline For Sale", lambda: _coletar_adrenaline_app(max_items=max_por_fonte)),
             ("Pechinchou", lambda: _coletar_pechinchou_app(max_items=max_por_fonte)),
         ]
-        timeouts = {nome: 9.0 for nome, _fn in fontes}
+        timeouts = {nome: (3.5 if nome == "Gatry" else 9.0) for nome, _fn in fontes}
     por_fonte = {
         nome: {
             "coletadas": 0,

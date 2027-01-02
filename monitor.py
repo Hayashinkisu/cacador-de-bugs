@@ -22,7 +22,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 ALERTADOS_PATH = BASE_DIR / "alertados.json"
 SENT_CATALOG_PATH = BASE_DIR / "sent_catalog.json"
 ENVIADOS_HOJE_PATH = BASE_DIR / "enviados_hoje.json"
-BOT_VERSION = "v11.22"
+BOT_VERSION = "v11.23"
 _TZ_BR = ZoneInfo("America/Sao_Paulo")
 _FOTO_FALHA_CACHE_MON = {}
 _FOTO_FALHA_CACHE_MON_LOCK = threading.Lock()
@@ -1586,10 +1586,7 @@ def chave_id_canonico_loja(link):
             if m:
                 uid = "MLB" + re.sub(r"\D", "", m.group(1))
                 return f"ml:{uid}"
-        if "aliexpress" in host:
-            m = re.search(r"/item/(?:[^/]*?-)?(\d+)\.html", path, re.IGNORECASE) or re.search(r"/item/(\d+)", path)
-            if m:
-                return f"ali:{m.group(1)}"
+
         if "kabum.com.br" in host:
             m = re.search(r"/produto/(\d+)", path)
             if m:
@@ -3546,6 +3543,21 @@ def _host_encurtador_monitor(host):
     return host.endswith(".xetlinks.com")
 
 
+def _eh_url_aliexpress_mon(url):
+    try:
+        host = (urlparse(str(url or "")).netloc or "").lower().split("@")[-1].split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(
+        host == d or host.endswith("." + d)
+        for d in ("aliexpress.com", "pt.aliexpress.com", "s.click.aliexpress.com", "a.aliexpress.com")
+    )
+
+
 def host_loja_permitida(host):
     host = host.lower().strip()
     if host.startswith("www."):
@@ -3588,7 +3600,6 @@ def host_loja_permitida(host):
         or host.endswith("shopee.com.br")
         or host.endswith("shopee.com")
         or host.endswith("kabum.com.br")
-        or host.endswith("aliexpress.com")
         or host.endswith("casasbahia.com.br")
         or host.endswith("extra.com.br")
         or host.endswith("pontofrio.com.br")
@@ -3635,7 +3646,6 @@ HOSTS_CURTOS_LOJA = {
     "shope.ee", "shp.ee", "s.shopee.com.br", "meli.la", "bit.ly", "t.co",
     "tinyurl.com", "encurtador.com.br", "encurtos.com", "encurta.link", "encurta.ai",
     "encurta.net", "cutt.ly", "linktr.ee", "divulgador.magalu.com", "ofertou.ai",
-    "s.click.aliexpress.com", "a.aliexpress.com",
 }
 HOSTS_AGREGADORES_LINK = {
     "gatry.com", "pelando.com.br", "pelando.com", "promobit.com",
@@ -3857,14 +3867,6 @@ def _limpar_params_rastreio(url):
         if "mercadolivre" in host_sem_www or "mercadolibre" in host_sem_www:
             # v10.9: preserva a URL real do Mercado Livre (nunca monta /p/MLB a mao).
             caminho = re.sub(r"/+$", "", caminho) or "/"
-        if "aliexpress" in host_sem_www:
-            m_ali = re.search(r"/item/(?:[^/?#]*?-)?(\d+)\.html", caminho, flags=re.IGNORECASE)
-            if m_ali:
-                return f"https://pt.aliexpress.com/item/{m_ali.group(1)}.html"
-            m_ali2 = re.search(r"/item/(\d+)", caminho, flags=re.IGNORECASE)
-            if m_ali2:
-                return f"https://pt.aliexpress.com/item/{m_ali2.group(1)}.html"
-            return f"https://pt.aliexpress.com{re.sub(r'/+$', '', caminho) or '/'}"
         if "kabum" in host_sem_www or "kabu" in host_sem_www:
             m = re.search(r"/produto/(\d+)", caminho)
             if m:
@@ -3978,9 +3980,6 @@ def url_loja_direta(url):
             return ""
     elif "shopee" in host:
         if not re.search(r"/product/\d+/\d+", path_low):
-            return ""
-    elif "aliexpress" in host:
-        if not re.search(r"/item/", path_low):
             return ""
     elif host.endswith("kabum.com.br") or host.endswith("terabyteshop.com.br") or host.endswith("pichau.com.br"):
         if "/produto/" not in path_low:
@@ -5010,6 +5009,9 @@ def enviar_oferta_blindada(
         )
         if bloq_trava:
             return _barrar("trava:" + str(motivo_trava or "bloqueado"))
+
+        if _eh_url_aliexpress_mon(link_bruto):
+            return _barrar("loja_removida_aliexpress")
 
         if eh_telegram:
             link_direto = _link_telegram_copia_e_cola_mon(link_bruto)
